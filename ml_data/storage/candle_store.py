@@ -13,7 +13,7 @@ from .canonical_schema import CANONICAL_SCHEMA_VERSION, CanonicalCandle
 from .dataset_registry import DatasetRegistry
 from .exceptions import DatasetVersionConflictError, ManifestError
 from .manifests import DatasetManifest, compute_file_sha256, verify_manifest, write_manifest
-from .parquet import read_candles_parquet, write_candles_parquet
+from .parquet import read_candles_parquet, win_long_path, write_candles_parquet
 
 
 def _canonical_candle_signature(c: CanonicalCandle) -> str:
@@ -136,7 +136,7 @@ class CanonicalCandleStore:
             )
             part_hash = _partition_content_hash(part_candles)
             fpath = os.path.join(pdir, f"part-{dataset_version}-{part_hash}.parquet")
-            if os.path.isfile(fpath):
+            if os.path.isfile(win_long_path(fpath)):
                 existing_candles = read_candles_parquet(fpath)
                 if _partition_content_hash(existing_candles) != part_hash:
                     raise DatasetVersionConflictError(

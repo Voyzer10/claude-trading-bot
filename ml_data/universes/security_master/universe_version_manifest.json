@@ -1,0 +1,26 @@
+{
+  "coverage_status": "INCOMPLETE_HISTORICAL_LISTING",
+  "eligible_security_types": [
+    "ADR",
+    "COMMON_STOCK"
+  ],
+  "exchanges": [
+    "XNAS",
+    "XNYS"
+  ],
+  "file_sha256s": {
+    "point_in_time_universe_snapshots/pit_20260105T143000Z_710e7a0bbc55.json": "a58c8cad35c580699cd452c6451f4133ff8e0c79754bf76cd0a3625f9cc3dda9",
+    "security_listing_history.parquet": "9563cb5943f4b721ed90caa92d815152ec4dfb38e715fcfcf0d4f1fc3fb317a5",
+    "security_master_current.parquet": "6c1dacd801cb4b798831ba5f7a237cf85a5b97c8baec565348a6695e43a09e09",
+    "symbol_mapping_history.parquet": "33d534bbb0958beebc4c90d246cfec787d0aaed4e438d08f681f2372e9a49e7b"
+  },
+  "generated_at_utc": "2026-11-29T16:32:17.293470+00:00",
+  "has_verified_historical_listings": false,
+  "listing_evidence_sha256": "9563cb5943f4b721ed90caa92d815152ec4dfb38e715fcfcf0d4f1fc3fb317a5",
+  "listing_period_count": 93,
+  "security_count": 93,
+  "security_master_content_sha256": "d1c72b03236544a9d6f0a3c804fdacc501250b3dc3a0322021c450f8e2f2d7b2",
+  "source_metadata": null,
+  "symbol_mapping_count": 93,
+  "universe_version": "2.0.0"
+}

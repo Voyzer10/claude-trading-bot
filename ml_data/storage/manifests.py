@@ -10,11 +10,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
 from .exceptions import ManifestError
+from .parquet import win_long_path
 
 
 def compute_file_sha256(path: str) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as fh:
+    with open(win_long_path(path), "rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -58,24 +59,26 @@ class DatasetManifest:
 
 
 def write_manifest(manifest: DatasetManifest, path: str) -> str:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    wpath = win_long_path(path)
+    os.makedirs(os.path.dirname(wpath), exist_ok=True)
+    tmp = f"{wpath}.{os.getpid()}.{threading.get_ident()}.tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(manifest.to_dict(), fh, indent=2, sort_keys=True)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    os.replace(tmp, wpath)
     return path
 
 
 def verify_manifest(path: str) -> DatasetManifest:
-    if not os.path.isfile(path):
+    wpath = win_long_path(path)
+    if not os.path.isfile(wpath):
         raise ManifestError(f"Manifest file not found: {path}")
-    with open(path, encoding="utf-8") as fh:
+    with open(wpath, encoding="utf-8") as fh:
         doc = json.load(fh)
     man = DatasetManifest(**doc)
     for fpath in man.file_paths:
-        if not os.path.isfile(fpath):
+        if not os.path.isfile(win_long_path(fpath)):
             raise ManifestError(f"Manifest references missing file: {fpath}")
         expected = man.file_sha256s.get(fpath)
         actual = compute_file_sha256(fpath)

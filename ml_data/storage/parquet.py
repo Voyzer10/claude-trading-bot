@@ -81,8 +81,18 @@ def _check_decimal_scale(val: Optional[Decimal], name: str) -> Optional[Decimal]
     return q
 
 
-def _atomic_write_table(table: pa.Table, path: str) -> None:
+def win_long_path(path: str) -> str:
     abs_path = os.path.abspath(path)
+    if os.name == "nt" and len(abs_path) >= 240 and not abs_path.startswith("\\\\"):
+        return "\\\\?\\" + abs_path
+    return abs_path
+
+
+_win_long_path = win_long_path
+
+
+def _atomic_write_table(table: pa.Table, path: str) -> None:
+    abs_path = _win_long_path(path)
     parent = os.path.dirname(abs_path)
     os.makedirs(parent, exist_ok=True)
     tmp = os.path.join(parent, f".t{os.getpid()}_{threading.get_ident()}.tmp")
@@ -148,7 +158,7 @@ def write_candles_parquet(candles: Sequence[CanonicalCandle], path: str) -> int:
 
 
 def read_candles_parquet(path: str) -> List[CanonicalCandle]:
-    table = pq.read_table(path)
+    table = pq.read_table(_win_long_path(path))
     cols = table.to_pydict()
     n = table.num_rows
     out: List[CanonicalCandle] = []

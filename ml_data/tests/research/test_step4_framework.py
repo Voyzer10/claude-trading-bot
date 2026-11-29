@@ -11,6 +11,8 @@ import pytest
 from ml_data.labels import LabelConfig, LabelEngine, LabelRecord, LeakageError
 from ml_data.predictions import (
     EntryAssumption,
+    LimitCheck,
+    LimitKind,
     ModelArtifact,
     RiskStatus,
     SessionVerification,
@@ -387,9 +389,25 @@ def test_ws3_hard_safety_frozen_policy_reverification_and_expiry() -> None:
     eval_ts = DEC + timedelta(seconds=10)
     st = state_at(p, eval_ts)
     ev = StaticRiskEvidenceResolver()
-    ev.add_from_checks([dataclasses.replace(c, observed_at_utc=st.evaluated_at_utc) for c in HARD], instrument_id=p.instrument_id)
+    max_spread_chk = LimitCheck.evaluate(
+        "max_spread",
+        LimitKind.MAX_SPREAD,
+        "1",
+        observed_value=D("5"),
+        limit_value=D("20"),
+        observed_at_utc=st.evaluated_at_utc,
+        evidence_source_id="risk_obs_v1",
+        evidence_reference="snap:spread:1",
+        evidence_version="1.0.0",
+        max_evidence_age_seconds=10,
+    )
+    checks_with_spread = [dataclasses.replace(c, observed_at_utc=st.evaluated_at_utc) for c in HARD] + [max_spread_chk]
+    ev.add_from_checks(
+        checks_with_spread,
+        instrument_id=p.instrument_id,
+    )
     art = build_artifact_resolver_for(p)
-    ra = assess(p, st, evidence_resolver=ev, artifact_resolver=art)
+    ra = assess(p, st, checks=checks_with_spread, evidence_resolver=ev, artifact_resolver=art)
     assert ra.status is RiskStatus.APPROVED
 
     ok_port = SafetyPortfolioState(
@@ -455,7 +473,9 @@ def _build_passing_audit_and_decision():
             earliest_executable_utc=t0 + timedelta(hours=k), label_start_ts_utc=t0 + timedelta(hours=k),
             label_end_ts_utc=t0 + timedelta(hours=k, minutes=30),
             label_available_ts_utc=t0 + timedelta(hours=k, minutes=30),
-            gross_return=D("0.01"), net_return=D("0.008"), direction=1,
+            gross_return=D("0.01") if (1, 0, -1)[k % 3] != 0 else D("0"),
+            net_return=D("0.008") if (1, 0, -1)[k % 3] != 0 else D("0"),
+            direction=(1, 0, -1)[k % 3],
             mfe=D("0.012"), mae=D("-0.002"), bars_to_exit=1, completion_status="COMPLETE",
         )
         for k in range(48)
@@ -497,12 +517,17 @@ def _build_passing_audit_and_decision():
         min_regimes_profitable=2, min_trades=4,
     )
     oos_samples = []
+    _probs_by_dir = {
+        1: (D("0.8"), D("0.1"), D("0.1")),
+        -1: (D("0.1"), D("0.8"), D("0.1")),
+        0: (D("0.1"), D("0.1"), D("0.8")),
+    }
     for fold in plan.folds:
         for i, r in enumerate(fold.test_records):
-            probs = (D("0.8"), D("0.1"), D("0.1"))
+            probs = _probs_by_dir[r.direction]
             risk_unit = D("0.008")
             oos_samples.append(PredictionOutcomeSample(
-                predicted_direction=1,
+                predicted_direction=r.direction,
                 actual_direction=r.direction,
                 predicted_prob=D("0.8"),
                 net_r=r.net_return / risk_unit,
@@ -567,13 +592,18 @@ def test_ws4_missing_leakage_evidence_oos_binding_and_durable_holdout(tmp_path: 
     # Durable HoldoutEvaluationLedger persists across instances
     ledger_file = tmp_path / "holdout_ledger.sqlite"
     ledger1 = HoldoutEvaluationLedger(ledger_file)
+    _probs_by_dir = {
+        1: (D("0.8"), D("0.1"), D("0.1")),
+        -1: (D("0.1"), D("0.8"), D("0.1")),
+        0: (D("0.1"), D("0.1"), D("0.8")),
+    }
     holdout_samples = [
         PredictionOutcomeSample(
-            predicted_direction=1, actual_direction=r.direction, predicted_prob=D("0.8"),
+            predicted_direction=r.direction, actual_direction=r.direction, predicted_prob=D("0.8"),
             net_r=r.net_return / D("0.008"), regime="TREND" if i % 2 == 0 else "RANGE", fold_index=-1,
             event_ts_utc=r.label_available_ts_utc, instrument_id=r.instrument_id,
             decision_ts_utc=r.decision_ts_utc, horizon_bars=r.horizon_bars,
-            split_role="FINAL_HOLDOUT", class_probs=(D("0.8"), D("0.1"), D("0.1")),
+            split_role="FINAL_HOLDOUT", class_probs=_probs_by_dir[r.direction],
             label_record_sha256=_hash_records((r,)), actual_net_return=r.net_return, risk_unit_return=D("0.008"),
         )
         for i, r in enumerate(plan.final_holdout_records)

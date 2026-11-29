@@ -250,6 +250,12 @@ def check_preprocessing_leakage(*, fitted_until_utc: datetime, train_end_utc: da
         )
 
 
+def _td_seconds_canonical(td: timedelta) -> Any:
+    if td.microseconds == 0:
+        return td.days * 86400 + td.seconds
+    return str(Decimal(td.days * 86400 + td.seconds) + Decimal(td.microseconds) / Decimal(1_000_000))
+
+
 def build_walk_forward_folds(
     records: Sequence[LabelRecord],
     config: ValidationProtocolConfig,
@@ -343,11 +349,11 @@ def build_walk_forward_folds(
             "protocol": {
                 "protocol_version": config.protocol_version,
                 "split_strategy": config.split_strategy.value,
-                "train_window_seconds": config.train_window.total_seconds(),
-                "val_window_seconds": config.val_window.total_seconds(),
-                "test_window_seconds": config.test_window.total_seconds(),
-                "step_size_seconds": config.step_size.total_seconds(),
-                "embargo_delta_seconds": config.embargo_delta.total_seconds(),
+                "train_window_seconds": _td_seconds_canonical(config.train_window),
+                "val_window_seconds": _td_seconds_canonical(config.val_window),
+                "test_window_seconds": _td_seconds_canonical(config.test_window),
+                "step_size_seconds": _td_seconds_canonical(config.step_size),
+                "embargo_delta_seconds": _td_seconds_canonical(config.embargo_delta),
                 "min_train_samples": config.min_train_samples,
                 "min_val_samples": config.min_val_samples,
                 "min_test_samples": config.min_test_samples,

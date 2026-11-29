@@ -1,0 +1,813 @@
+"""Workstream 5, 6 & 13: Consolidated SIP Historical Ingestion, Historical Ticker Resolution, and Scalable Streaming."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+from ..calendars.us_equity import USEquityCalendarAdapter
+from ..storage.checkpoints import IngestionCheckpointStore
+from ..universes.security_master import (
+    InstrumentLifecycle,
+    PointInTimeSecurityMaster,
+    SecurityMasterRecord,
+    SymbolMappingRecord,
+)
+from ..universes.us_universe import USCandidateUniverse
+from ..us.client import AlpacaDataClient
+from ..us.config import UTC_TZ, inspect_alpaca_credentials
+from ..us.exceptions import (
+    AlpacaAdapterError,
+    AlpacaAuthError,
+    AlpacaInputError,
+    AlpacaRateLimitError,
+    AlpacaSubscriptionError,
+)
+from ..us.historical import expected_us_session_timestamps
+from .quality import verify_calendar_coverage
+
+DEFAULT_COVERAGE_JSON_PATH = os.path.join("ml_data", "datasets", "reports", "us_5m_coverage.json")
+DEFAULT_COVERAGE_MD_PATH = os.path.join("ml_data", "datasets", "reports", "us_5m_coverage.md")
+ALPACA_MARKET_DATA_API_VERSION = "v2"
+ALPACA_BARS_ENDPOINT = "/v2/stocks/bars"
+
+
+class RetrievalStatus(str, Enum):
+    RETRIEVED = "RETRIEVED"
+    PARTIALLY_RETRIEVED = "PARTIALLY_RETRIEVED"
+    NO_DATA_AVAILABLE = "NO_DATA_AVAILABLE"
+    INACTIVE_DURING_PERIOD = "INACTIVE_DURING_PERIOD"
+    DELISTED_BEFORE_PERIOD = "DELISTED_BEFORE_PERIOD"
+    HISTORICAL_SYMBOL_UNRESOLVED = "HISTORICAL_SYMBOL_UNRESOLVED"
+    ACCESS_UNAVAILABLE = "ACCESS_UNAVAILABLE"
+    INVALID_RESPONSE = "INVALID_RESPONSE"
+    FEED_MISMATCH = "FEED_MISMATCH"
+
+
+@dataclass(frozen=True)
+class SIPEntitlementCheck:
+    entitled: bool
+    status: str  # VERIFIED | BLOCKED_BY_PROVIDER_ACCESS
+    feed: str
+    api_version: str
+    checked_at_utc: str
+    details: str
+
+
+@dataclass(frozen=True)
+class SymbolRetrievalResult:
+    symbol: str
+    instrument_id: str
+    feed_requested: str
+    feed_returned: Optional[str]
+    status: str  # RetrievalStatus value
+    pages_fetched: int
+    pagination_complete: bool
+    raw_bar_count: int
+    earliest_ts_utc: Optional[str]
+    latest_ts_utc: Optional[str]
+    raw_bars: Tuple[Dict[str, Any], ...]
+    raw_payload_sha256: str
+    raw_pages: Tuple[Dict[str, Any], ...] = ()
+    api_version: str = ALPACA_MARKET_DATA_API_VERSION
+    endpoint: str = ALPACA_BARS_ENDPOINT
+    retrieval_timestamp_utc: str = ""
+    retrieval_started_at_utc: str = ""
+    retrieval_completed_at_utc: str = ""
+    request_ids: Tuple[str, ...] = ()
+    page_tokens: Tuple[str, ...] = ()
+    historical_tickers_used: Tuple[str, ...] = ()
+    expected_bar_count: int = 0
+    retrieved_bar_count: int = 0
+    coverage_ratio: float = 0.0
+    response_status: int = 200
+    error_message: Optional[str] = None
+
+
+def verify_sip_entitlement(
+    client: Optional[AlpacaDataClient],
+    *,
+    probe_symbol: str = "AAPL",
+    probe_start_utc: Optional[datetime] = None,
+    probe_end_utc: Optional[datetime] = None,
+) -> SIPEntitlementCheck:
+    """Verify explicit SIP entitlement before bulk ingestion; stops ingestion on failure (no IEX fallback)."""
+    now_utc = datetime.now(timezone.utc)
+    if client is None:
+        return SIPEntitlementCheck(
+            entitled=False,
+            status="BLOCKED_BY_PROVIDER_ACCESS",
+            feed="sip",
+            api_version=ALPACA_MARKET_DATA_API_VERSION,
+            checked_at_utc=now_utc.isoformat(),
+            details="AlpacaDataClient not configured / credentials absent",
+        )
+    end = probe_end_utc or (now_utc.replace(second=0, microsecond=0))
+    start = probe_start_utc or (end.replace(hour=max(0, end.hour - 1)))
+    try:
+        resp = client.request(
+            "data",
+            "/v2/stocks/bars",
+            params={
+                "symbols": probe_symbol,
+                "timeframe": "5Min",
+                "start": start.astimezone(UTC_TZ).isoformat().replace("+00:00", "Z"),
+                "end": end.astimezone(UTC_TZ).isoformat().replace("+00:00", "Z"),
+                "feed": "sip",
+                "adjustment": "raw",
+                "limit": 1,
+            },
+        )
+        body = resp.body or {}
+        returned_feed = str(body.get("feed") or "sip").lower()
+        if returned_feed != "sip":
+            return SIPEntitlementCheck(
+                entitled=False,
+                status="BLOCKED_BY_PROVIDER_ACCESS",
+                feed="sip",
+                api_version=ALPACA_MARKET_DATA_API_VERSION,
+                checked_at_utc=now_utc.isoformat(),
+                details=f"Provider returned non-SIP feed {returned_feed!r}; IEX fallback forbidden",
+            )
+        return SIPEntitlementCheck(
+            entitled=True,
+            status="VERIFIED",
+            feed="sip",
+            api_version=ALPACA_MARKET_DATA_API_VERSION,
+            checked_at_utc=now_utc.isoformat(),
+            details="SIP entitlement verified",
+        )
+    except (AlpacaAuthError, AlpacaSubscriptionError, Exception) as exc:
+        return SIPEntitlementCheck(
+            entitled=False,
+            status="BLOCKED_BY_PROVIDER_ACCESS",
+            feed="sip",
+            api_version=ALPACA_MARKET_DATA_API_VERSION,
+            checked_at_utc=now_utc.isoformat(),
+            details=str(exc)[:200],
+        )
+
+
+class AlpacaHistoricalIngestor:
+    """Idempotent, checkpointed, SIP-only historical 5m retriever with historical ticker resolution & bounded concurrency."""
+
+    def __init__(
+        self,
+        *,
+        client: Optional[AlpacaDataClient] = None,
+        checkpoint_store: Optional[IngestionCheckpointStore] = None,
+        feed: str = "sip",
+        adjustment: str = "raw",
+        requests_per_second: float = 20.0,
+        max_retries: int = 3,
+        backoff_base_s: float = 0.05,
+    ) -> None:
+        if feed != "sip":
+            raise AlpacaInputError(
+                f"Authoritative market data feed must be 'sip' (got {feed!r}); silent fallback to IEX is forbidden"
+            )
+        self.client = client
+        self.checkpoint_store = checkpoint_store
+        self.feed = feed
+        self.adjustment = adjustment
+        self.requests_per_second = max(0.1, float(requests_per_second))
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base_s = max(0.0, float(backoff_base_s))
+        self._rate_lock = threading.Lock()
+        self._last_req_ts = 0.0
+
+    def _throttle(self) -> None:
+        min_interval = 1.0 / self.requests_per_second
+        with self._rate_lock:
+            now = time.monotonic()
+            wait = min_interval - (now - self._last_req_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_req_ts = time.monotonic()
+
+    def _request_with_retry(self, params: Dict[str, Any]):
+        assert self.client is not None
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            self._throttle()
+            try:
+                return self.client.request("data", ALPACA_BARS_ENDPOINT, params=params)
+            except (AlpacaAuthError, AlpacaSubscriptionError, AlpacaInputError):
+                raise
+            except AlpacaRateLimitError as exc:
+                last_exc = exc
+                if attempt >= self.max_retries:
+                    raise
+                time.sleep(self.backoff_base_s * (2 ** attempt))
+            except AlpacaAdapterError as exc:
+                sc = getattr(exc, "status_code", None)
+                if sc in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    last_exc = exc
+                    time.sleep(self.backoff_base_s * (2 ** attempt))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
+
+    def _fetch_ticker_window(
+        self,
+        *,
+        instrument_id: str,
+        ticker: str,
+        start_utc: datetime,
+        end_utc: datetime,
+        limit: int,
+    ) -> SymbolRetrievalResult:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if self.client is None:
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=None,
+                status=RetrievalStatus.ACCESS_UNAVAILABLE.value,
+                pages_fetched=0,
+                pagination_complete=False,
+                raw_bar_count=0,
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=(),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                historical_tickers_used=(ticker,),
+                error_message="AlpacaDataClient not configured / credentials absent",
+            )
+
+        ckpt_key = {
+            "instrument_id": instrument_id,
+            "symbol": ticker,
+            "timeframe": "5Min",
+            "start": start_utc.astimezone(UTC_TZ).isoformat(),
+            "end": end_utc.astimezone(UTC_TZ).isoformat(),
+            "feed": self.feed,
+            "adjustment": self.adjustment,
+        }
+        if self.checkpoint_store is not None:
+            cached = self.checkpoint_store.load(ckpt_key)
+            if cached is not None and cached.get("state", {}).get("pagination_complete") is True:
+                st = cached["state"]
+                bars = tuple(st.get("raw_bars", []))
+                return SymbolRetrievalResult(
+                    symbol=ticker,
+                    instrument_id=instrument_id,
+                    feed_requested=self.feed,
+                    feed_returned=st.get("feed_returned"),
+                    status=st["status"],
+                    pages_fetched=int(st["pages_fetched"]),
+                    pagination_complete=True,
+                    raw_bar_count=len(bars),
+                    earliest_ts_utc=st.get("earliest_ts_utc"),
+                    latest_ts_utc=st.get("latest_ts_utc"),
+                    raw_bars=bars,
+                    raw_payload_sha256=st["raw_payload_sha256"],
+                    retrieval_timestamp_utc=st.get("retrieval_timestamp_utc", now_iso),
+                    request_ids=tuple(st.get("request_ids", ())),
+                    page_tokens=tuple(st.get("page_tokens", ())),
+                    historical_tickers_used=(ticker,),
+                )
+
+        all_bars: List[Dict[str, Any]] = []
+        raw_pages: List[Dict[str, Any]] = []
+        page_token: Optional[str] = None
+        pages = 0
+        req_ids: List[str] = []
+        page_tokens: List[str] = []
+        feed_returned: Optional[str] = None
+        last_status_code = 200
+        started_iso = now_iso
+
+        try:
+            while True:
+                params: Dict[str, Any] = {
+                    "symbols": ticker,
+                    "timeframe": "5Min",
+                    "start": start_utc.astimezone(UTC_TZ).isoformat().replace("+00:00", "Z"),
+                    "end": end_utc.astimezone(UTC_TZ).isoformat().replace("+00:00", "Z"),
+                    "feed": self.feed,
+                    "adjustment": self.adjustment,
+                    "limit": limit,
+                }
+                if page_token is not None:
+                    params["page_token"] = page_token
+                    page_tokens.append(page_token)
+                resp = self._request_with_retry(params)
+                last_status_code = int(getattr(resp, "status_code", 200))
+                pages += 1
+                rid = (resp.headers or {}).get("X-Request-ID") or (resp.headers or {}).get("x-request-id")
+                if rid:
+                    req_ids.append(str(rid))
+                body = resp.body
+                if not isinstance(body, Mapping):
+                    raise ValueError("INVALID_RESPONSE: response body must be a JSON object")
+                resp_feed = body.get("feed")
+                if resp_feed is not None and str(resp_feed).lower() != self.feed:
+                    raise AlpacaInputError(
+                        f"FEED_MISMATCH: requested {self.feed!r}, got {resp_feed!r} (IEX fallback forbidden)"
+                    )
+                feed_returned = str(resp_feed).lower() if resp_feed is not None else self.feed
+
+                raw_pages.append(
+                    {
+                        "page_index": pages,
+                        "request_id": str(rid) if rid else None,
+                        "status_code": last_status_code,
+                        "page_token": page_token,
+                        "next_page_token": body.get("next_page_token"),
+                        "request_params": dict(params),
+                        "ticker_window": {
+                            "ticker": ticker,
+                            "start_utc": start_utc.astimezone(UTC_TZ).isoformat(),
+                            "end_utc": end_utc.astimezone(UTC_TZ).isoformat(),
+                        },
+                        "response_body": dict(body),
+                    }
+                )
+
+                bars_map = body.get("bars")
+                if bars_map is not None and not isinstance(bars_map, Mapping):
+                    raise ValueError("INVALID_RESPONSE: 'bars' field must be a mapping")
+                sym_bars = (bars_map or {}).get(ticker) or []
+                if not isinstance(sym_bars, list):
+                    raise ValueError(f"INVALID_RESPONSE: bars[{ticker!r}] must be a list")
+                for b in sym_bars:
+                    if not isinstance(b, Mapping):
+                        raise ValueError("INVALID_RESPONSE: bar record must be a mapping")
+                    row = dict(b)
+                    row.setdefault("S", ticker)
+                    all_bars.append(row)
+
+                page_token = body.get("next_page_token")
+                if not page_token:
+                    break
+
+            completed_iso = datetime.now(timezone.utc).isoformat()
+            ts_vals = [str(b["t"]) for b in all_bars if b.get("t")]
+            earliest = min(ts_vals) if ts_vals else None
+            latest = max(ts_vals) if ts_vals else None
+            raw_sha = hashlib.sha256(
+                json.dumps(all_bars, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            status = RetrievalStatus.RETRIEVED.value if all_bars else RetrievalStatus.NO_DATA_AVAILABLE.value
+
+            if self.checkpoint_store is not None:
+                self.checkpoint_store.save(
+                    ckpt_key,
+                    {
+                        "status": status,
+                        "feed_returned": feed_returned,
+                        "pages_fetched": pages,
+                        "pagination_complete": True,
+                        "earliest_ts_utc": earliest,
+                        "latest_ts_utc": latest,
+                        "raw_bars": all_bars,
+                        "raw_payload_sha256": raw_sha,
+                        "retrieval_timestamp_utc": completed_iso,
+                        "retrieval_started_at_utc": started_iso,
+                        "retrieval_completed_at_utc": completed_iso,
+                        "request_ids": req_ids,
+                        "page_tokens": page_tokens,
+                        "response_status": last_status_code,
+                    },
+                )
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=status,
+                pages_fetched=pages,
+                pagination_complete=True,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=earliest,
+                latest_ts_utc=latest,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=raw_sha,
+                raw_pages=tuple(raw_pages),
+                retrieval_timestamp_utc=completed_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=completed_iso,
+                request_ids=tuple(req_ids),
+                page_tokens=tuple(page_tokens),
+                historical_tickers_used=(ticker,),
+                response_status=last_status_code,
+            )
+        except (AlpacaAuthError, AlpacaSubscriptionError) as exc:
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=RetrievalStatus.ACCESS_UNAVAILABLE.value,
+                pages_fetched=pages,
+                pagination_complete=False,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=datetime.now(timezone.utc).isoformat(),
+                request_ids=tuple(req_ids),
+                historical_tickers_used=(ticker,),
+                response_status=getattr(exc, "status_code", 403) or 403,
+                error_message=str(exc)[:200],
+            )
+        except AlpacaInputError as exc:
+            st = RetrievalStatus.FEED_MISMATCH.value if "FEED_MISMATCH" in str(exc) else RetrievalStatus.INVALID_RESPONSE.value
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=st,
+                pages_fetched=pages,
+                pagination_complete=False,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=datetime.now(timezone.utc).isoformat(),
+                request_ids=tuple(req_ids),
+                historical_tickers_used=(ticker,),
+                response_status=last_status_code,
+                error_message=str(exc)[:200],
+            )
+        except ValueError as exc:
+            st = RetrievalStatus.INVALID_RESPONSE.value if "INVALID_RESPONSE" in str(exc) else RetrievalStatus.PARTIALLY_RETRIEVED.value
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=st,
+                pages_fetched=pages,
+                pagination_complete=False,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=datetime.now(timezone.utc).isoformat(),
+                request_ids=tuple(req_ids),
+                historical_tickers_used=(ticker,),
+                response_status=last_status_code,
+                error_message=str(exc)[:200],
+            )
+        except Exception as exc:
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=RetrievalStatus.PARTIALLY_RETRIEVED.value if all_bars else RetrievalStatus.ACCESS_UNAVAILABLE.value,
+                pages_fetched=pages,
+                pagination_complete=False,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=datetime.now(timezone.utc).isoformat(),
+                request_ids=tuple(req_ids),
+                historical_tickers_used=(ticker,),
+                response_status=getattr(exc, "status_code", 500) or 500,
+                error_message=str(exc)[:200],
+            )
+
+    def fetch_instrument_5m(
+        self,
+        security: SecurityMasterRecord,
+        *,
+        symbol_mappings: Sequence[SymbolMappingRecord],
+        start_utc: datetime,
+        end_utc: datetime,
+        limit: int = 10000,
+        calendar: Optional[USEquityCalendarAdapter] = None,
+        require_verified_calendar: bool = False,
+    ) -> SymbolRetrievalResult:
+        """Retrieve 5m SIP bars using the exact historical ticker active in each [start, end) sub-interval
+        and validate coverage against the exchange trading-calendar expected-bar schedule.
+        """
+        started_iso = datetime.now(timezone.utc).isoformat()
+        if security.delisting_effective_utc is not None and security.delisting_effective_utc <= start_utc:
+            return SymbolRetrievalResult(
+                symbol=security.current_ticker,
+                instrument_id=security.instrument_id,
+                feed_requested=self.feed,
+                feed_returned=None,
+                status=RetrievalStatus.DELISTED_BEFORE_PERIOD.value,
+                pages_fetched=0,
+                pagination_complete=True,
+                raw_bar_count=0,
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=(),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=started_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=started_iso,
+                error_message="Instrument delisted before requested start_utc",
+            )
+        if security.listing_effective_utc >= end_utc or security.lifecycle_state is InstrumentLifecycle.INACTIVE_UNVERIFIED:
+            return SymbolRetrievalResult(
+                symbol=security.current_ticker,
+                instrument_id=security.instrument_id,
+                feed_requested=self.feed,
+                feed_returned=None,
+                status=RetrievalStatus.INACTIVE_DURING_PERIOD.value,
+                pages_fetched=0,
+                pagination_complete=True,
+                raw_bar_count=0,
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=(),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=started_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=started_iso,
+                error_message="Instrument inactive during requested period",
+            )
+
+        eff_start = max(start_utc, security.listing_effective_utc)
+        eff_end = min(end_utc, security.delisting_effective_utc) if security.delisting_effective_utc else end_utc
+
+        relevant = [
+            m for m in sorted(symbol_mappings, key=lambda x: x.effective_start_utc)
+            if m.instrument_id == security.instrument_id
+            and (m.effective_end_utc is None or m.effective_end_utc > eff_start)
+            and m.effective_start_utc < eff_end
+        ]
+        if not relevant:
+            return SymbolRetrievalResult(
+                symbol=security.current_ticker,
+                instrument_id=security.instrument_id,
+                feed_requested=self.feed,
+                feed_returned=None,
+                status=RetrievalStatus.HISTORICAL_SYMBOL_UNRESOLVED.value,
+                pages_fetched=0,
+                pagination_complete=False,
+                raw_bar_count=0,
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=(),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=started_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=started_iso,
+                error_message="No active SymbolMappingRecord in requested range",
+            )
+
+        # Verify contiguous symbol mapping coverage across [eff_start, eff_end)
+        cursor = eff_start
+        for m in relevant:
+            if m.effective_start_utc > cursor:
+                return SymbolRetrievalResult(
+                    symbol=security.current_ticker,
+                    instrument_id=security.instrument_id,
+                    feed_requested=self.feed,
+                    feed_returned=None,
+                    status=RetrievalStatus.HISTORICAL_SYMBOL_UNRESOLVED.value,
+                    pages_fetched=0,
+                    pagination_complete=False,
+                    raw_bar_count=0,
+                    earliest_ts_utc=None,
+                    latest_ts_utc=None,
+                    raw_bars=(),
+                    raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                    retrieval_timestamp_utc=started_iso,
+                    retrieval_started_at_utc=started_iso,
+                    retrieval_completed_at_utc=started_iso,
+                    error_message=f"Gap in symbol mapping between {cursor.isoformat()} and {m.effective_start_utc.isoformat()}",
+                )
+            cursor = max(cursor, m.effective_end_utc or eff_end)
+        if cursor < eff_end:
+            return SymbolRetrievalResult(
+                symbol=security.current_ticker,
+                instrument_id=security.instrument_id,
+                feed_requested=self.feed,
+                feed_returned=None,
+                status=RetrievalStatus.HISTORICAL_SYMBOL_UNRESOLVED.value,
+                pages_fetched=0,
+                pagination_complete=False,
+                raw_bar_count=0,
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=(),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=started_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=started_iso,
+                error_message=f"Symbol mapping ended at {cursor.isoformat()} before {eff_end.isoformat()}",
+            )
+
+        combined_bars: List[Dict[str, Any]] = []
+        combined_pages: List[Dict[str, Any]] = []
+        total_pages = 0
+        all_complete = True
+        tickers_used: List[str] = []
+        req_ids: List[str] = []
+        page_tokens: List[str] = []
+        last_err: Optional[str] = None
+        last_status = RetrievalStatus.RETRIEVED.value
+        last_status_code = 200
+
+        for m in relevant:
+            sub_start = max(eff_start, m.effective_start_utc)
+            sub_end = min(eff_end, m.effective_end_utc) if m.effective_end_utc is not None else eff_end
+            if sub_start >= sub_end:
+                continue
+            tickers_used.append(m.ticker)
+            sub_res = self._fetch_ticker_window(
+                instrument_id=security.instrument_id,
+                ticker=m.ticker,
+                start_utc=sub_start,
+                end_utc=sub_end,
+                limit=limit,
+            )
+            total_pages += sub_res.pages_fetched
+            req_ids.extend(sub_res.request_ids)
+            page_tokens.extend(sub_res.page_tokens)
+            combined_bars.extend(sub_res.raw_bars)
+            combined_pages.extend(sub_res.raw_pages)
+            last_status_code = sub_res.response_status
+            if not sub_res.pagination_complete:
+                all_complete = False
+                last_status = sub_res.status
+                last_err = sub_res.error_message
+
+        cal = calendar or USEquityCalendarAdapter(calendar_id=security.exchange_mic)
+        if require_verified_calendar:
+            verify_calendar_coverage(cal, exchange=security.exchange_mic, start_utc=eff_start, end_utc=eff_end)
+        expected_ts = expected_us_session_timestamps(
+            cal.inner,
+            "5Min",
+            eff_start,
+            eff_end,
+            require_verified=bool(cal.inner.verified_years),
+        )
+        seen_ts = set()
+        for b in combined_bars:
+            t_raw = b.get("t")
+            if t_raw:
+                try:
+                    seen_ts.add(datetime.fromisoformat(str(t_raw).replace("Z", "+00:00")).astimezone(UTC_TZ))
+                except ValueError:
+                    pass
+        expected_cnt = len(expected_ts)
+        covered_cnt = sum(1 for ts in expected_ts if ts in seen_ts) if expected_cnt > 0 else len(seen_ts)
+        cov_ratio = (covered_cnt / expected_cnt) if expected_cnt > 0 else (1.0 if combined_bars else 0.0)
+
+        if not all_complete:
+            status = last_status
+        elif not combined_bars:
+            status = RetrievalStatus.NO_DATA_AVAILABLE.value
+        elif expected_cnt > 0 and covered_cnt < expected_cnt:
+            status = RetrievalStatus.PARTIALLY_RETRIEVED.value
+            last_err = last_err or f"Partial coverage: {covered_cnt}/{expected_cnt} expected 5m bars"
+        else:
+            status = RetrievalStatus.RETRIEVED.value
+
+        completed_iso = datetime.now(timezone.utc).isoformat()
+        ts_vals = [str(b["t"]) for b in combined_bars if b.get("t")]
+        raw_sha = hashlib.sha256(
+            json.dumps(combined_bars, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        return SymbolRetrievalResult(
+            symbol=security.current_ticker,
+            instrument_id=security.instrument_id,
+            feed_requested=self.feed,
+            feed_returned=self.feed if combined_bars else None,
+            status=status,
+            pages_fetched=total_pages,
+            pagination_complete=all_complete,
+            raw_bar_count=len(combined_bars),
+            earliest_ts_utc=min(ts_vals) if ts_vals else None,
+            latest_ts_utc=max(ts_vals) if ts_vals else None,
+            raw_bars=tuple(combined_bars),
+            raw_payload_sha256=raw_sha,
+            raw_pages=tuple(combined_pages),
+            retrieval_timestamp_utc=completed_iso,
+            retrieval_started_at_utc=started_iso,
+            retrieval_completed_at_utc=completed_iso,
+            request_ids=tuple(req_ids),
+            page_tokens=tuple(page_tokens),
+            historical_tickers_used=tuple(dict.fromkeys(tickers_used)),
+            expected_bar_count=expected_cnt,
+            retrieved_bar_count=covered_cnt,
+            coverage_ratio=cov_ratio,
+            response_status=last_status_code,
+            error_message=last_err,
+        )
+
+    def fetch_universe_5m_streaming(
+        self,
+        master: PointInTimeSecurityMaster,
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        batch_size: int = 50,
+        max_concurrency: int = 4,
+        limit: int = 10000,
+    ) -> Iterator[Tuple[SymbolRetrievalResult, ...]]:
+        """Bounded-memory, bounded-concurrency streaming batch retrieval across thousands of securities."""
+        securities = sorted(master.securities.values(), key=lambda s: s.instrument_id)
+        for offset in range(0, len(securities), max(1, batch_size)):
+            chunk = securities[offset : offset + max(1, batch_size)]
+            results: List[SymbolRetrievalResult] = []
+            with ThreadPoolExecutor(max_workers=max(1, max_concurrency)) as pool:
+                futs = {
+                    pool.submit(
+                        self.fetch_instrument_5m,
+                        sec,
+                        symbol_mappings=master.symbol_mappings,
+                        start_utc=start_utc,
+                        end_utc=end_utc,
+                        limit=limit,
+                    ): sec.instrument_id
+                    for sec in chunk
+                }
+                for fut in as_completed(futs):
+                    results.append(fut.result())
+            results.sort(key=lambda r: r.instrument_id)
+            yield tuple(results)
+
+
+def generate_us_5m_coverage_reports(
+    *,
+    universe_id: str,
+    universe_version: str,
+    universe_sha256: str,
+    rows: Sequence[Dict[str, Any]],
+    requested_start_utc: datetime,
+    requested_end_utc: datetime,
+    sip_entitlement: SIPEntitlementCheck,
+    historical_universe_coverage_status: str,
+    feed: str = "sip",
+    json_path: str = DEFAULT_COVERAGE_JSON_PATH,
+    md_path: str = DEFAULT_COVERAGE_MD_PATH,
+) -> Tuple[str, str]:
+    """Persist machine-readable JSON and Markdown coverage reports separating universe coverage & SIP coverage."""
+    creds = inspect_alpaca_credentials()
+    doc = {
+        "report_version": "2.0.0",
+        "universe_id": universe_id,
+        "universe_version": universe_version,
+        "universe_sha256": universe_sha256,
+        "historical_universe_coverage_status": historical_universe_coverage_status,
+        "sip_entitlement": asdict(sip_entitlement),
+        "symbol_count": len(rows),
+        "feed": feed,
+        "requested_start_utc": requested_start_utc.astimezone(UTC_TZ).isoformat(),
+        "requested_end_utc": requested_end_utc.astimezone(UTC_TZ).isoformat(),
+        "credential_status": creds,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "instruments": list(rows),
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
+    with open(json_path, "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+
+    lines = [
+        "# US Equity 5-Minute SIP Coverage Report",
+        "",
+        f"- **Universe**: `{universe_id}` v`{universe_version}` (`{universe_sha256}`)",
+        f"- **Historical Universe Coverage**: `{historical_universe_coverage_status}`",
+        f"- **SIP Entitlement**: `{sip_entitlement.status}` ({sip_entitlement.details})",
+        f"- **Feed**: `{feed}`",
+        f"- **Requested Window**: `{doc['requested_start_utc']}` to `{doc['requested_end_utc']}`",
+        f"- **Credentials**: `{json.dumps(creds, sort_keys=True)}`",
+        f"- **Instruments Reported**: {len(rows)}",
+        "",
+        "| Symbol | Instrument ID | Status | 5m Bars | Missing | Dup | Out-of-Order | Invalid | Earliest | Latest |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r['symbol']} | `{r['instrument_id']}` | {r['provider_access_status']} | "
+            f"{r['bar_count_5m']} | {r['missing_expected_bars']} | {r['duplicate_bars']} | "
+            f"{r['out_of_order_records']} | {r['invalid_bars']} | {r.get('earliest_ts_utc') or 'N/A'} | {r.get('latest_ts_utc') or 'N/A'} |"
+        )
+    os.makedirs(os.path.dirname(os.path.abspath(md_path)), exist_ok=True)
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return json_path, md_path
