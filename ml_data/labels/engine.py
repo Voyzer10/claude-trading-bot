@@ -23,9 +23,18 @@ class LabelEngine:
         *,
         config: LabelConfig,
         registry: Optional[InstrumentRegistry] = None,
+        assumed_order_quantity: Decimal = Decimal("1"),
     ) -> None:
+        if (
+            isinstance(assumed_order_quantity, (bool, float, int))
+            or not isinstance(assumed_order_quantity, Decimal)
+            or not assumed_order_quantity.is_finite()
+            or assumed_order_quantity <= 0
+        ):
+            raise ValueError("assumed_order_quantity must be a positive finite Decimal")
         self.config = config
         self.registry = registry
+        self.assumed_order_quantity = assumed_order_quantity
         self.spec_resolver = EffectiveSpecResolver(registry) if registry is not None else None
         self.cost_model = TransactionCostModel(config.cost_profile) if config.cost_profile is not None else None
 
@@ -53,9 +62,12 @@ class LabelEngine:
             return Decimal("0")
         entry_side = OrderSide.BUY if self.config.side == "LONG" else OrderSide.SELL
         exit_side = OrderSide.SELL if self.config.side == "LONG" else OrderSide.BUY
-        c1 = self.cost_model.compute(side=entry_side, raw_price=entry_px, quantity=Decimal("1"), multiplier=mult)
-        c2 = self.cost_model.compute(side=exit_side, raw_price=exit_px, quantity=Decimal("1"), multiplier=mult)
-        return (c1.total_cost + c2.total_cost) / (entry_px * mult)
+        quantity = self.assumed_order_quantity
+        c1 = self.cost_model.compute(side=entry_side, raw_price=entry_px, quantity=quantity, multiplier=mult)
+        c2 = self.cost_model.compute(side=exit_side, raw_price=exit_px, quantity=quantity, multiplier=mult)
+        # Label return is normalized by the full order notional. Fixed fees are
+        # therefore amortized over quantity exactly once.
+        return (c1.total_cost + c2.total_cost) / (entry_px * mult * quantity)
 
     def _build_label(
         self,
@@ -137,37 +149,39 @@ class LabelEngine:
                     quality_flags=dec_bar.quality_flags,
                 )
 
-        # Check for missing bar gaps inside forward window
-        for a, b in zip(window, window[1:]):
-            if b.timestamp_start_utc != a.timestamp_end_utc:
-                return LabelRecord(
-                    instrument_id=dec_bar.instrument_id,
-                    market=dec_bar.market,
-                    exchange=dec_bar.exchange,
-                    asset_class=dec_bar.asset_class,
-                    timeframe=dec_bar.timeframe,
-                    horizon_bars=horizon,
-                    label_method=self.config.method,
-                    config_version=self.config.config_version,
-                    decision_ts_utc=decision_ts,
-                    feature_cutoff_utc=feature_cutoff,
-                    earliest_executable_utc=earliest_exec,
-                    label_start_ts_utc=earliest_exec,
-                    label_end_ts_utc=None,
-                    label_available_ts_utc=None,
-                    gross_return=None,
-                    net_return=None,
-                    direction=None,
-                    mfe=None,
-                    mae=None,
-                    bars_to_exit=None,
-                    completion_status="MISSING_BAR_GAP",
-                    dataset_id=self.config.dataset_id or dec_bar.dataset_version,
-                    dataset_version=self.config.dataset_version or dec_bar.dataset_version,
-                    manifest_sha256=self.config.manifest_sha256,
-                    spec_version_id=spec_ver,
-                    quality_flags=tuple(dict.fromkeys(list(dec_bar.quality_flags) + ["missing_bar_gap_in_horizon"])),
-                )
+        # Check for decision-to-entry gap AND missing bar gaps inside forward window
+        has_gap = entry_bar.timestamp_start_utc != dec_bar.timestamp_end_utc or any(
+            b.timestamp_start_utc != a.timestamp_end_utc for a, b in zip(window, window[1:])
+        )
+        if has_gap:
+            return LabelRecord(
+                instrument_id=dec_bar.instrument_id,
+                market=dec_bar.market,
+                exchange=dec_bar.exchange,
+                asset_class=dec_bar.asset_class,
+                timeframe=dec_bar.timeframe,
+                horizon_bars=horizon,
+                label_method=self.config.method,
+                config_version=self.config.config_version,
+                decision_ts_utc=decision_ts,
+                feature_cutoff_utc=feature_cutoff,
+                earliest_executable_utc=earliest_exec,
+                label_start_ts_utc=earliest_exec,
+                label_end_ts_utc=None,
+                label_available_ts_utc=None,
+                gross_return=None,
+                net_return=None,
+                direction=None,
+                mfe=None,
+                mae=None,
+                bars_to_exit=None,
+                completion_status="MISSING_BAR_GAP",
+                dataset_id=self.config.dataset_id or dec_bar.dataset_version,
+                dataset_version=self.config.dataset_version or dec_bar.dataset_version,
+                manifest_sha256=self.config.manifest_sha256,
+                spec_version_id=spec_ver,
+                quality_flags=tuple(dict.fromkeys(list(dec_bar.quality_flags) + ["missing_bar_gap_in_horizon"])),
+            )
 
         is_long = self.config.side == "LONG"
         max_hi = max(b.high for b in window)
@@ -194,21 +208,23 @@ class LabelEngine:
             for k_idx, wb in enumerate(window, start=1):
                 tp_hit = (wb.high >= tp_px) if is_long else (wb.low <= tp_px)
                 sl_hit = (wb.low <= sl_px) if is_long else (wb.high >= sl_px)
+                sl_fill_px = min(wb.open, sl_px) if is_long else max(wb.open, sl_px)
+                tp_fill_px = max(wb.open, tp_px) if is_long else min(wb.open, tp_px)
                 if tp_hit and sl_hit:
-                    # Conservative adverse rule: assume SL hit when both touched in same candle
+                    # Conservative adverse rule aligned with FillModel: assume SL hit (including gap open)
                     exit_bar = wb
-                    exit_px = sl_px
+                    exit_px = sl_fill_px
                     bars_used = k_idx
                     status = "AMBIGUOUS_BARRIER"
                     break
                 if sl_hit:
                     exit_bar = wb
-                    exit_px = sl_px
+                    exit_px = sl_fill_px
                     bars_used = k_idx
                     break
                 if tp_hit:
                     exit_bar = wb
-                    exit_px = tp_px
+                    exit_px = tp_fill_px
                     bars_used = k_idx
                     break
 

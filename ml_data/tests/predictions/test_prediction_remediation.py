@@ -15,6 +15,7 @@ from ml_data.predictions import (
     CheckResult,
     DataQualityCode,
     Direction,
+    DynamicCostInput,
     ExpiryReasonCode,
     HorizonSpec,
     InvalidationReasonCode,
@@ -33,6 +34,7 @@ from ml_data.predictions import (
     RiskStatus,
     SessionKind,
     SessionVerification,
+    compute_dynamic_cost_evidence_sha256,
     StaticRiskEvidenceResolver,
     Uncertainty,
     UncertaintyUnavailableReason,
@@ -63,6 +65,7 @@ from .test_prediction_contract import (
     REGISTRY,
     SNAPSHOTS,
     SPECS,
+    build_artifact_resolver_for,
     XNYS,
     assess,
     costs,
@@ -129,8 +132,40 @@ def crypto_horizon(start=DEC, bars=12):
 
 
 def perp_kw(**over):
-    kw = long_kw(instrument_id=BTC_PERP, market="CRYPTO", segment="CRYPTO_PERPETUALS", inputs=inputs(**spec_inputs("btc_perp")),
-                 horizon=crypto_horizon(), costs=costs(price_currency="USDT", funding_cost_per_unit=D("0.001")))
+    funding_obs = DEC - timedelta(seconds=5)
+    funding_sha = compute_dynamic_cost_evidence_sha256(
+        evidence_id="ev-funding_cost_per_unit-0",
+        evidence_version="1.0.0",
+        instrument_id=BTC_PERP,
+        cost_field="funding_cost_per_unit",
+        source="BINANCE_FUNDING_RATE",
+        observed_at_utc=funding_obs,
+        currency="USDT",
+        units="USDT_PER_UNIT",
+        value_per_unit=D("0.001"),
+        source_payload={"field": "funding_cost_per_unit", "source": "BINANCE_FUNDING_RATE", "seq": 0},
+    )
+    kw = long_kw(
+        instrument_id=BTC_PERP,
+        market="CRYPTO",
+        segment="CRYPTO_PERPETUALS",
+        inputs=inputs(**spec_inputs("btc_perp")),
+        horizon=crypto_horizon(),
+        costs=costs(
+            price_currency="USDT",
+            funding_cost_per_unit=D("0.001"),
+            dynamic_inputs=(
+                DynamicCostInput(
+                    cost_field="funding_cost_per_unit",
+                    source="BINANCE_FUNDING_RATE",
+                    observed_at_utc=funding_obs,
+                    units="USDT_PER_UNIT",
+                    value_per_unit=D("0.001"),
+                    evidence_sha256=funding_sha,
+                ),
+            ),
+        ),
+    )
     kw.update(over)
     return kw
 
@@ -250,6 +285,7 @@ def test_valid_fresh_state_still_permits_approval() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
     assert PredictionStateRecord.from_json(st.to_json()) == st and RiskAssessment.from_json(ok.to_json()) == ok
 
@@ -499,6 +535,7 @@ def test_session_evidence_must_be_calendar_verified_for_approval() -> None:
     assert is_execution_eligible(
         perp, pst, crypto, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=perp_ev, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(perp),
     )
 
 

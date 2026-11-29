@@ -8,11 +8,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation, localcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
-from ..charts.hashing import is_sha256_hex, sha256_hex, sha256_of_payload
+from ..charts.hashing import canonical_json, is_sha256_hex, sha256_hex, sha256_of_payload
 from ..charts.png import validate_chart_png
 from ..charts.snapshot import (
     POINT_IN_TIME_BASIS,
@@ -29,6 +29,7 @@ from ..charts.spec import AVAILABILITY_AS_KNOWN, ChartSpec, parse_utc
 from ..instruments.identity import compute_spec_hash, normalize_decimal_str
 from ..instruments.schemas import Instrument, InstrumentSpecVersion
 from ..labels.config import LabelConfig
+from ..simulator.config import CostProfile
 from ..storage.canonical_schema import CANONICAL_SCHEMA_VERSION, CanonicalCandle
 from ..storage.dataset_registry import DatasetRegistry
 from ..storage.manifests import DatasetManifest
@@ -971,4 +972,857 @@ def verify_label_definition_provenance(
         label_definition_version=m.label_definition_version,
         artifact_sha256=m.label_definition_artifact_sha256,
         issues=(),
+    )
+
+
+# ---------------------------------------------------------------------------------------------- ML Artifact Provenance
+
+def compute_cost_profile_sha256(profile: CostProfile) -> str:
+    """Deterministic SHA-256 over a Phase 1 CostProfile's configuration fields."""
+    if not isinstance(profile, CostProfile):
+        raise PredictionContractError(V.INVALID_TYPE, "cost_profile must be a Phase 1 CostProfile")
+    payload = {
+        "profile_id": profile.profile_id,
+        "version": profile.version,
+        "fee_bps": normalize_decimal_str(profile.fee_bps),
+        "fixed_fee_per_order": normalize_decimal_str(profile.fixed_fee_per_order),
+        "per_contract_fee": normalize_decimal_str(profile.per_contract_fee),
+        "slippage_bps": normalize_decimal_str(profile.slippage_bps),
+        "spread_half_bps": normalize_decimal_str(profile.spread_half_bps),
+        "tax_bps": normalize_decimal_str(profile.tax_bps),
+        "description": profile.description,
+    }
+    return sha256_of_payload(payload)
+
+
+_BPS_DIV = Decimal("10000")
+_COST_QUANTUM = Decimal("1e-12")
+_COST_TOL = Decimal("1e-12")
+
+
+def derive_round_trip_costs_from_profile(
+    profile: CostProfile,
+    *,
+    expected_entry_price: Decimal,
+    segment: str,
+    contract_multiplier: Decimal = Decimal("1"),
+    assumed_order_quantity: Optional[Decimal] = None,
+) -> Dict[str, Optional[Decimal]]:
+    """Derive exact round-trip per-unit costs from a Phase 1 CostProfile.
+
+    Formulas (matching ml_data/simulator/costs.py per-side schedule doubled for entry+exit round-trip):
+    - spread_cost_per_unit   = 2 * P * (spread_half_bps / 10000)
+    - slippage_cost_per_unit = 2 * P * (slippage_bps / 10000)
+    - fee_cost_per_unit      = 2 * (P * (fee_bps / 10000)
+                                    + per_contract_fee / contract_multiplier
+                                    + fixed_fee_per_order / (assumed_order_quantity * contract_multiplier))
+      (assumed_order_quantity > 0 is mandatory whenever fixed_fee_per_order > 0 or per_contract_fee > 0)
+    - tax_cost_per_unit      = 2 * P * (tax_bps / 10000) when segment starts with 'IN_' or tax_bps > 0, else None
+    """
+    if not isinstance(profile, CostProfile):
+        raise PredictionContractError(V.INVALID_TYPE, "profile must be a Phase 1 CostProfile")
+    if expected_entry_price <= 0:
+        raise PredictionContractError(V.INVALID_PRICE, "expected_entry_price must be > 0")
+    if contract_multiplier <= 0:
+        raise PredictionContractError(V.INVALID_COST, "contract_multiplier must be > 0")
+    needs_qty = profile.fixed_fee_per_order > 0 or profile.per_contract_fee > 0
+    if needs_qty and (assumed_order_quantity is None or assumed_order_quantity <= 0):
+        raise PredictionContractError(
+            V.INVALID_COST,
+            "assumed_order_quantity > 0 is required when CostProfile specifies fixed_fee_per_order or per_contract_fee",
+        )
+    with localcontext() as ctx:
+        ctx.prec = 34
+        p = expected_entry_price
+        spread = (Decimal("2") * p * (profile.spread_half_bps / _BPS_DIV)).quantize(_COST_QUANTUM, rounding=ROUND_HALF_EVEN)
+        slippage = (Decimal("2") * p * (profile.slippage_bps / _BPS_DIV)).quantize(_COST_QUANTUM, rounding=ROUND_HALF_EVEN)
+        per_side_fee = p * (profile.fee_bps / _BPS_DIV)
+        if needs_qty:
+            assert assumed_order_quantity is not None
+            per_side_fee += (profile.per_contract_fee / contract_multiplier) + (
+                profile.fixed_fee_per_order / (assumed_order_quantity * contract_multiplier)
+            )
+        fee = (Decimal("2") * per_side_fee).quantize(_COST_QUANTUM, rounding=ROUND_HALF_EVEN)
+        tax: Optional[Decimal] = None
+        if segment.startswith("IN_") or profile.tax_bps > 0:
+            tax = (Decimal("2") * p * (profile.tax_bps / _BPS_DIV)).quantize(_COST_QUANTUM, rounding=ROUND_HALF_EVEN)
+        return {
+            "spread_cost_per_unit": spread,
+            "slippage_cost_per_unit": slippage,
+            "fee_cost_per_unit": fee,
+            "tax_cost_per_unit": tax,
+        }
+
+
+def canonical_feature_payload_bytes(payload: Mapping[str, Any]) -> bytes:
+    """Serialize a canonical feature payload mapping into deterministic UTF-8 JSON bytes."""
+    if not isinstance(payload, Mapping):
+        raise PredictionContractError(V.INVALID_TYPE, "feature payload must be a mapping")
+    return canonical_json(dict(payload)).encode("utf-8")
+
+
+@dataclass(frozen=True)
+class ModelArtifact:
+    model_id: str
+    model_version: str
+    artifact_sha256: str
+    training_data_end_utc: datetime
+    trained_at_utc: datetime
+    available_at_utc: datetime
+
+    def __post_init__(self) -> None:
+        _check(STR, self.model_id, "ModelArtifact.model_id")
+        _check(STR, self.model_version, "ModelArtifact.model_version")
+        _check(SHA, self.artifact_sha256, "ModelArtifact.artifact_sha256")
+        td = _check(DT, self.training_data_end_utc, "ModelArtifact.training_data_end_utc")
+        tr = _check(DT, self.trained_at_utc, "ModelArtifact.trained_at_utc")
+        av = _check(DT, self.available_at_utc, "ModelArtifact.available_at_utc")
+        if not (td <= tr <= av):
+            raise PredictionContractError(V.TIMESTAMP_ORDER, "ModelArtifact requires training_data_end <= trained_at <= available_at")
+
+
+@dataclass(frozen=True)
+class FeatureSetArtifact:
+    feature_set_id: str
+    feature_set_version: str
+    artifact_sha256: str
+    available_at_utc: datetime
+
+    def __post_init__(self) -> None:
+        _check(STR, self.feature_set_id, "FeatureSetArtifact.feature_set_id")
+        _check(STR, self.feature_set_version, "FeatureSetArtifact.feature_set_version")
+        _check(SHA, self.artifact_sha256, "FeatureSetArtifact.artifact_sha256")
+        _check(DT, self.available_at_utc, "FeatureSetArtifact.available_at_utc")
+
+
+def compute_feature_snapshot_id(
+    *,
+    feature_set_id: str,
+    feature_set_version: str,
+    feature_payload_sha256: str,
+    data_snapshot_ids: Sequence[str],
+    chart_snapshot_ids: Sequence[str],
+    as_of_utc: Optional[datetime],
+    available_at_utc: Optional[datetime],
+    schema_version: str = "1.0.0",
+) -> str:
+    """Compute canonical SHA-256 attestation digest for a FeatureSnapshotArtifact."""
+    return sha256_of_payload(
+        {
+            "schema_version": schema_version,
+            "feature_set_id": feature_set_id,
+            "feature_set_version": feature_set_version,
+            "feature_payload_sha256": feature_payload_sha256,
+            "data_snapshot_ids": sorted(data_snapshot_ids),
+            "chart_snapshot_ids": sorted(chart_snapshot_ids),
+            "as_of_utc": as_of_utc.isoformat() if as_of_utc is not None else None,
+            "available_at_utc": available_at_utc.isoformat() if available_at_utc is not None else None,
+        }
+    )
+
+
+@dataclass(frozen=True)
+class FeatureSnapshotArtifact:
+    feature_snapshot_id: str
+    feature_set_id: str
+    feature_set_version: str
+    feature_payload_sha256: str
+    data_snapshot_ids: Tuple[str, ...]
+    chart_snapshot_ids: Tuple[str, ...] = ()
+    as_of_utc: Optional[datetime] = None
+    available_at_utc: Optional[datetime] = None
+    schema_version: str = "1.0.0"
+
+    def __post_init__(self) -> None:
+        _check(STR, self.schema_version, "FeatureSnapshotArtifact.schema_version")
+        _check(SHA, self.feature_snapshot_id, "FeatureSnapshotArtifact.feature_snapshot_id")
+        _check(STR, self.feature_set_id, "FeatureSnapshotArtifact.feature_set_id")
+        _check(STR, self.feature_set_version, "FeatureSnapshotArtifact.feature_set_version")
+        _check(SHA, self.feature_payload_sha256, "FeatureSnapshotArtifact.feature_payload_sha256")
+        object.__setattr__(self, "data_snapshot_ids", tuple(sorted(self.data_snapshot_ids)))
+        object.__setattr__(self, "chart_snapshot_ids", tuple(sorted(self.chart_snapshot_ids)))
+        for s in self.data_snapshot_ids + self.chart_snapshot_ids:
+            _check(SHA, s, "FeatureSnapshotArtifact.snapshot_id")
+        if self.as_of_utc is not None:
+            object.__setattr__(self, "as_of_utc", _check(DT, self.as_of_utc, "FeatureSnapshotArtifact.as_of_utc"))
+        if self.available_at_utc is not None:
+            object.__setattr__(self, "available_at_utc", _check(DT, self.available_at_utc, "FeatureSnapshotArtifact.available_at_utc"))
+
+
+@dataclass(frozen=True)
+class DecisionPolicyArtifact:
+    decision_policy_id: str
+    decision_policy_version: str
+    artifact_sha256: str
+    effective_from_utc: datetime
+    policy_spec: Optional[Mapping[str, Any]] = None
+
+    def __post_init__(self) -> None:
+        _check(STR, self.decision_policy_id, "DecisionPolicyArtifact.decision_policy_id")
+        _check(STR, self.decision_policy_version, "DecisionPolicyArtifact.decision_policy_version")
+        _check(SHA, self.artifact_sha256, "DecisionPolicyArtifact.artifact_sha256")
+        _check(DT, self.effective_from_utc, "DecisionPolicyArtifact.effective_from_utc")
+
+
+@dataclass(frozen=True)
+class CalibrationArtifact:
+    method: str
+    method_version: str
+    artifact_sha256: str
+    fitted_on_dataset_id: str
+    fitted_until_utc: datetime
+    available_at_utc: datetime
+
+    def __post_init__(self) -> None:
+        _check(STR, self.method, "CalibrationArtifact.method")
+        _check(STR, self.method_version, "CalibrationArtifact.method_version")
+        _check(SHA, self.artifact_sha256, "CalibrationArtifact.artifact_sha256")
+        _check(STR, self.fitted_on_dataset_id, "CalibrationArtifact.fitted_on_dataset_id")
+        ft = _check(DT, self.fitted_until_utc, "CalibrationArtifact.fitted_until_utc")
+        av = _check(DT, self.available_at_utc, "CalibrationArtifact.available_at_utc")
+        if av < ft:
+            raise PredictionContractError(V.TIMESTAMP_ORDER, "CalibrationArtifact requires available_at >= fitted_until")
+
+
+@dataclass(frozen=True)
+class CostModelArtifact:
+    cost_model_id: str
+    cost_model_version: str
+    cost_profile: CostProfile
+    config_sha256: str
+    effective_from_utc: datetime
+
+    def __post_init__(self) -> None:
+        _check(STR, self.cost_model_id, "CostModelArtifact.cost_model_id")
+        _check(STR, self.cost_model_version, "CostModelArtifact.cost_model_version")
+        if not isinstance(self.cost_profile, CostProfile):
+            raise PredictionContractError(V.INVALID_TYPE, "CostModelArtifact.cost_profile must be a CostProfile")
+        _check(SHA, self.config_sha256, "CostModelArtifact.config_sha256")
+        _check(DT, self.effective_from_utc, "CostModelArtifact.effective_from_utc")
+
+
+DYNAMIC_COST_EVIDENCE_POLICY_VERSION = "1.0.0"
+DEFAULT_DYNAMIC_COST_MAX_AGE_SECONDS: Dict[str, int] = {
+    "spread_cost_per_unit": 60,
+    "slippage_cost_per_unit": 60,
+    "fee_cost_per_unit": 86400,
+    "tax_cost_per_unit": 86400,
+    "borrow_cost_per_unit": 86400,
+    "funding_cost_per_unit": 28800,
+}
+
+
+@dataclass(frozen=True)
+class DynamicCostFreshnessPolicy:
+    """Bounded, versioned freshness policy for dynamic cost observations."""
+
+    policy_version: str = DYNAMIC_COST_EVIDENCE_POLICY_VERSION
+    max_age_seconds_by_field: Mapping[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_DYNAMIC_COST_MAX_AGE_SECONDS)
+    )
+
+    def __post_init__(self) -> None:
+        _check(STR, self.policy_version, "DynamicCostFreshnessPolicy.policy_version")
+        for k, v in self.max_age_seconds_by_field.items():
+            if not isinstance(k, str) or not k:
+                raise PredictionContractError(V.INVALID_TYPE, "max_age_seconds_by_field keys must be non-empty strings")
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise PredictionContractError(V.INVALID_TYPE, f"max_age_seconds for {k} must be a positive int")
+
+    def max_age_for(self, cost_field: str) -> Optional[int]:
+        return self.max_age_seconds_by_field.get(cost_field)
+
+
+DEFAULT_DYNAMIC_COST_FRESHNESS_POLICY = DynamicCostFreshnessPolicy()
+
+
+def compute_dynamic_cost_evidence_sha256(
+    *,
+    evidence_id: str,
+    evidence_version: str,
+    instrument_id: str,
+    cost_field: str,
+    source: str,
+    observed_at_utc: datetime,
+    currency: str,
+    units: str,
+    value_per_unit: Decimal,
+    source_payload: Mapping[str, Any],
+) -> str:
+    """Canonical SHA-256 over a dynamic cost evidence record and its immutable source payload."""
+    return sha256_of_payload(
+        {
+            "evidence_id": evidence_id,
+            "evidence_version": evidence_version,
+            "instrument_id": instrument_id,
+            "cost_field": cost_field,
+            "source": source,
+            "observed_at_utc": observed_at_utc.isoformat(),
+            "currency": currency,
+            "units": units,
+            "value_per_unit": normalize_decimal_str(value_per_unit),
+            "source_payload": dict(source_payload),
+        }
+    )
+
+
+@dataclass(frozen=True)
+class DynamicCostEvidenceRecord:
+    """Authoritative dynamic-cost observation record resolved from an external/application evidence store."""
+
+    evidence_id: str
+    evidence_version: str
+    instrument_id: str
+    cost_field: str
+    source: str
+    observed_at_utc: datetime
+    currency: str
+    units: str
+    value_per_unit: Decimal
+    source_payload: Mapping[str, Any]
+    evidence_sha256: str
+
+    def __post_init__(self) -> None:
+        _check(STR, self.evidence_id, "DynamicCostEvidenceRecord.evidence_id")
+        _check(STR, self.evidence_version, "DynamicCostEvidenceRecord.evidence_version")
+        _check(STR, self.instrument_id, "DynamicCostEvidenceRecord.instrument_id")
+        _check(STR, self.cost_field, "DynamicCostEvidenceRecord.cost_field")
+        _check(STR, self.source, "DynamicCostEvidenceRecord.source")
+        obs = _check(DT, self.observed_at_utc, "DynamicCostEvidenceRecord.observed_at_utc")
+        object.__setattr__(self, "observed_at_utc", obs)
+        _check(STR, self.currency, "DynamicCostEvidenceRecord.currency")
+        _check(STR, self.units, "DynamicCostEvidenceRecord.units")
+        if isinstance(self.value_per_unit, (bool, float, int)) or not isinstance(self.value_per_unit, Decimal):
+            raise PredictionContractError(V.INVALID_TYPE, "DynamicCostEvidenceRecord.value_per_unit must be a Decimal")
+        if not self.value_per_unit.is_finite():
+            raise PredictionContractError(V.NON_FINITE_NUMBER, "DynamicCostEvidenceRecord.value_per_unit must be finite")
+        if not isinstance(self.source_payload, Mapping):
+            raise PredictionContractError(V.INVALID_TYPE, "DynamicCostEvidenceRecord.source_payload must be a mapping")
+        _check(SHA, self.evidence_sha256, "DynamicCostEvidenceRecord.evidence_sha256")
+
+
+@runtime_checkable
+class DynamicCostEvidenceResolver(Protocol):
+    """Typed, read-only interface resolving authoritative dynamic-cost evidence records."""
+
+    def resolve_dynamic_cost_evidence(
+        self,
+        *,
+        instrument_id: str,
+        cost_field: str,
+        evidence_sha256: str,
+    ) -> Optional[DynamicCostEvidenceRecord]: ...
+
+
+@dataclass(frozen=True)
+class StaticDynamicCostEvidenceResolver:
+    """TEST-ONLY in-memory DynamicCostEvidenceResolver. Production must inject an application-controlled store."""
+
+    records: Sequence[DynamicCostEvidenceRecord] = field(default_factory=tuple)
+
+    def resolve_dynamic_cost_evidence(
+        self,
+        *,
+        instrument_id: str,
+        cost_field: str,
+        evidence_sha256: str,
+    ) -> Optional[DynamicCostEvidenceRecord]:
+        for r in self.records:
+            if r.instrument_id == instrument_id and r.cost_field == cost_field and r.evidence_sha256 == evidence_sha256:
+                return r
+        return None
+
+
+@runtime_checkable
+class FeaturePayloadResolver(Protocol):
+    """Typed, read-only interface retrieving raw canonical feature payload bytes by feature_snapshot_id."""
+
+    def resolve_feature_payload(self, feature_snapshot_id: str) -> Optional[bytes]: ...
+
+
+@dataclass(frozen=True)
+class StaticFeaturePayloadResolver:
+    """TEST-ONLY in-memory FeaturePayloadResolver. Production must inject an application-controlled store."""
+
+    payloads: Mapping[str, bytes] = field(default_factory=dict)
+
+    def resolve_feature_payload(self, feature_snapshot_id: str) -> Optional[bytes]:
+        raw = self.payloads.get(feature_snapshot_id)
+        return raw if isinstance(raw, bytes) else None
+
+
+@runtime_checkable
+class PredictionArtifactResolver(Protocol):
+    """Typed, read-only interface resolving ML model, feature, policy, calibration, and cost artifacts."""
+
+    def resolve_model(self, model_id: str, model_version: str) -> Optional[ModelArtifact]: ...
+
+    def resolve_feature_set(self, feature_set_id: str, feature_set_version: str) -> Optional[FeatureSetArtifact]: ...
+
+    def resolve_feature_snapshot(self, feature_snapshot_id: str) -> Optional[FeatureSnapshotArtifact]: ...
+
+    def resolve_feature_payload(self, feature_snapshot_id: str) -> Optional[bytes]: ...
+
+    def resolve_decision_policy(self, decision_policy_id: str, decision_policy_version: str) -> Optional[DecisionPolicyArtifact]: ...
+
+    def resolve_direction_calibrator(self, method: str, method_version: str, artifact_sha256: str) -> Optional[CalibrationArtifact]: ...
+
+    def resolve_outcome_calibrator(self, method: str, method_version: str, artifact_sha256: str) -> Optional[CalibrationArtifact]: ...
+
+    def resolve_cost_model(self, cost_model_id: str, cost_model_version: str) -> Optional[CostModelArtifact]: ...
+
+    def resolve_dynamic_cost_evidence(
+        self,
+        *,
+        instrument_id: str,
+        cost_field: str,
+        evidence_sha256: str,
+    ) -> Optional[DynamicCostEvidenceRecord]: ...
+
+
+@dataclass(frozen=True)
+class StaticPredictionArtifactResolver:
+    """TEST-ONLY in-memory PredictionArtifactResolver. Production must inject an application-controlled resolver."""
+
+    models: Sequence[ModelArtifact] = field(default_factory=tuple)
+    feature_sets: Sequence[FeatureSetArtifact] = field(default_factory=tuple)
+    feature_snapshots: Sequence[FeatureSnapshotArtifact] = field(default_factory=tuple)
+    feature_payloads: Mapping[str, bytes] = field(default_factory=dict)
+    decision_policies: Sequence[DecisionPolicyArtifact] = field(default_factory=tuple)
+    direction_calibrators: Sequence[CalibrationArtifact] = field(default_factory=tuple)
+    outcome_calibrators: Sequence[CalibrationArtifact] = field(default_factory=tuple)
+    cost_models: Sequence[CostModelArtifact] = field(default_factory=tuple)
+    dynamic_cost_evidence: Sequence[DynamicCostEvidenceRecord] = field(default_factory=tuple)
+
+    def resolve_model(self, model_id: str, model_version: str) -> Optional[ModelArtifact]:
+        for a in self.models:
+            if a.model_id == model_id and a.model_version == model_version:
+                return a
+        return None
+
+    def resolve_feature_set(self, feature_set_id: str, feature_set_version: str) -> Optional[FeatureSetArtifact]:
+        for a in self.feature_sets:
+            if a.feature_set_id == feature_set_id and a.feature_set_version == feature_set_version:
+                return a
+        return None
+
+    def resolve_feature_snapshot(self, feature_snapshot_id: str) -> Optional[FeatureSnapshotArtifact]:
+        for a in self.feature_snapshots:
+            if a.feature_snapshot_id == feature_snapshot_id:
+                return a
+        return None
+
+    def resolve_feature_payload(self, feature_snapshot_id: str) -> Optional[bytes]:
+        raw = self.feature_payloads.get(feature_snapshot_id)
+        return raw if isinstance(raw, bytes) else None
+
+    def resolve_decision_policy(self, decision_policy_id: str, decision_policy_version: str) -> Optional[DecisionPolicyArtifact]:
+        for a in self.decision_policies:
+            if a.decision_policy_id == decision_policy_id and a.decision_policy_version == decision_policy_version:
+                return a
+        return None
+
+    def resolve_direction_calibrator(self, method: str, method_version: str, artifact_sha256: str) -> Optional[CalibrationArtifact]:
+        for a in self.direction_calibrators:
+            if a.method == method and a.method_version == method_version and a.artifact_sha256 == artifact_sha256:
+                return a
+        return None
+
+    def resolve_outcome_calibrator(self, method: str, method_version: str, artifact_sha256: str) -> Optional[CalibrationArtifact]:
+        for a in self.outcome_calibrators:
+            if a.method == method and a.method_version == method_version and a.artifact_sha256 == artifact_sha256:
+                return a
+        return None
+
+    def resolve_cost_model(self, cost_model_id: str, cost_model_version: str) -> Optional[CostModelArtifact]:
+        for a in self.cost_models:
+            if a.cost_model_id == cost_model_id and a.cost_model_version == cost_model_version:
+                return a
+        return None
+
+    def resolve_dynamic_cost_evidence(
+        self,
+        *,
+        instrument_id: str,
+        cost_field: str,
+        evidence_sha256: str,
+    ) -> Optional[DynamicCostEvidenceRecord]:
+        for r in self.dynamic_cost_evidence:
+            if r.instrument_id == instrument_id and r.cost_field == cost_field and r.evidence_sha256 == evidence_sha256:
+                return r
+        return None
+
+
+@dataclass(frozen=True)
+class ArtifactVerificationResult:
+    """Immutable result of verifying all ML/policy/calibration/cost artifacts against PredictionArtifactResolver."""
+
+    status: VerificationStatus
+    model_verified: bool
+    feature_set_verified: bool
+    feature_snapshot_verified: bool
+    decision_policy_verified: bool
+    direction_calibrator_verified: bool
+    outcome_calibrator_verified: bool
+    cost_model_verified: bool
+    issues: Tuple[str, ...] = ()
+
+    @property
+    def is_verified(self) -> bool:
+        return self.status is VerificationStatus.VERIFIED
+
+
+def verify_prediction_artifacts(
+    prediction: "Prediction",
+    resolver: Optional[Any] = None,
+    *,
+    payload_resolver: Optional[Any] = None,
+    dynamic_cost_resolver: Optional[Any] = None,
+    dynamic_cost_policy: Optional[DynamicCostFreshnessPolicy] = None,
+) -> ArtifactVerificationResult:
+    """Verify model, feature-set, feature-snapshot, decision-policy, calibrators, and cost model against resolver."""
+    from .prediction import Direction, ProbabilityKind
+
+    if resolver is None or not isinstance(resolver, PredictionArtifactResolver):
+        return ArtifactVerificationResult(
+            status=VerificationStatus.UNVERIFIED,
+            model_verified=False,
+            feature_set_verified=False,
+            feature_snapshot_verified=False,
+            decision_policy_verified=False,
+            direction_calibrator_verified=False,
+            outcome_calibrator_verified=False,
+            cost_model_verified=False,
+            issues=("ARTIFACT_RESOLVER_UNAVAILABLE",),
+        )
+
+    d = prediction.decision_timestamp_utc
+    m = prediction.model
+    issues: list[str] = []
+
+    # 1. Model artifact
+    mod_ok = False
+    mod = resolver.resolve_model(m.model_id, m.model_version)
+    if not isinstance(mod, ModelArtifact):
+        issues.append(f"UNRESOLVED_MODEL:{m.model_id}@{m.model_version}")
+    elif (
+        mod.model_id != m.model_id
+        or mod.model_version != m.model_version
+        or mod.artifact_sha256 != m.model_artifact_sha256
+        or mod.training_data_end_utc != m.training_data_end_utc
+        or mod.trained_at_utc != m.model_trained_at_utc
+        or mod.available_at_utc != m.model_available_at_utc
+    ):
+        issues.append("MODEL_ARTIFACT_MISMATCH")
+    elif mod.training_data_end_utc > d or mod.available_at_utc > d:
+        issues.append("MODEL_ARTIFACT_UNAVAILABLE_AT_DECISION")
+    else:
+        mod_ok = True
+
+    # 2. Feature-set artifact
+    fs_ok = False
+    fs = resolver.resolve_feature_set(m.feature_set_id, m.feature_set_version)
+    if not isinstance(fs, FeatureSetArtifact):
+        issues.append(f"UNRESOLVED_FEATURE_SET:{m.feature_set_id}@{m.feature_set_version}")
+    elif (
+        fs.feature_set_id != m.feature_set_id
+        or fs.feature_set_version != m.feature_set_version
+        or fs.artifact_sha256 != m.feature_set_artifact_sha256
+        or fs.available_at_utc != m.feature_set_available_at_utc
+    ):
+        issues.append("FEATURE_SET_MISMATCH")
+    elif fs.available_at_utc > d:
+        issues.append("FEATURE_SET_UNAVAILABLE_AT_DECISION")
+    else:
+        fs_ok = True
+
+    # 3. Feature snapshot artifact (actual payload bytes + canonical digest + mandatory point-in-time timestamps for LIVE_FAITHFUL)
+    fsnap_ok = False
+    fsnap = resolver.resolve_feature_snapshot(m.feature_snapshot_id)
+    if not isinstance(fsnap, FeatureSnapshotArtifact):
+        issues.append(f"UNRESOLVED_FEATURE_SNAPSHOT:{m.feature_snapshot_id}")
+    elif fsnap.schema_version != "1.0.0":
+        issues.append(f"FEATURE_SNAPSHOT_INVALID_SCHEMA_VERSION:{fsnap.schema_version}")
+    else:
+        raw_payload: Optional[bytes] = None
+        if payload_resolver is not None:
+            if not isinstance(payload_resolver, FeaturePayloadResolver):
+                issues.append("FEATURE_PAYLOAD_RESOLVER_INVALID")
+            else:
+                raw_payload = payload_resolver.resolve_feature_payload(fsnap.feature_snapshot_id)
+        else:
+            raw_payload = resolver.resolve_feature_payload(fsnap.feature_snapshot_id)
+
+        if raw_payload is None or not isinstance(raw_payload, bytes):
+            issues.append("FEATURE_PAYLOAD_UNAVAILABLE")
+        else:
+            actual_payload_sha256 = sha256_hex(raw_payload)
+            if actual_payload_sha256 != fsnap.feature_payload_sha256:
+                issues.append("FEATURE_PAYLOAD_DIGEST_MISMATCH")
+            elif (
+                fsnap.feature_snapshot_id
+                != compute_feature_snapshot_id(
+                    feature_set_id=fsnap.feature_set_id,
+                    feature_set_version=fsnap.feature_set_version,
+                    feature_payload_sha256=actual_payload_sha256,
+                    data_snapshot_ids=fsnap.data_snapshot_ids,
+                    chart_snapshot_ids=fsnap.chart_snapshot_ids,
+                    as_of_utc=fsnap.as_of_utc,
+                    available_at_utc=fsnap.available_at_utc,
+                    schema_version=fsnap.schema_version,
+                )
+            ):
+                issues.append("FEATURE_SNAPSHOT_DIGEST_MISMATCH")
+            elif (
+                fsnap.feature_snapshot_id != m.feature_snapshot_id
+                or fsnap.feature_set_id != m.feature_set_id
+                or fsnap.feature_set_version != m.feature_set_version
+                or fsnap.data_snapshot_ids != prediction.inputs.data_snapshot_ids
+                or fsnap.chart_snapshot_ids != prediction.inputs.chart_snapshot_ids
+            ):
+                issues.append("FEATURE_SNAPSHOT_PROVENANCE_MISMATCH")
+            elif prediction.is_live_faithful and (fsnap.as_of_utc is None or fsnap.available_at_utc is None):
+                issues.append("FEATURE_SNAPSHOT_TIMESTAMPS_MISSING")
+            elif fsnap.as_of_utc is None or fsnap.as_of_utc != prediction.inputs.feature_snapshot_as_of_utc:
+                issues.append("FEATURE_SNAPSHOT_AS_OF_MISMATCH")
+            elif fsnap.as_of_utc > d or (fsnap.available_at_utc is not None and fsnap.available_at_utc > d):
+                issues.append("FEATURE_SNAPSHOT_UNAVAILABLE_AT_DECISION")
+            else:
+                fsnap_ok = True
+
+    # 4. Decision policy artifact
+    dp_ok = False
+    dp = resolver.resolve_decision_policy(m.decision_policy_id, m.decision_policy_version)
+    if not isinstance(dp, DecisionPolicyArtifact):
+        issues.append(f"UNRESOLVED_DECISION_POLICY:{m.decision_policy_id}@{m.decision_policy_version}")
+    elif (
+        dp.decision_policy_id != m.decision_policy_id
+        or dp.decision_policy_version != m.decision_policy_version
+        or dp.artifact_sha256 != m.decision_policy_artifact_sha256
+        or dp.effective_from_utc != m.decision_policy_effective_from_utc
+        or (dp.policy_spec is not None and sha256_of_payload(dict(dp.policy_spec)) != dp.artifact_sha256)
+    ):
+        issues.append("DECISION_POLICY_MISMATCH")
+    elif dp.effective_from_utc > d:
+        issues.append("DECISION_POLICY_NOT_EFFECTIVE")
+    else:
+        dp_ok = True
+
+    # 5. Direction calibration artifact
+    dcal_ok = False
+    dcal_ref = prediction.direction_probabilities.calibration
+    if prediction.direction_probabilities.kind is not ProbabilityKind.CALIBRATED or dcal_ref is None:
+        issues.append("DIRECTION_CALIBRATION_MISSING")
+    else:
+        dcal = resolver.resolve_direction_calibrator(dcal_ref.method, dcal_ref.method_version, dcal_ref.artifact_sha256)
+        if not isinstance(dcal, CalibrationArtifact):
+            issues.append(f"UNRESOLVED_DIRECTION_CALIBRATOR:{dcal_ref.method}@{dcal_ref.method_version}")
+        elif (
+            dcal.method != dcal_ref.method
+            or dcal.method_version != dcal_ref.method_version
+            or dcal.artifact_sha256 != dcal_ref.artifact_sha256
+            or dcal.fitted_on_dataset_id != dcal_ref.fitted_on_dataset_id
+            or dcal.fitted_until_utc != dcal_ref.fitted_until_utc
+            or dcal.available_at_utc != dcal_ref.available_at_utc
+        ):
+            issues.append("DIRECTION_CALIBRATOR_MISMATCH")
+        elif dcal.fitted_until_utc > d or dcal.available_at_utc > d:
+            issues.append("DIRECTION_CALIBRATOR_UNAVAILABLE_AT_DECISION")
+        else:
+            dcal_ok = True
+
+    # 6. Outcome calibration & 7. Cost model (required for directional predictions)
+    ocal_ok = False
+    cost_ok = False
+    if prediction.direction is Direction.NO_TRADE:
+        ocal_ok = True
+        cost_ok = True
+    else:
+        ocal_ref = prediction.outcome_probabilities.calibration if prediction.outcome_probabilities else None
+        if prediction.outcome_probabilities is None or prediction.outcome_probabilities.kind is not ProbabilityKind.CALIBRATED or ocal_ref is None:
+            issues.append("OUTCOME_CALIBRATION_MISSING")
+        else:
+            ocal = resolver.resolve_outcome_calibrator(ocal_ref.method, ocal_ref.method_version, ocal_ref.artifact_sha256)
+            if not isinstance(ocal, CalibrationArtifact):
+                issues.append(f"UNRESOLVED_OUTCOME_CALIBRATOR:{ocal_ref.method}@{ocal_ref.method_version}")
+            elif (
+                ocal.method != ocal_ref.method
+                or ocal.method_version != ocal_ref.method_version
+                or ocal.artifact_sha256 != ocal_ref.artifact_sha256
+                or ocal.fitted_on_dataset_id != ocal_ref.fitted_on_dataset_id
+                or ocal.fitted_until_utc != ocal_ref.fitted_until_utc
+                or ocal.available_at_utc != ocal_ref.available_at_utc
+            ):
+                issues.append("OUTCOME_CALIBRATOR_MISMATCH")
+            elif ocal.fitted_until_utc > d or ocal.available_at_utc > d:
+                issues.append("OUTCOME_CALIBRATOR_UNAVAILABLE_AT_DECISION")
+            else:
+                ocal_ok = True
+
+        ca = prediction.costs
+        if ca is None:
+            issues.append("COST_ASSUMPTIONS_MISSING")
+        else:
+            cm = resolver.resolve_cost_model(ca.cost_model_id, ca.cost_model_version)
+            if not isinstance(cm, CostModelArtifact):
+                issues.append(f"UNRESOLVED_COST_MODEL:{ca.cost_model_id}@{ca.cost_model_version}")
+            elif (
+                cm.cost_model_id != ca.cost_model_id
+                or cm.cost_model_version != ca.cost_model_version
+                or cm.cost_profile.profile_id != ca.cost_model_id
+                or cm.cost_profile.version != ca.cost_model_version
+                or cm.config_sha256 != compute_cost_profile_sha256(cm.cost_profile)
+                or ca.cost_profile_config_sha256 != cm.config_sha256
+                or cm.effective_from_utc != ca.cost_model_effective_from_utc
+            ):
+                issues.append("COST_MODEL_MISMATCH")
+            elif cm.effective_from_utc > d:
+                issues.append("COST_MODEL_NOT_EFFECTIVE")
+            elif prediction.entry is None:
+                issues.append("COST_ENTRY_REFERENCE_MISSING")
+            elif ca.price_currency != prediction.inputs.instrument_specification.get("price_currency"):
+                issues.append("COST_CURRENCY_MISMATCH")
+            else:
+                raw_mult = prediction.inputs.instrument_specification.get("contract_multiplier")
+                try:
+                    mult = Decimal(str(raw_mult)) if raw_mult is not None else Decimal("1")
+                except (InvalidOperation, ValueError):
+                    mult = Decimal("0")
+                if mult <= 0:
+                    issues.append("COST_MULTIPLIER_INVALID")
+                elif (cm.cost_profile.fixed_fee_per_order > 0 or cm.cost_profile.per_contract_fee > 0) and (
+                    ca.assumed_order_quantity is None or ca.assumed_order_quantity <= 0
+                ):
+                    issues.append("COST_ASSUMED_QUANTITY_MISSING")
+                else:
+                    derived = derive_round_trip_costs_from_profile(
+                        cm.cost_profile,
+                        expected_entry_price=prediction.entry.expected_entry_price,
+                        segment=prediction.segment,
+                        contract_multiplier=mult,
+                        assumed_order_quantity=ca.assumed_order_quantity,
+                    )
+                    dyn_map = {di.cost_field: di for di in ca.dynamic_inputs}
+                    expected_unit = f"{ca.price_currency}_PER_UNIT"
+                    policy = dynamic_cost_policy if isinstance(dynamic_cost_policy, DynamicCostFreshnessPolicy) else DEFAULT_DYNAMIC_COST_FRESHNESS_POLICY
+                    cost_issues: list[str] = []
+
+                    # Dynamic input invariants, authoritative resolution, SHA recomputation, instrument binding, and freshness
+                    for di in ca.dynamic_inputs:
+                        if di.units != expected_unit:
+                            cost_issues.append(f"COST_DYNAMIC_UNIT_MISMATCH:{di.cost_field}")
+                            continue
+                        if getattr(ca, di.cost_field) != di.value_per_unit:
+                            cost_issues.append(f"COST_DYNAMIC_VALUE_MISMATCH:{di.cost_field}")
+                            continue
+                        if prediction.is_live_faithful and di.observed_at_utc > d:
+                            cost_issues.append(f"COST_DYNAMIC_LOOKAHEAD:{di.cost_field}")
+                            continue
+                        if dynamic_cost_resolver is not None:
+                            if not isinstance(dynamic_cost_resolver, DynamicCostEvidenceResolver):
+                                cost_issues.append(f"COST_DYNAMIC_RESOLVER_INVALID:{di.cost_field}")
+                                continue
+                            rec = dynamic_cost_resolver.resolve_dynamic_cost_evidence(
+                                instrument_id=prediction.instrument_id,
+                                cost_field=di.cost_field,
+                                evidence_sha256=di.evidence_sha256,
+                            )
+                        else:
+                            rec = resolver.resolve_dynamic_cost_evidence(
+                                instrument_id=prediction.instrument_id,
+                                cost_field=di.cost_field,
+                                evidence_sha256=di.evidence_sha256,
+                            )
+                        if not isinstance(rec, DynamicCostEvidenceRecord):
+                            cost_issues.append(f"COST_DYNAMIC_EVIDENCE_UNRESOLVED:{di.cost_field}")
+                            continue
+                        expected_sha = compute_dynamic_cost_evidence_sha256(
+                            evidence_id=rec.evidence_id,
+                            evidence_version=rec.evidence_version,
+                            instrument_id=rec.instrument_id,
+                            cost_field=rec.cost_field,
+                            source=rec.source,
+                            observed_at_utc=rec.observed_at_utc,
+                            currency=rec.currency,
+                            units=rec.units,
+                            value_per_unit=rec.value_per_unit,
+                            source_payload=rec.source_payload,
+                        )
+                        if rec.evidence_sha256 != expected_sha or rec.evidence_sha256 != di.evidence_sha256:
+                            cost_issues.append(f"COST_DYNAMIC_EVIDENCE_DIGEST_MISMATCH:{di.cost_field}")
+                            continue
+                        if (
+                            rec.instrument_id != prediction.instrument_id
+                            or rec.cost_field != di.cost_field
+                            or rec.source != di.source
+                            or rec.observed_at_utc != di.observed_at_utc
+                            or rec.currency != ca.price_currency
+                            or rec.units != di.units
+                            or rec.value_per_unit != di.value_per_unit
+                        ):
+                            cost_issues.append(f"COST_DYNAMIC_EVIDENCE_FIELD_MISMATCH:{di.cost_field}")
+                            continue
+                        if prediction.is_live_faithful:
+                            if rec.observed_at_utc > d:
+                                cost_issues.append(f"COST_DYNAMIC_LOOKAHEAD:{di.cost_field}")
+                                continue
+                            max_age = policy.max_age_for(di.cost_field)
+                            if max_age is None or (d - rec.observed_at_utc).total_seconds() > max_age:
+                                cost_issues.append(f"COST_DYNAMIC_EVIDENCE_STALE:{di.cost_field}")
+                                continue
+
+                    # Static fee & slippage must match derived CostProfile amounts
+                    if ca.fee_cost_per_unit is None or abs(ca.fee_cost_per_unit - derived["fee_cost_per_unit"]) > _COST_TOL:  # type: ignore[operator]
+                        cost_issues.append("COST_FEE_MISMATCH")
+                    if ca.slippage_cost_per_unit is None or abs(ca.slippage_cost_per_unit - derived["slippage_cost_per_unit"]) > _COST_TOL:  # type: ignore[operator]
+                        cost_issues.append("COST_SLIPPAGE_MISMATCH")
+
+                    # Spread: static CostProfile if spread_half_bps > 0 (or conservative dynamic input),
+                    # or mandatory dynamic spread evidence when spread_half_bps == 0 for LIVE_FAITHFUL (even if 0).
+                    if cm.cost_profile.spread_half_bps > 0:
+                        if "spread_cost_per_unit" in dyn_map:
+                            if ca.spread_cost_per_unit is None or ca.spread_cost_per_unit < derived["spread_cost_per_unit"] - _COST_TOL:  # type: ignore[operator]
+                                cost_issues.append("COST_SPREAD_UNDERSTATED")
+                        elif ca.spread_cost_per_unit is None or abs(ca.spread_cost_per_unit - derived["spread_cost_per_unit"]) > _COST_TOL:  # type: ignore[operator]
+                            cost_issues.append("COST_SPREAD_MISMATCH")
+                    else:
+                        if prediction.is_live_faithful:
+                            if ca.spread_cost_per_unit is None or "spread_cost_per_unit" not in dyn_map:
+                                cost_issues.append("COST_SPREAD_EVIDENCE_MISSING")
+                        elif ca.spread_cost_per_unit is not None and ca.spread_cost_per_unit > 0 and "spread_cost_per_unit" not in dyn_map:
+                            cost_issues.append("COST_SPREAD_EVIDENCE_MISSING")
+
+                    # Tax: static CostProfile when applicable
+                    if derived["tax_cost_per_unit"] is not None:
+                        if ca.tax_cost_per_unit is None or abs(ca.tax_cost_per_unit - derived["tax_cost_per_unit"]) > _COST_TOL:  # type: ignore[operator]
+                            cost_issues.append("COST_TAX_MISMATCH")
+                    elif ca.tax_cost_per_unit is not None and ca.tax_cost_per_unit > 0 and "tax_cost_per_unit" not in dyn_map:
+                        cost_issues.append("COST_TAX_EVIDENCE_MISSING")
+
+                    # Borrow (US_EQUITY SHORT) & Funding (CRYPTO_PERPETUALS) require dynamic evidence when applicable/present
+                    if (prediction.segment == "US_EQUITY" and prediction.direction is Direction.SHORT) or (
+                        ca.borrow_cost_per_unit is not None and ca.borrow_cost_per_unit > 0
+                    ):
+                        if "borrow_cost_per_unit" not in dyn_map:
+                            cost_issues.append("COST_BORROW_EVIDENCE_MISSING")
+                    if prediction.segment == "CRYPTO_PERPETUALS" or ca.funding_cost_per_unit is not None:
+                        if "funding_cost_per_unit" not in dyn_map:
+                            cost_issues.append("COST_FUNDING_EVIDENCE_MISSING")
+
+                    if cost_issues:
+                        issues.extend(cost_issues)
+                    else:
+                        cost_ok = True
+
+    all_ok = mod_ok and fs_ok and fsnap_ok and dp_ok and dcal_ok and ocal_ok and cost_ok
+    return ArtifactVerificationResult(
+        status=VerificationStatus.VERIFIED if all_ok else VerificationStatus.UNVERIFIED,
+        model_verified=mod_ok,
+        feature_set_verified=fs_ok,
+        feature_snapshot_verified=fsnap_ok,
+        decision_policy_verified=dp_ok,
+        direction_calibrator_verified=dcal_ok,
+        outcome_calibrator_verified=ocal_ok,
+        cost_model_verified=cost_ok,
+        issues=tuple(issues),
     )

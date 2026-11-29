@@ -39,6 +39,7 @@ from .provenance import (
     VerificationStatus,
     verify_instrument_specification,
     verify_label_definition_provenance,
+    verify_prediction_artifacts,
     verify_snapshot_provenance,
 )
 from .reason_codes import RiskRejectionCode as R, ValidationFailureCode as V
@@ -828,6 +829,7 @@ class RiskAssessment(Record):
     label_verification: VerificationStatus
     evidence_verification: VerificationStatus
     policy_verification: VerificationStatus
+    artifact_verification: VerificationStatus
     session_verification: SessionVerification
     evidence_policy: RiskEvidencePolicy
     risk_policy_id: str
@@ -849,6 +851,7 @@ class RiskAssessment(Record):
         "instrument_verification": ENUM(VerificationStatus), "snapshot_verification": ENUM(VerificationStatus),
         "label_verification": ENUM(VerificationStatus), "evidence_verification": ENUM(VerificationStatus),
         "policy_verification": ENUM(VerificationStatus),
+        "artifact_verification": ENUM(VerificationStatus),
         "session_verification": ENUM(SessionVerification), "evidence_policy": REC(RiskEvidencePolicy),
         "risk_policy_id": STR, "risk_policy_version": STR, "risk_policy_sha256": SHA,
         "assessed_at_utc": DT, "status": ENUM(RiskStatus), "rejection_reasons": TUP(ENUM(R)),
@@ -931,6 +934,8 @@ class RiskAssessment(Record):
             raise _rfail(V.LIMIT_EVIDENCE_VERIFICATION_FAILED, "limit-check evidence was not verified against an authoritative resolver")
         if self.policy_verification is not VerificationStatus.VERIFIED:
             raise _rfail(V.RISK_POLICY_MISMATCH, "risk policy was not verified against an authoritative trusted policy")
+        if self.artifact_verification is not VerificationStatus.VERIFIED:
+            raise _rfail(V.ARTIFACT_PROVENANCE_FAILED, "ML model/feature/policy/calibration/cost artifacts were not verified")
         if self.session_verification is SessionVerification.UNVERIFIED:
             raise _rfail(V.INVALID_RISK_ASSESSMENT, "the trading session was not verified against the exchange calendar")
         if self.prediction_expected_net_r_status is not NetRStatus.AVAILABLE or not self.prediction_probabilities_calibrated:
@@ -1118,6 +1123,7 @@ def assess_prediction(
     label_resolver: Any = None,
     evidence_resolver: Any = None,
     policy_resolver: Any = None,
+    artifact_resolver: Any = None,
     expected_policy: Optional[TrustedRiskPolicy] = None,
     evidence_policy: Optional[RiskEvidencePolicy] = None,
     max_state_age_seconds: int = DEFAULT_MAX_STATE_AGE_SECONDS,
@@ -1190,6 +1196,7 @@ def assess_prediction(
         calendar=calendar,
     )
     label_ver = verify_label_definition_provenance(prediction, label_resolver)
+    art_ver = verify_prediction_artifacts(prediction, artifact_resolver)
     ev_ver = verify_risk_evidence(
         prediction,
         checks,
@@ -1221,6 +1228,8 @@ def assess_prediction(
             reasons.append(R.LIMIT_EVIDENCE_UNVERIFIED)
         if not policy_ver.is_verified:
             reasons.append(R.RISK_POLICY_UNVERIFIED)
+        if not art_ver.is_verified:
+            reasons.append(R.ARTIFACT_PROVENANCE_UNVERIFIED)
         if session is SessionVerification.UNVERIFIED:
             reasons.append(R.SESSION_UNVERIFIED)
         if not _probabilities_calibrated(prediction):
@@ -1265,6 +1274,7 @@ def assess_prediction(
         ("label_verification", label_ver.status),
         ("evidence_verification", ev_ver.status),
         ("policy_verification", policy_ver.status),
+        ("artifact_verification", art_ver.status),
         ("session_verification", session),
         ("evidence_policy", policy),
         ("risk_policy_id", risk_policy_id),
@@ -1297,6 +1307,7 @@ def assess_prediction(
         label_verification=label_ver.status,
         evidence_verification=ev_ver.status,
         policy_verification=policy_ver.status,
+        artifact_verification=art_ver.status,
         session_verification=session,
         evidence_policy=policy,
         risk_policy_id=risk_policy_id,
@@ -1322,6 +1333,7 @@ def verify_risk_assessment(
     label_resolver: Any = None,
     evidence_resolver: Any = None,
     policy_resolver: Any = None,
+    artifact_resolver: Any = None,
     expected_policy: Optional[TrustedRiskPolicy] = None,
     expected_evidence_policy: Optional[RiskEvidencePolicy] = None,
 ) -> None:
@@ -1348,6 +1360,7 @@ def verify_risk_assessment(
         label_resolver=label_resolver,
         evidence_resolver=evidence_resolver,
         policy_resolver=policy_resolver,
+        artifact_resolver=artifact_resolver,
         expected_policy=expected_policy,
         evidence_policy=assessment.evidence_policy,
         max_state_age_seconds=assessment.max_state_age_seconds,
@@ -1357,7 +1370,7 @@ def verify_risk_assessment(
         "instrument_id", "prediction_direction", "prediction_usage_class", "prediction_expected_net_r_status",
         "prediction_probabilities_calibrated", "prediction_expires_at_utc", "prediction_state",
         "prediction_state_evaluated_at_utc", "instrument_verification", "snapshot_verification",
-        "label_verification", "evidence_verification", "policy_verification",
+        "label_verification", "evidence_verification", "policy_verification", "artifact_verification",
         "risk_policy_sha256", "session_verification",
     ):
         if getattr(assessment, name) != getattr(derived, name):
@@ -1384,6 +1397,7 @@ def is_execution_eligible(
     label_resolver: Any = None,
     evidence_resolver: Any = None,
     policy_resolver: Any = None,
+    artifact_resolver: Any = None,
     expected_policy: Optional[TrustedRiskPolicy] = None,
     expected_evidence_policy: Optional[RiskEvidencePolicy] = None,
 ) -> bool:
@@ -1395,7 +1409,8 @@ def is_execution_eligible(
             assessment, prediction, state,
             calendar=calendar, registry=registry, snapshot_resolver=snapshot_resolver,
             label_resolver=label_resolver, evidence_resolver=evidence_resolver,
-            policy_resolver=policy_resolver, expected_policy=expected_policy,
+            policy_resolver=policy_resolver, artifact_resolver=artifact_resolver,
+            expected_policy=expected_policy,
             expected_evidence_policy=expected_evidence_policy,
         )
     except PredictionContractError:
@@ -1410,5 +1425,6 @@ def is_execution_eligible(
         and assessment.label_verification is VerificationStatus.VERIFIED
         and assessment.evidence_verification is VerificationStatus.VERIFIED
         and assessment.policy_verification is VerificationStatus.VERIFIED
+        and assessment.artifact_verification is VerificationStatus.VERIFIED
         and assessment.assessed_at_utc < prediction.expires_at_utc
     )

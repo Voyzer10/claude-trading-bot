@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D
@@ -10,20 +11,28 @@ import pytest
 
 from ml_data.predictions import (
     PREDICTION_CONTRACT_VERSION,
+    CalibrationArtifact,
     CalibrationRef,
     CheckResult,
     CostAssumptions,
+    CostModelArtifact,
     DataQualityCode,
+    DecisionPolicyArtifact,
     Direction,
     DirectionProbabilities,
+    DynamicCostEvidenceRecord,
+    DynamicCostInput,
     EntryAssumption,
     EntryReference,
     ExpiryReasonCode,
+    FeatureSetArtifact,
+    FeatureSnapshotArtifact,
     HorizonSpec,
     InputProvenance,
     InvalidationReasonCode,
     LimitCheck,
     LimitKind,
+    ModelArtifact,
     ModelProvenance,
     ModelReasonCode,
     NetRStatus,
@@ -42,7 +51,13 @@ from ml_data.predictions import (
     RiskRejectionCode,
     RiskStatus,
     SessionKind,
+    StaticPredictionArtifactResolver,
     Uncertainty,
+    canonical_feature_payload_bytes,
+    compute_cost_profile_sha256,
+    compute_dynamic_cost_evidence_sha256,
+    compute_feature_snapshot_id,
+    derive_round_trip_costs_from_profile,
     UncertaintyKind,
     UncertaintyStatus,
     UncertaintyUnavailableReason,
@@ -70,6 +85,7 @@ from ml_data.predictions import (
     TrustedRiskPolicy,
 )
 from ml_data.predictions import reason_codes
+from ml_data.simulator import CostProfile
 from ml_data.storage import CanonicalCandle, DatasetManifest
 from ml_data.tests.fixtures import build_all_fixtures
 
@@ -86,8 +102,8 @@ CAL = CalibrationRef("ISOTONIC", "1.0.0", "c" * 64, "calibration_ds_v1", datetim
                      datetime(2026, 1, 1, tzinfo=UTC))
 MODEL = ModelProvenance("gbm_direction", "1.0.0", "a" * 64, datetime(2025, 12, 31, tzinfo=UTC),
                         datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC), "intraday_fs", "1",
-                        datetime(2025, 12, 1, tzinfo=UTC), "b" * 64, "policy_v1", "1.0.0",
-                        datetime(2025, 12, 1, tzinfo=UTC), "tb_label", "1.0.0",
+                        "f" * 64, datetime(2025, 12, 1, tzinfo=UTC), "b" * 64, "policy_v1", "1.0.0",
+                        "d" * 64, datetime(2025, 12, 1, tzinfo=UTC), "tb_label", "1.0.0",
                         "e" * 64, datetime(2025, 12, 1, tzinfo=UTC), datetime(2025, 12, 1, tzinfo=UTC))
 FIXTURES = build_all_fixtures()
 SPECS = {k: FIXTURES[k].spec_dict() for k in ("aapl", "nifty_fut", "btc_perp", "aapl_call", "nifty_ce", "btc_spot", "es_fut")}
@@ -217,11 +233,24 @@ def entry(decision=DEC, price="100", **over) -> EntryReference:
     return EntryReference(**base)
 
 
+DEFAULT_COST_PROFILE = CostProfile(
+    profile_id="us_equity_costs",
+    version="1.0.0",
+    fee_bps=D("0.25"),
+    slippage_bps=D("0.5"),
+    spread_half_bps=D("1"),
+)
+DEFAULT_COST_PROFILE_SHA256 = compute_cost_profile_sha256(DEFAULT_COST_PROFILE)
+DEFAULT_FEATURE_PAYLOAD_BYTES = canonical_feature_payload_bytes({"close": "100", "rsi_14": "55.2"})
+DEFAULT_FEATURE_PAYLOAD_SHA256 = hashlib.sha256(DEFAULT_FEATURE_PAYLOAD_BYTES).hexdigest()
+
+
 def costs(**over) -> CostAssumptions:
     base = dict(cost_model_id="us_equity_costs", cost_model_version="1.0.0",
                 cost_model_effective_from_utc=datetime(2025, 12, 1, tzinfo=UTC), price_currency="USD",
                 spread_cost_per_unit=D("0.02"), slippage_cost_per_unit=D("0.01"), fee_cost_per_unit=D("0.005"),
-                tax_cost_per_unit=None, borrow_cost_per_unit=None, funding_cost_per_unit=None)
+                tax_cost_per_unit=None, borrow_cost_per_unit=None, funding_cost_per_unit=None,
+                cost_profile_config_sha256=DEFAULT_COST_PROFILE_SHA256)
     base.update(over)
     return CostAssumptions(**base)
 
@@ -268,6 +297,22 @@ def no_trade_kw(**over):
 
 
 def make(kw) -> Prediction:
+    m = kw.get("model")
+    inp = kw.get("inputs")
+    if isinstance(m, ModelProvenance) and isinstance(inp, InputProvenance) and m.feature_snapshot_id == "b" * 64:
+        kw = dict(kw)
+        kw["model"] = dataclasses.replace(
+            m,
+            feature_snapshot_id=compute_feature_snapshot_id(
+                feature_set_id=m.feature_set_id,
+                feature_set_version=m.feature_set_version,
+                feature_payload_sha256=DEFAULT_FEATURE_PAYLOAD_SHA256,
+                data_snapshot_ids=inp.data_snapshot_ids,
+                chart_snapshot_ids=inp.chart_snapshot_ids,
+                as_of_utc=inp.feature_snapshot_as_of_utc,
+                available_at_utc=inp.feature_snapshot_as_of_utc,
+            ),
+        )
     return Prediction.create(**kw)
 
 
@@ -744,9 +789,129 @@ POLICIES = StaticRiskPolicyResolver((TRUSTED_POLICY,))
 _UNSET = object()
 
 
+def build_artifact_resolver_for(p: Prediction) -> StaticPredictionArtifactResolver:
+    """Build a valid authoritative StaticPredictionArtifactResolver matching p's declared artifacts."""
+    m = p.model
+    d_cal = p.direction_probabilities.calibration
+    o_cal = p.outcome_probabilities.calibration if p.outcome_probabilities else None
+    ca = p.costs
+    cost_models = ()
+    if ca is not None:
+        cp = (
+            DEFAULT_COST_PROFILE
+            if ca.cost_model_id == DEFAULT_COST_PROFILE.profile_id and ca.cost_model_version == DEFAULT_COST_PROFILE.version
+            else CostProfile(profile_id=ca.cost_model_id, version=ca.cost_model_version)
+        )
+        cost_models = (
+            CostModelArtifact(
+                cost_model_id=ca.cost_model_id,
+                cost_model_version=ca.cost_model_version,
+                cost_profile=cp,
+                config_sha256=compute_cost_profile_sha256(cp),
+                effective_from_utc=ca.cost_model_effective_from_utc,
+            ),
+        )
+    dyn_records = []
+    if ca is not None:
+        for idx, di in enumerate(ca.dynamic_inputs):
+            payload = {"field": di.cost_field, "source": di.source, "seq": idx}
+            ev_sha = compute_dynamic_cost_evidence_sha256(
+                evidence_id=f"ev-{di.cost_field}-{idx}",
+                evidence_version="1.0.0",
+                instrument_id=p.instrument_id,
+                cost_field=di.cost_field,
+                source=di.source,
+                observed_at_utc=di.observed_at_utc,
+                currency=ca.price_currency,
+                units=di.units,
+                value_per_unit=di.value_per_unit,
+                source_payload=payload,
+            )
+            if ev_sha == di.evidence_sha256:
+                dyn_records.append(
+                    DynamicCostEvidenceRecord(
+                        evidence_id=f"ev-{di.cost_field}-{idx}",
+                        evidence_version="1.0.0",
+                        instrument_id=p.instrument_id,
+                        cost_field=di.cost_field,
+                        source=di.source,
+                        observed_at_utc=di.observed_at_utc,
+                        currency=ca.price_currency,
+                        units=di.units,
+                        value_per_unit=di.value_per_unit,
+                        source_payload=payload,
+                        evidence_sha256=ev_sha,
+                    )
+                )
+    return StaticPredictionArtifactResolver(
+        models=(
+            ModelArtifact(
+                model_id=m.model_id,
+                model_version=m.model_version,
+                artifact_sha256=m.model_artifact_sha256,
+                training_data_end_utc=m.training_data_end_utc,
+                trained_at_utc=m.model_trained_at_utc,
+                available_at_utc=m.model_available_at_utc,
+            ),
+        ),
+        feature_sets=(
+            FeatureSetArtifact(
+                feature_set_id=m.feature_set_id,
+                feature_set_version=m.feature_set_version,
+                artifact_sha256=m.feature_set_artifact_sha256,
+                available_at_utc=m.feature_set_available_at_utc,
+            ),
+        ),
+        feature_snapshots=(
+            FeatureSnapshotArtifact(
+                feature_snapshot_id=m.feature_snapshot_id,
+                feature_set_id=m.feature_set_id,
+                feature_set_version=m.feature_set_version,
+                feature_payload_sha256=DEFAULT_FEATURE_PAYLOAD_SHA256,
+                data_snapshot_ids=p.inputs.data_snapshot_ids,
+                chart_snapshot_ids=p.inputs.chart_snapshot_ids,
+                as_of_utc=p.inputs.feature_snapshot_as_of_utc,
+                available_at_utc=p.inputs.feature_snapshot_as_of_utc,
+            ),
+        ),
+        feature_payloads={m.feature_snapshot_id: DEFAULT_FEATURE_PAYLOAD_BYTES},
+        decision_policies=(
+            DecisionPolicyArtifact(
+                decision_policy_id=m.decision_policy_id,
+                decision_policy_version=m.decision_policy_version,
+                artifact_sha256=m.decision_policy_artifact_sha256,
+                effective_from_utc=m.decision_policy_effective_from_utc,
+            ),
+        ),
+        direction_calibrators=(
+            CalibrationArtifact(
+                method=d_cal.method,
+                method_version=d_cal.method_version,
+                artifact_sha256=d_cal.artifact_sha256,
+                fitted_on_dataset_id=d_cal.fitted_on_dataset_id,
+                fitted_until_utc=d_cal.fitted_until_utc,
+                available_at_utc=d_cal.available_at_utc,
+            ),
+        ) if d_cal is not None else (),
+        outcome_calibrators=(
+            CalibrationArtifact(
+                method=o_cal.method,
+                method_version=o_cal.method_version,
+                artifact_sha256=o_cal.artifact_sha256,
+                fitted_on_dataset_id=o_cal.fitted_on_dataset_id,
+                fitted_until_utc=o_cal.fitted_until_utc,
+                available_at_utc=o_cal.available_at_utc,
+            ),
+        ) if o_cal is not None else (),
+        cost_models=cost_models,
+        dynamic_cost_evidence=tuple(dyn_records),
+    )
+
+
 def assess(p, st, checks=HARD, overrides=(), at=None, calendar=XNYS,
            registry=REGISTRY, snapshot_resolver=SNAPSHOTS, label_resolver=LABELS,
            evidence_resolver=_UNSET, policy_resolver=_UNSET,
+           artifact_resolver=_UNSET,
            risk_policy_id="us_paper_risk", risk_policy_version="1.0.0", **kw):
     eval_at = at or st.evaluated_at_utc
     if checks is HARD:
@@ -759,11 +924,12 @@ def assess(p, st, checks=HARD, overrides=(), at=None, calendar=XNYS,
     else:
         ev_res = evidence_resolver
     pol_res = POLICIES if policy_resolver is _UNSET else policy_resolver
+    art_res = build_artifact_resolver_for(p) if artifact_resolver is _UNSET else artifact_resolver
     return assess_prediction(p, st, risk_policy_id=risk_policy_id, risk_policy_version=risk_policy_version,
                              assessed_at_utc=eval_at, limit_checks=use_checks, overrides=overrides,
                              calendar=calendar, registry=registry, snapshot_resolver=snapshot_resolver,
                              label_resolver=label_resolver, evidence_resolver=ev_res,
-                             policy_resolver=pol_res, **kw)
+                             policy_resolver=pol_res, artifact_resolver=art_res, **kw)
 
 
 def override(**over) -> RiskOverride:
@@ -778,13 +944,16 @@ def test_approval_rejection_and_eligibility() -> None:
     p = make(long_kw())
     st = state_at(p, DEC + timedelta(seconds=10))
     ok = assess(p, st)
+    art_res = build_artifact_resolver_for(p)
     assert ok.status is RiskStatus.APPROVED and is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        artifact_resolver=art_res,
     )
     verify_risk_assessment(
         ok, p, st, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        artifact_resolver=art_res,
     )
     assert RiskAssessment.from_json(ok.to_json()) == ok
 
@@ -859,6 +1028,7 @@ def test_override_rules_and_hard_controls() -> None:
     verify_risk_assessment(
         approved, p, st, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
     expired_ovr = override(granted_at_utc=DEC - timedelta(hours=2), expires_at_utc=DEC - timedelta(hours=1))
     assert assess(p, st, HARD + [MIN_R], overrides=[expired_ovr]).status is RiskStatus.REJECTED

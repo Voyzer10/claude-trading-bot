@@ -1,0 +1,26 @@
+PHASE 0 REMAINING TASKS — COMPLETION PACKAGE
+
+Baseline: exact uploaded phase0_complete_code_audit(1).zip source snapshot.
+Repository HEAD recorded in that archive: de506dcb17b82dcc6e2eafe2cac38c40a697ce73
+
+This package contains the updated source/doc files and a patch from the uploaded snapshot.
+It is intended to be applied at the root of D:\trading-bot\claude-trading-bot.
+
+Changes include:
+- Tightened label execution contract and source-backed maker/taker schedule fields.
+- Tightened dynamic spread evidence age/type/UTC validation.
+- Tightened validation protocol input types.
+- Reconciled Step 4 canonical documentation.
+- Added Phase 0 decision register, provider/feed decision record, manual acceptance checklist,
+  baseline metrics template, completion status, and documentation index.
+- Reconciled crypto adapter provider statements with the active config: Coinbase spot,
+  CoinDCX derivatives, Binance inactive, Deribit not selected.
+
+No pytest, compileall, historical backtest, model training or live execution was run in this
+completion pass, as requested. Prior test results in the supplied archive are historical
+reported results and are not re-asserted here.
+
+Manual approvals remain required for venue cost schedules, numerical risk caps, validation
+windows/thresholds, named owners, provider entitlements/data rights and baseline metrics.
+The Phase 0 exit gate is therefore still PENDING until those values are approved, baseline
+results are measured, and the owner commits the reviewed changes.

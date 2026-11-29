@@ -140,7 +140,7 @@ class CryptoRateLimiter:
 
 
 class PublicCryptoHTTPClient:
-    """Read-only public GET client for Coinbase, Binance Futures, and Deribit."""
+    """Read-only public GET client for the allowlisted Coinbase Exchange and CoinDCX hosts."""
 
     def __init__(
         self,

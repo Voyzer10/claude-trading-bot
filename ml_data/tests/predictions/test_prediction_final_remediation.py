@@ -108,6 +108,7 @@ from .test_prediction_contract import (
     XNSE,
     XNYS,
     assess,
+    build_artifact_resolver_for,
     costs,
     dprobs,
     entry,
@@ -340,6 +341,7 @@ def test_p1_1_fresh_and_stale_hard_control_evidence() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=ok_ev, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # Stale kill switch (older than 10s ceiling) -> NEVER approved, even with custom limit_id
@@ -483,11 +485,13 @@ def test_p1_2_authoritative_instrument_registry_binding() -> None:
             limit_checks=live_checks,
             calendar=XNYS, registry=reg, snapshot_resolver=snap_store,
             label_resolver=LABELS, evidence_resolver=live_ev, policy_resolver=us_live_pols,
+            artifact_resolver=build_artifact_resolver_for(p),
         )
         assert ra.status is RiskStatus.APPROVED and ra.instrument_verification is VerificationStatus.VERIFIED
         assert is_execution_eligible(
             p, st, ra, calendar=XNYS, registry=reg, snapshot_resolver=snap_store,
             label_resolver=LABELS, evidence_resolver=live_ev, policy_resolver=us_live_pols,
+            artifact_resolver=build_artifact_resolver_for(p),
         )
 
         # Unresolved (registry=None) -> NEVER verified currency, calendar, or APPROVED
@@ -631,6 +635,7 @@ def test_p1_3_data_and_chart_snapshot_provenance_verification() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=store,
         label_resolver=LABELS, evidence_resolver=snap_ev, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # 1. EVENT_TIME snapshot declared as AS_KNOWN_AT_DECISION
@@ -1042,6 +1047,7 @@ def test_final_1_mandatory_label_definition_verification_for_approval() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=ok_res, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # 2. Missing resolver (label_resolver=None) fails closed
@@ -1149,6 +1155,7 @@ def test_final_2_mandatory_snapshot_and_image_recomputation(tmp_path) -> None:
     assert ok_ra.status is RiskStatus.APPROVED and is_execution_eligible(
         p, st, ok_ra, calendar=XNYS, registry=REGISTRY, snapshot_resolver=ok_store,
         label_resolver=LABELS, evidence_resolver=ev, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # Disk image_root verification also passes
@@ -1244,6 +1251,7 @@ def test_final_3_authoritative_risk_evidence_resolution() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=ok_res, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # 2. Unresolved source (evidence_resolver=None or empty store) -> REJECTED & never eligible
@@ -1402,6 +1410,7 @@ def test_final_4_authoritative_risk_policy_binding() -> None:
         assessed_at_utc=T10, limit_checks=ceiling_checks,
         calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=ceiling_ev, policy_resolver=custom_pol_res,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
     assert ok.status is RiskStatus.APPROVED and ok.policy_verification is VerificationStatus.VERIFIED
     assert ok.risk_policy_sha256 == custom_trusted.policy_sha256
@@ -1409,12 +1418,14 @@ def test_final_4_authoritative_risk_policy_binding() -> None:
         p, st, ok,
         calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=ceiling_ev, policy_resolver=custom_pol_res,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
     # Direct expected_policy also satisfies authoritative policy check
     assert is_execution_eligible(
         p, st, ok,
         calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=ceiling_ev, expected_policy=custom_trusted,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # 2. Missing policy_resolver and expected_policy -> FAIL CLOSED (never APPROVED / eligible)
@@ -1555,6 +1566,7 @@ def test_final_5_risk_evidence_instrument_scope() -> None:
     assert is_execution_eligible(
         p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
         label_resolver=LABELS, evidence_resolver=valid_ev, policy_resolver=POLICIES,
+        artifact_resolver=build_artifact_resolver_for(p),
     )
 
     # 2. MAX_SPREAD evidence without instrument_id -> fails closed

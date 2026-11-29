@@ -209,10 +209,12 @@ class ModelProvenance(Record):
     model_available_at_utc: datetime
     feature_set_id: str
     feature_set_version: str
+    feature_set_artifact_sha256: str
     feature_set_available_at_utc: datetime
     feature_snapshot_id: str
     decision_policy_id: str
     decision_policy_version: str
+    decision_policy_artifact_sha256: str
     decision_policy_effective_from_utc: datetime
     label_definition_id: str
     label_definition_version: str
@@ -222,8 +224,9 @@ class ModelProvenance(Record):
 
     FIELDS = {"model_id": STR, "model_version": STR, "model_artifact_sha256": SHA, "training_data_end_utc": DT,
               "model_trained_at_utc": DT, "model_available_at_utc": DT, "feature_set_id": STR,
-              "feature_set_version": STR, "feature_set_available_at_utc": DT, "feature_snapshot_id": SHA,
-              "decision_policy_id": STR, "decision_policy_version": STR, "decision_policy_effective_from_utc": DT,
+              "feature_set_version": STR, "feature_set_artifact_sha256": SHA, "feature_set_available_at_utc": DT,
+              "feature_snapshot_id": SHA, "decision_policy_id": STR, "decision_policy_version": STR,
+              "decision_policy_artifact_sha256": SHA, "decision_policy_effective_from_utc": DT,
               "label_definition_id": STR, "label_definition_version": STR,
               "label_definition_artifact_sha256": SHA, "label_definition_effective_from_utc": DT,
               "label_definition_available_at_utc": DT}
@@ -412,11 +415,41 @@ COST_FIELDS = ("spread_cost_per_unit", "slippage_cost_per_unit", "fee_cost_per_u
 
 
 @dataclass(frozen=True)
+class DynamicCostInput(Record):
+    """Immutable evidence record for dynamic cost inputs (e.g. L1 spread, borrow, funding)."""
+
+    cost_field: str
+    source: str
+    observed_at_utc: datetime
+    units: str
+    value_per_unit: Decimal
+    evidence_sha256: str
+
+    FIELDS = {
+        "cost_field": STR,
+        "source": STR,
+        "observed_at_utc": DT,
+        "units": STR,
+        "value_per_unit": DEC,
+        "evidence_sha256": SHA,
+    }
+
+    def _validate(self) -> None:
+        if self.cost_field not in COST_FIELDS:
+            raise fail(V.INVALID_COST, f"DynamicCostInput.cost_field must be one of {COST_FIELDS} (got {self.cost_field!r})")
+        if self.cost_field != "funding_cost_per_unit" and self.value_per_unit < 0:
+            raise fail(V.INVALID_COST, f"DynamicCostInput.value_per_unit for {self.cost_field} must be >= 0")
+
+
+@dataclass(frozen=True)
 class CostAssumptions(Record):
     """Round-trip ASSUMED costs per one unit of quantity, in the instrument's price currency (multiplier excluded).
 
     None means "not assessed". funding_cost_per_unit is signed (a negative value is an expected funding credit);
     every other cost is >= 0. Which costs are applicable depends on segment and direction (applicable_costs()).
+    `cost_profile_config_sha256` binds these assumptions to the exact Phase 1 `CostProfile` configuration.
+    `assumed_order_quantity` is required when `CostProfile` has non-zero per-order or per-contract fees.
+    `dynamic_inputs` carries immutable evidence for dynamic inputs (e.g. L1 spread, borrow, funding).
     """
 
     cost_model_id: str
@@ -429,15 +462,34 @@ class CostAssumptions(Record):
     tax_cost_per_unit: Optional[Decimal]
     borrow_cost_per_unit: Optional[Decimal]
     funding_cost_per_unit: Optional[Decimal]
+    cost_profile_config_sha256: str
+    assumed_order_quantity: Optional[Decimal] = None
+    dynamic_inputs: Tuple[DynamicCostInput, ...] = ()
 
     FIELDS = {"cost_model_id": STR, "cost_model_version": STR, "cost_model_effective_from_utc": DT, "price_currency": STR,
-              **{n: OPT(DEC) for n in COST_FIELDS}}
+              **{n: OPT(DEC) for n in COST_FIELDS},
+              "cost_profile_config_sha256": SHA,
+              "assumed_order_quantity": OPT(DEC),
+              "dynamic_inputs": TUP(REC(DynamicCostInput))}
 
     def _validate(self) -> None:
         for n in COST_FIELDS[:-1]:
             v = getattr(self, n)
             if v is not None and v < 0:
                 raise fail(V.INVALID_COST, f"{n} must be >= 0")
+        if self.assumed_order_quantity is not None and self.assumed_order_quantity <= 0:
+            raise fail(V.INVALID_COST, "assumed_order_quantity must be > 0")
+        seen: set[str] = set()
+        expected_unit = f"{self.price_currency}_PER_UNIT"
+        for di in self.dynamic_inputs:
+            if di.cost_field in seen:
+                raise fail(V.INVALID_COST, f"duplicate dynamic_inputs entry for {di.cost_field}")
+            seen.add(di.cost_field)
+            if di.units != expected_unit:
+                raise fail(V.INVALID_COST, f"DynamicCostInput.units must be {expected_unit!r} (got {di.units!r})")
+            val = getattr(self, di.cost_field)
+            if val is None or val != di.value_per_unit:
+                raise fail(V.INVALID_COST, f"CostAssumptions.{di.cost_field} must match DynamicCostInput.value_per_unit")
 
 
 def applicable_costs(segment: str, direction: Direction) -> Tuple[str, ...]:
@@ -798,6 +850,8 @@ class Prediction(Record):
                 raise fail(D.LOOKAHEAD_CALIBRATION_ARTIFACT, "a calibrator became available after the decision timestamp")
             if self.costs is not None and self.costs.cost_model_effective_from_utc > d:
                 raise fail(D.LOOKAHEAD_COST_MODEL, "the cost model became effective after the decision timestamp")
+            if self.costs is not None and any(di.observed_at_utc > d for di in self.costs.dynamic_inputs):
+                raise fail(D.LOOKAHEAD_COST_MODEL, "a dynamic cost input was observed after the decision timestamp")
 
     def _validate_direction_payload(self) -> None:
         directional = (self.entry, self.levels, self.costs, self.outcome_probabilities,
