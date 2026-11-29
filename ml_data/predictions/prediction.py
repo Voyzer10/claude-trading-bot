@@ -18,10 +18,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from enum import Enum
+import re
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from ..charts.spec import AVAILABILITY_AS_KNOWN, AVAILABILITY_EVENT_TIME, AVAILABILITY_MODES, INSTRUMENT_ID_RE
+from ..futures.config import CANDIDATE_INDEX_FUTURES_ROOTS
 from ..instruments.identity import compute_spec_hash
 from ..storage.canonical_schema import STANDARD_TIMEFRAMES_MINUTES
 from ._records import DEC, DT, ENUM, INT, OPT, REC, SCALAR_MAP, SHA, STR, TUP, Record, _check, content_id, decimal_places, fail
@@ -122,6 +124,16 @@ SUPPORTED_SEGMENTS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "CRYPTO_PERPETUALS": ("CRYPTO", ("PERPETUAL",)),
 }
 INDIA_UNDERLYINGS = ("NIFTY", "BANKNIFTY")   # no single-stock Indian F&O (Step 1 validation enforces the same)
+US_INDEX_FUTURES_ROOTS = CANDIDATE_INDEX_FUTURES_ROOTS  # ("ES", "MES", "NQ", "MNQ", "YM", "MYM", "RTY", "M2K")
+US_INDEX_FUTURES_UNDERLYINGS: Dict[str, str] = {
+    "ES": "SPX", "MES": "SPX",
+    "NQ": "NDX", "MNQ": "NDX",
+    "YM": "DJI", "MYM": "DJI",
+    "RTY": "RUT", "M2K": "RUT",
+}
+_US_INDEX_FUTURE_SYMBOL_RE = re.compile(
+    r"^(" + "|".join(US_INDEX_FUTURES_ROOTS) + r")([FGHJKMNQUVXZ]\d{1,2})$"
+)
 # v1 does not support short option writing (undefined risk) or uncollateralized spot-crypto shorting.
 SHORT_UNSUPPORTED_SEGMENTS = ("US_OPTIONS", "IN_INDEX_OPTIONS", "CRYPTO_SPOT")
 # Calendar identities allowed per segment (Step 1 calendar ids). The instrument specification's trading_calendar, when
@@ -148,6 +160,12 @@ SEGMENT_SESSION_KIND = {s: (SessionKind.CONTINUOUS if s.startswith("CRYPTO_") el
                         for s in SUPPORTED_SEGMENTS}
 
 
+def parse_us_index_future_root(symbol: str) -> Optional[str]:
+    """Return the exact Step 1 index-futures root if symbol is an allowed CME index future, else None."""
+    m = _US_INDEX_FUTURE_SYMBOL_RE.fullmatch(symbol.strip().upper())
+    return m.group(1) if m else None
+
+
 def check_instrument_scope(instrument_id: str, market: str, segment: str) -> None:
     if not isinstance(instrument_id, str) or not INSTRUMENT_ID_RE.match(instrument_id):
         raise fail(V.INVALID_INSTRUMENT_ID, f"instrument_id is not a Step 1 canonical v3 identity: {instrument_id!r}")
@@ -159,6 +177,21 @@ def check_instrument_scope(instrument_id: str, market: str, segment: str) -> Non
         raise fail(V.INSTRUMENT_SCOPE_MISMATCH, f"{instrument_id} does not match market {market!r} / segment {segment!r}")
     if market == "IN" and parts[3] not in INDIA_UNDERLYINGS:
         raise fail(V.INSTRUMENT_SCOPE_MISMATCH, f"Indian scope is NIFTY / BANKNIFTY only (got underlying {parts[3]!r})")
+    if segment == "US_FUTURES":
+        if len(parts) < 6:
+            raise fail(V.INSTRUMENT_SCOPE_MISMATCH, f"US_FUTURES canonical identity missing contract symbol: {instrument_id!r}")
+        root = parse_us_index_future_root(parts[5])
+        if root is None or root not in US_INDEX_FUTURES_ROOTS:
+            raise fail(
+                V.INSTRUMENT_SCOPE_MISMATCH,
+                f"US_FUTURES scope is restricted to {US_INDEX_FUTURES_ROOTS} index futures (got {parts[5]!r})",
+            )
+        expected_und = US_INDEX_FUTURES_UNDERLYINGS[root]
+        if parts[3] not in (expected_und, root):
+            raise fail(
+                V.INSTRUMENT_SCOPE_MISMATCH,
+                f"US_FUTURES root {root} requires underlying {expected_und!r} (got {parts[3]!r})",
+            )
 
 
 # ---------------------------------------------------------------------------------------------- nested records
@@ -183,16 +216,23 @@ class ModelProvenance(Record):
     decision_policy_effective_from_utc: datetime
     label_definition_id: str
     label_definition_version: str
+    label_definition_artifact_sha256: str
+    label_definition_effective_from_utc: datetime
+    label_definition_available_at_utc: datetime
 
     FIELDS = {"model_id": STR, "model_version": STR, "model_artifact_sha256": SHA, "training_data_end_utc": DT,
               "model_trained_at_utc": DT, "model_available_at_utc": DT, "feature_set_id": STR,
               "feature_set_version": STR, "feature_set_available_at_utc": DT, "feature_snapshot_id": SHA,
               "decision_policy_id": STR, "decision_policy_version": STR, "decision_policy_effective_from_utc": DT,
-              "label_definition_id": STR, "label_definition_version": STR}
+              "label_definition_id": STR, "label_definition_version": STR,
+              "label_definition_artifact_sha256": SHA, "label_definition_effective_from_utc": DT,
+              "label_definition_available_at_utc": DT}
 
     def _validate(self) -> None:
         if not self.training_data_end_utc <= self.model_trained_at_utc <= self.model_available_at_utc:
             raise fail(V.TIMESTAMP_ORDER, "require training_data_end <= model_trained_at <= model_available_at")
+        if self.label_definition_effective_from_utc > self.label_definition_available_at_utc:
+            raise fail(V.TIMESTAMP_ORDER, "require label_definition_effective_from <= label_definition_available_at")
 
 
 @dataclass(frozen=True)
@@ -296,10 +336,14 @@ class HorizonSpec(Record):
                 raise fail(V.SESSION_BOUNDARY_VIOLATION,
                            f"horizon ends {self.expected_end_utc.isoformat()} after the session close "
                            f"{self.session_close_utc.isoformat()}; intraday predictions never extend past the close")
-            local_day = self.session_open_utc.astimezone(ZoneInfo(tz)).date().isoformat()  # type: ignore[union-attr]
-            if self.session_id != f"{canonical_calendar(self.calendar_id)}_{local_day}":
+            if self.session_close_utc - self.session_open_utc > MAX_HORIZON:  # type: ignore[operator]
+                raise fail(V.INVALID_HORIZON, f"intraday session duration cannot exceed {MAX_HORIZON}")
+            cal_canon = canonical_calendar(self.calendar_id)
+            anchor_dt = self.session_close_utc if cal_canon == "XCME_GLOBEX" else self.session_open_utc
+            local_day = anchor_dt.astimezone(ZoneInfo(tz)).date().isoformat()  # type: ignore[union-attr]
+            if self.session_id != f"{cal_canon}_{local_day}":
                 raise fail(V.CALENDAR_MISMATCH, f"session_id must be '<calendar_id>_<exchange-local session date>' "
-                                                f"({canonical_calendar(self.calendar_id)}_{local_day})")
+                                                f"({cal_canon}_{local_day})")
         elif any(x is not None for x in sess):
             raise fail(V.INVALID_HORIZON, "a continuous (24/7) horizon has no session_id / open / close")
 
@@ -682,6 +726,16 @@ class Prediction(Record):
             raise fail(V.CALENDAR_MISMATCH, f"horizon calendar {cal} differs from the instrument spec's trading_calendar {spec_cal}")
         if spec_cal is None and self.horizon.session_kind is SessionKind.EXCHANGE_SESSION:
             raise fail(V.CALENDAR_MISMATCH, "an exchange-traded instrument spec must name its trading_calendar")
+        if self.segment == "US_FUTURES":
+            root = parse_us_index_future_root(self.instrument_id.split("#")[0].split(":")[-1])
+            und_spec = spec.get("underlying_instrument_id")
+            if root is not None and isinstance(und_spec, str) and und_spec:
+                und_parts = und_spec.split("#")[0].split(":")
+                if len(und_parts) >= 4 and und_parts[3] != US_INDEX_FUTURES_UNDERLYINGS[root]:
+                    raise fail(
+                        V.INSTRUMENT_SCOPE_MISMATCH,
+                        f"US_FUTURES spec underlying {und_spec!r} does not match {root} ({US_INDEX_FUTURES_UNDERLYINGS[root]})",
+                    )
         if self.costs is not None:
             cur = self.spec_price_currency
             if cur is not None and self.costs.price_currency != cur:
@@ -738,6 +792,8 @@ class Prediction(Record):
                 raise fail(D.LOOKAHEAD_FEATURE_SET, "the feature-set version became available after the decision timestamp")
             if m.decision_policy_effective_from_utc > d:
                 raise fail(D.LOOKAHEAD_DECISION_POLICY, "the decision policy became effective after the decision timestamp")
+            if m.label_definition_effective_from_utc > d or m.label_definition_available_at_utc > d:
+                raise fail(D.LOOKAHEAD_LABEL_DEFINITION, "the label definition became effective/available after the decision timestamp")
             if any(c.available_at_utc > d for c in calibs):
                 raise fail(D.LOOKAHEAD_CALIBRATION_ARTIFACT, "a calibrator became available after the decision timestamp")
             if self.costs is not None and self.costs.cost_model_effective_from_utc > d:
@@ -816,6 +872,14 @@ class Prediction(Record):
     @property
     def is_directional(self) -> bool:
         return self.direction is not Direction.NO_TRADE
+
+    @property
+    def is_label_definition_known_at_decision(self) -> bool:
+        m = self.model
+        return (
+            m.label_definition_effective_from_utc <= self.decision_timestamp_utc
+            and m.label_definition_available_at_utc <= self.decision_timestamp_utc
+        )
 
     @property
     def confidence(self) -> Decimal:

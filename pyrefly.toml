@@ -1,0 +1,16 @@
+# Pyrefly configuration for the claude-trading-bot Python project.
+# Ensures IDE type-checking resolves first-party packages (e.g. `ml_data`)
+# and the local `.venv` interpreter even when the parent folder `e:\trading-bot`
+# is opened as the workspace root.
+
+project-includes = ["."]
+project-excludes = [
+    "**/.venv/**",
+    "**/node_modules/**",
+    "**/.next/**",
+    "**/__pycache__/**",
+    "**/trader/**",
+    "**/us/trader/**",
+]
+search-path = ["."]
+python-interpreter-path = ".venv/Scripts/python.exe"

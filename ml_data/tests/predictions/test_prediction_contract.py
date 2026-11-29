@@ -54,9 +54,23 @@ from ml_data.predictions import (
     is_execution_eligible,
     verify_risk_assessment,
 )
+from ml_data.calendars.crypto import CryptoCalendarAdapter
+from ml_data.calendars.india import IndiaNSECalendarAdapter
 from ml_data.calendars.us_equity import USEquityCalendarAdapter
+from ml_data.charts import ChartSpec, DataSnapshot, build_data_snapshot
 from ml_data.instruments.identity import compute_spec_hash
+from ml_data.instruments.schemas import InstrumentSpecVersion
+from ml_data.predictions import (
+    AuthoritativeSnapshotStore,
+    LabelDefinitionArtifact,
+    StaticInstrumentResolver,
+    StaticLabelDefinitionResolver,
+    StaticRiskEvidenceResolver,
+    StaticRiskPolicyResolver,
+    TrustedRiskPolicy,
+)
 from ml_data.predictions import reason_codes
+from ml_data.storage import CanonicalCandle, DatasetManifest
 from ml_data.tests.fixtures import build_all_fixtures
 
 UTC = timezone.utc
@@ -73,15 +87,103 @@ CAL = CalibrationRef("ISOTONIC", "1.0.0", "c" * 64, "calibration_ds_v1", datetim
 MODEL = ModelProvenance("gbm_direction", "1.0.0", "a" * 64, datetime(2025, 12, 31, tzinfo=UTC),
                         datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC), "intraday_fs", "1",
                         datetime(2025, 12, 1, tzinfo=UTC), "b" * 64, "policy_v1", "1.0.0",
-                        datetime(2025, 12, 1, tzinfo=UTC), "tb_label", "1.0.0")
+                        datetime(2025, 12, 1, tzinfo=UTC), "tb_label", "1.0.0",
+                        "e" * 64, datetime(2025, 12, 1, tzinfo=UTC), datetime(2025, 12, 1, tzinfo=UTC))
 FIXTURES = build_all_fixtures()
 SPECS = {k: FIXTURES[k].spec_dict() for k in ("aapl", "nifty_fut", "btc_perp", "aapl_call", "nifty_ce", "btc_spot", "es_fut")}
 XNYS = USEquityCalendarAdapter(calendar_id="XNYS")
+XNSE = IndiaNSECalendarAdapter()
+CRYPTO_CAL = CryptoCalendarAdapter()
+
+SPEC_RECORDED_AT = datetime(2025, 12, 31, tzinfo=UTC)
+
+
+def build_test_provenance() -> tuple[StaticInstrumentResolver, AuthoritativeSnapshotStore, dict[str, str]]:
+    """Real Step 1 InstrumentSpecVersion records + real Step 2 DataSnapshot/DatasetManifest fixtures for tests."""
+    insts = {inst.instrument_id: inst for inst in FIXTURES.values()}
+    hists = {
+        inst.instrument_id: (
+            InstrumentSpecVersion(
+                version_id=1,
+                instrument_id=inst.instrument_id,
+                effective_from=None,
+                effective_to=None,
+                spec_hash=compute_spec_hash(inst.spec_dict()),
+                specification=inst.spec_dict(),
+                recorded_at=SPEC_RECORDED_AT,
+            ),
+        )
+        for inst in FIXTURES.values()
+    }
+    resolver = StaticInstrumentResolver(instruments=insts, spec_histories=hists)
+    store = AuthoritativeSnapshotStore()
+    ds_ids: dict[str, str] = {}
+
+    def _add(key: str, inst_key: str, *, decision: datetime, cal: Any, cal_id: str, cal_ver: str,
+             provider: str, feed: str, session_id: str, trading_session: str, bar_end: datetime) -> None:
+        inst = FIXTURES[inst_key]
+        bar_start = bar_end - timedelta(minutes=5)
+        c = CanonicalCandle(
+            instrument_id=inst.instrument_id, market=inst.market.value, asset_class=inst.asset_class.value,
+            segment=inst.segment.value, exchange=inst.exchange, provider=provider,
+            provider_symbol=inst.trading_symbol, provider_instrument_id=inst.trading_symbol,
+            timestamp_start_utc=bar_start, timestamp_end_utc=bar_end, event_time_utc=bar_end,
+            received_at_utc=bar_end, timeframe="5m", trading_date=bar_end.date(),
+            trading_session=trading_session, session_id=session_id, calendar_id=cal_id, calendar_version=cal_ver,
+            open=D("100"), high=D("101"), low=D("99"), close=D("100"), volume=D("10"),
+            provider_feed=feed, source_snapshot_id="snap-1", source_record_id=f"rec-{key}",
+            dataset_version="v1", adjustment_mode="RAW", retrieval_run_id="run-1", quality_status="VERIFIED",
+        )
+        man = DatasetManifest(
+            dataset_id=f"ds_{key}", dataset_version="v1", schema_version="1.0.0",
+            markets=[inst.market.value], providers=[provider], feeds=[feed], instrument_ids=[inst.instrument_id],
+            requested_start_utc=bar_start.isoformat(), requested_end_utc=bar_end.isoformat(),
+            actual_start_utc=bar_start.isoformat(), actual_end_utc=bar_end.isoformat(),
+            source_snapshot_ids=["snap-1"], adjustment_modes=["RAW"], calendar_versions=[f"{cal_id}:{cal_ver}"],
+            row_count=1, duplicate_count=0, invalid_count=0, missing_timestamps_count=0,
+            pagination_complete=True, quality_summary={"status": "VERIFIED"},
+            file_paths=[f"part-{key}.parquet"], file_sha256s={f"part-{key}.parquet": "f" * 64},
+            created_at_utc=bar_end.isoformat(), git_commit=None,
+        )
+        ds = build_data_snapshot(
+            instrument_id=inst.instrument_id, timeframe="5m", decision_timestamp_utc=decision,
+            availability_mode="AS_KNOWN_AT_DECISION", visible_candles=[c], warmup_candles=[],
+            dataset_manifest=man, instrument_spec_version=hists[inst.instrument_id][0], calendar=cal,
+        )
+        store.add_data_snapshot(ds, dataset_manifest=man, visible_candles=[c], calendar=cal)
+        ds_ids[key] = ds.data_snapshot_id
+
+    _add("aapl", "aapl", decision=DEC, cal=XNYS, cal_id="XNYS", cal_ver="2026.1",
+         provider="alpaca", feed="iex", session_id="XNYS_2026-01-05", trading_session="REGULAR",
+         bar_end=datetime(2026, 1, 5, 15, 0, tzinfo=UTC))
+    _add("btc_perp", "btc_perp", decision=DEC, cal=CRYPTO_CAL, cal_id="CRYPTO_24_7", cal_ver="2026.1",
+         provider="binance", feed="ws", session_id="CRYPTO_2026-01-05", trading_session="CONTINUOUS",
+         bar_end=datetime(2026, 1, 5, 15, 0, tzinfo=UTC))
+    _add("nifty_fut", "nifty_fut", decision=datetime(2026, 1, 5, 5, 0, 2, tzinfo=UTC),
+         cal=XNSE, cal_id="XNSE", cal_ver="1.0.0", provider="kite", feed="kite",
+         session_id="XNSE_2026-01-05", trading_session="REGULAR",
+         bar_end=datetime(2026, 1, 5, 5, 0, tzinfo=UTC))
+    return resolver, store, ds_ids
+
+
+REGISTRY, SNAPSHOTS, REAL_DS_IDS = build_test_provenance()
+DEFAULT_DS_ID = REAL_DS_IDS["aapl"]
+LABEL_ARTIFACT = LabelDefinitionArtifact(
+    label_definition_id=MODEL.label_definition_id,
+    label_definition_version=MODEL.label_definition_version,
+    artifact_sha256=MODEL.label_definition_artifact_sha256,
+    effective_from_utc=MODEL.label_definition_effective_from_utc,
+    available_at_utc=MODEL.label_definition_available_at_utc,
+)
+LABELS = StaticLabelDefinitionResolver((LABEL_ARTIFACT,))
 
 
 def spec_inputs(key: str, **over) -> dict:
     spec = SPECS[key]
-    return dict(instrument_specification=spec, instrument_spec_hash=compute_spec_hash(spec), **over)
+    extra = {}
+    if key in REAL_DS_IDS and "data_snapshot_ids" not in over:
+        extra["data_snapshot_ids"] = (REAL_DS_IDS[key],)
+    return dict(instrument_specification=spec, instrument_spec_hash=compute_spec_hash(spec), **extra, **over)
 
 
 def code(exc_info) -> str:
@@ -89,10 +191,10 @@ def code(exc_info) -> str:
 
 
 def inputs(decision=DEC, **over) -> InputProvenance:
-    base = dict(availability_mode="AS_KNOWN_AT_DECISION", data_snapshot_ids=("d" * 64,), chart_snapshot_ids=(),
+    base = dict(availability_mode="AS_KNOWN_AT_DECISION", chart_snapshot_ids=(),
                 max_input_event_time_utc=decision - timedelta(seconds=2),
                 max_input_received_at_utc=decision - timedelta(seconds=1), feature_snapshot_as_of_utc=decision,
-                instrument_spec_version_id=1, instrument_spec_recorded_at_utc=datetime(2025, 12, 31, tzinfo=UTC),
+                instrument_spec_version_id=1, instrument_spec_recorded_at_utc=SPEC_RECORDED_AT,
                 **spec_inputs("aapl"))
     base.update(over)
     return InputProvenance(**base)
@@ -618,20 +720,50 @@ def test_valid_expired_and_invalidated_are_distinct() -> None:
         dataclasses.replace(valid, expiry_reasons=(ExpiryReasonCode.EXPIRATION_REACHED,))
 
 
-KILL = LimitCheck.evaluate("kill_switch", LimitKind.KILL_SWITCH, "1", observed_flag=False)
+EV_TS = DEC + timedelta(seconds=10)
+EV_KW = dict(observed_at_utc=EV_TS, evidence_source_id="risk_obs_v1", evidence_reference="snap:risk:1",
+             evidence_version="1.0.0", max_evidence_age_seconds=30)
+KILL = LimitCheck.evaluate("kill_switch", LimitKind.KILL_SWITCH, "1", observed_flag=False,
+                           observed_at_utc=EV_TS, evidence_source_id="risk_obs_v1",
+                           evidence_reference="snap:kill:1", evidence_version="1.0.0", max_evidence_age_seconds=10)
 HARD = [KILL,
-        LimitCheck.evaluate("daily_loss", LimitKind.DAILY_LOSS_LIMIT, "1", observed_value=D("120"), limit_value=D("150")),
-        LimitCheck.evaluate("position", LimitKind.POSITION_LIMIT, "1", observed_value=D("1"), limit_value=D("3")),
-        LimitCheck.evaluate("exposure", LimitKind.EXPOSURE_LIMIT, "1", observed_value=D("2000"), limit_value=D("5000")),
-        LimitCheck.evaluate("restricted", LimitKind.RESTRICTED_INSTRUMENT, "1", observed_flag=False)]
-KILLED = LimitCheck.evaluate("kill_switch", LimitKind.KILL_SWITCH, "1", observed_flag=True)
-MIN_R = LimitCheck.evaluate("min_net_r", LimitKind.MIN_EXPECTED_NET_R, "1", observed_value=D("0.745"), limit_value=D("0.8"))
+        LimitCheck.evaluate("daily_loss", LimitKind.DAILY_LOSS_LIMIT, "1", observed_value=D("120"), limit_value=D("150"), **EV_KW),
+        LimitCheck.evaluate("position", LimitKind.POSITION_LIMIT, "1", observed_value=D("1"), limit_value=D("3"), **EV_KW),
+        LimitCheck.evaluate("exposure", LimitKind.EXPOSURE_LIMIT, "1", observed_value=D("2000"), limit_value=D("5000"), **EV_KW),
+        LimitCheck.evaluate("restricted", LimitKind.RESTRICTED_INSTRUMENT, "1", observed_flag=False,
+                            observed_at_utc=EV_TS, evidence_source_id="ref_lists_v1",
+                            evidence_reference="snap:restricted:1", evidence_version="1.0.0", max_evidence_age_seconds=300)]
+KILLED = LimitCheck.evaluate("kill_switch", LimitKind.KILL_SWITCH, "1", observed_flag=True,
+                             observed_at_utc=EV_TS, evidence_source_id="risk_obs_v1",
+                             evidence_reference="snap:kill:1", evidence_version="1.0.0", max_evidence_age_seconds=10)
+MIN_R = LimitCheck.evaluate("min_net_r", LimitKind.MIN_EXPECTED_NET_R, "1", observed_value=D("0.745"), limit_value=D("0.8"), **EV_KW)
+EVIDENCE = StaticRiskEvidenceResolver()
+EVIDENCE.add_from_checks(HARD + [MIN_R], instrument_id=AAPL)
+TRUSTED_POLICY = TrustedRiskPolicy.create(risk_policy_id="us_paper_risk", risk_policy_version="1.0.0")
+POLICIES = StaticRiskPolicyResolver((TRUSTED_POLICY,))
+_UNSET = object()
 
 
-def assess(p, st, checks=HARD, overrides=(), at=None, calendar=XNYS, **kw):
-    return assess_prediction(p, st, risk_policy_id="us_paper_risk", risk_policy_version="1.0.0",
-                             assessed_at_utc=at or st.evaluated_at_utc, limit_checks=checks, overrides=overrides,
-                             calendar=calendar, **kw)
+def assess(p, st, checks=HARD, overrides=(), at=None, calendar=XNYS,
+           registry=REGISTRY, snapshot_resolver=SNAPSHOTS, label_resolver=LABELS,
+           evidence_resolver=_UNSET, policy_resolver=_UNSET,
+           risk_policy_id="us_paper_risk", risk_policy_version="1.0.0", **kw):
+    eval_at = at or st.evaluated_at_utc
+    if checks is HARD:
+        use_checks = [dataclasses.replace(c, observed_at_utc=eval_at) for c in checks]
+    else:
+        use_checks = list(checks)
+    if evidence_resolver is _UNSET:
+        ev_res = StaticRiskEvidenceResolver()
+        ev_res.add_from_checks(use_checks, instrument_id=p.instrument_id)
+    else:
+        ev_res = evidence_resolver
+    pol_res = POLICIES if policy_resolver is _UNSET else policy_resolver
+    return assess_prediction(p, st, risk_policy_id=risk_policy_id, risk_policy_version=risk_policy_version,
+                             assessed_at_utc=eval_at, limit_checks=use_checks, overrides=overrides,
+                             calendar=calendar, registry=registry, snapshot_resolver=snapshot_resolver,
+                             label_resolver=label_resolver, evidence_resolver=ev_res,
+                             policy_resolver=pol_res, **kw)
 
 
 def override(**over) -> RiskOverride:
@@ -646,8 +778,14 @@ def test_approval_rejection_and_eligibility() -> None:
     p = make(long_kw())
     st = state_at(p, DEC + timedelta(seconds=10))
     ok = assess(p, st)
-    assert ok.status is RiskStatus.APPROVED and is_execution_eligible(p, st, ok, calendar=XNYS)
-    verify_risk_assessment(ok, p, st, calendar=XNYS)
+    assert ok.status is RiskStatus.APPROVED and is_execution_eligible(
+        p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+    )
+    verify_risk_assessment(
+        ok, p, st, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+    )
     assert RiskAssessment.from_json(ok.to_json()) == ok
 
 
@@ -718,7 +856,10 @@ def test_override_rules_and_hard_controls() -> None:
     assert rejected.rejection_reasons == (RiskRejectionCode.MIN_EXPECTED_NET_R,)
     approved = assess(p, st, HARD + [MIN_R], overrides=[override()])
     assert approved.status is RiskStatus.APPROVED and approved.overrides[0].authorized_by == "ansh"
-    verify_risk_assessment(approved, p, st, calendar=XNYS)
+    verify_risk_assessment(
+        approved, p, st, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+    )
     expired_ovr = override(granted_at_utc=DEC - timedelta(hours=2), expires_at_utc=DEC - timedelta(hours=1))
     assert assess(p, st, HARD + [MIN_R], overrides=[expired_ovr]).status is RiskStatus.REJECTED
     for bad in (dict(expires_at_utc=DEC), dict(expires_at_utc=DEC + timedelta(hours=9)), dict(overridden_limit_ids=()),
@@ -736,7 +877,8 @@ def test_override_rules_and_hard_controls() -> None:
             assess(p, st, killed, overrides=[override(overridden_limit_ids=(lid,))])
         assert code(e) == ValidationFailureCode.HARD_CONTROL_OVERRIDE.value
     with pytest.raises(PredictionContractError):                    # a hard control cannot be relabelled soft
-        LimitCheck("kill_switch", LimitKind.KILL_SWITCH, "1", CheckResult.FAIL, False, None, None, True)
+        LimitCheck("kill_switch", LimitKind.KILL_SWITCH, "1", CheckResult.FAIL, False, None, None, True,
+                   EV_TS, "risk_obs_v1", "snap:kill:1", "1.0.0", 10)
     forged = {**json.loads(assess(p, st, killed).to_json()), "status": "APPROVED", "rejection_reasons": []}
     with pytest.raises(RiskAssessmentContractError):
         RiskAssessment.from_dict(forged)
@@ -747,7 +889,8 @@ def test_verification_detects_forged_or_mismatched_assessments() -> None:
     st = state_at(p, DEC + timedelta(seconds=10))
     ok = assess(p, st)
     with pytest.raises(RiskAssessmentContractError):
-        verify_risk_assessment(ok, q, state_at(q, DEC + timedelta(seconds=10), last_price=D("99.98")), calendar=XNYS)
+        verify_risk_assessment(ok, q, state_at(q, DEC + timedelta(seconds=10), last_price=D("99.98")),
+                               calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS)
     later = state_at(p, DEC + timedelta(seconds=20))
     assert not is_execution_eligible(p, later, ok)                  # bound to the exact state it assessed
     min_r_rejected = assess(p, st, HARD + [MIN_R])

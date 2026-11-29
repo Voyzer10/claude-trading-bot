@@ -33,6 +33,7 @@ from ml_data.predictions import (
     RiskStatus,
     SessionKind,
     SessionVerification,
+    StaticRiskEvidenceResolver,
     Uncertainty,
     UncertaintyUnavailableReason,
     UsageClass,
@@ -50,10 +51,17 @@ from .test_prediction_contract import (
     BTC_PERP,
     CAL,
     DEC,
+    EV_KW,
+    EV_TS,
+    EVIDENCE,
     HARD,
     KILL,
+    LABELS,
     MODEL,
     NIFTY_FUT,
+    POLICIES,
+    REGISTRY,
+    SNAPSHOTS,
     SPECS,
     XNYS,
     assess,
@@ -117,7 +125,7 @@ def nifty_kw(**over):
 
 def crypto_horizon(start=DEC, bars=12):
     return HorizonSpec.build(timeframe="5m", horizon_bars=bars, start_utc=start, session_kind=SessionKind.CONTINUOUS,
-                             calendar_id="CRYPTO_24_7", calendar_version="1.0.0")
+                             calendar_id="CRYPTO_24_7", calendar_version="2026.1")
 
 
 def perp_kw(**over):
@@ -206,18 +214,30 @@ def test_state_id_binding_and_altered_state_record() -> None:
     assert ok.prediction_state_id == st.state_id
     other = state_at(p, T10 + timedelta(seconds=1))
     with pytest.raises(RiskAssessmentContractError) as e:
-        verify_risk_assessment(ok, p, other, calendar=XNYS)
+        verify_risk_assessment(
+            ok, p, other, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+            label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        )
     assert code(e) == V.STATE_MISMATCH.value
-    assert not is_execution_eligible(p, other, ok, calendar=XNYS)
+    assert not is_execution_eligible(
+        p, other, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+    )
     with pytest.raises(PredictionContractError) as e:               # id no longer matches the content
         PredictionStateRecord.from_dict({**json.loads(st.to_json()), "last_price": "100.01"})
     assert code(e) == V.STATE_MISMATCH.value
     altered = rehash_state(st, last_price=D("100.05"))             # consistent id, different evidence
     with pytest.raises(PredictionContractError):
-        verify_risk_assessment(ok, p, altered, calendar=XNYS)
+        verify_risk_assessment(
+            ok, p, altered, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+            label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        )
     rebound = RiskAssessment.from_dict(rehash_assessment(ok, prediction_state_id=other.state_id))
     with pytest.raises(RiskAssessmentContractError) as e:           # assessment re-pointed at another state id
-        verify_risk_assessment(rebound, p, st, calendar=XNYS)
+        verify_risk_assessment(
+            rebound, p, st, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+            label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+        )
     assert code(e) == V.STATE_MISMATCH.value
 
 
@@ -227,7 +247,10 @@ def test_valid_fresh_state_still_permits_approval() -> None:
     verify_prediction_state(st, p)
     ok = assess(p, st)
     assert ok.status is RiskStatus.APPROVED and ok.session_verification is SessionVerification.VERIFIED
-    assert is_execution_eligible(p, st, ok, calendar=XNYS)
+    assert is_execution_eligible(
+        p, st, ok, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=EVIDENCE, policy_resolver=POLICIES,
+    )
     assert PredictionStateRecord.from_json(st.to_json()) == st and RiskAssessment.from_json(ok.to_json()) == ok
 
 
@@ -245,13 +268,16 @@ def test_valid_fresh_state_still_permits_approval() -> None:
 def test_contradictory_pass_is_rejected(kind, observed, limit) -> None:
     hard = kind in (LimitKind.DAILY_LOSS_LIMIT, LimitKind.POSITION_LIMIT, LimitKind.EXPOSURE_LIMIT)
     with pytest.raises(RiskAssessmentContractError) as e:
-        LimitCheck("custom_id_x", kind, "1", CheckResult.PASS, hard, D(observed), D(limit), None)
+        LimitCheck("custom_id_x", kind, "1", CheckResult.PASS, hard, D(observed), D(limit), None,
+                   EV_TS, "risk_obs_v1", "snap:risk:1", "1.0.0", 30)
     assert code(e) == V.INCONSISTENT_LIMIT_EVIDENCE.value
     d = {"limit_id": "custom_id_x", "limit_kind": kind.value, "limit_version": "1", "result": "PASS",
-         "is_hard_control": hard, "observed_value": observed, "limit_value": limit, "observed_flag": None}
+         "is_hard_control": hard, "observed_value": observed, "limit_value": limit, "observed_flag": None,
+         "observed_at_utc": EV_TS.isoformat(), "evidence_source_id": "risk_obs_v1",
+         "evidence_reference": "snap:risk:1", "evidence_version": "1.0.0", "max_evidence_age_seconds": 30}
     with pytest.raises(RiskAssessmentContractError):                # same check on JSON deserialization
         LimitCheck.from_dict(d)
-    assert LimitCheck.evaluate("c", kind, "1", observed_value=D(observed), limit_value=D(limit)).result is CheckResult.FAIL
+    assert LimitCheck.evaluate("c", kind, "1", observed_value=D(observed), limit_value=D(limit), **EV_KW).result is CheckResult.FAIL
 
 
 def test_original_unsafe_case_exposure_9999_cannot_approve() -> None:
@@ -265,11 +291,11 @@ def test_original_unsafe_case_exposure_9999_cannot_approve() -> None:
         RiskAssessment.from_dict(rehash_assessment(ok, limit_checks=d["limit_checks"]))
     assert code(e) == V.INCONSISTENT_LIMIT_EVIDENCE.value
     honest = [c if c.limit_kind is not LimitKind.EXPOSURE_LIMIT else
-              LimitCheck.evaluate("exposure", LimitKind.EXPOSURE_LIMIT, "1", observed_value=D("9999"), limit_value=D("5000"))
+              LimitCheck.evaluate("exposure", LimitKind.EXPOSURE_LIMIT, "1", observed_value=D("9999"), limit_value=D("5000"), **EV_KW)
               for c in HARD]
     rej = assess(p, st, honest)
     assert rej.status is RiskStatus.REJECTED and rej.rejection_reasons == (RiskRejectionCode.EXPOSURE_LIMIT,)
-    assert not is_execution_eligible(p, st, rej, calendar=XNYS)
+    assert not is_execution_eligible(p, st, rej, calendar=XNYS, registry=REGISTRY, snapshot_resolver=SNAPSHOTS)
 
 
 def test_correct_pass_fail_and_boundaries() -> None:
@@ -283,15 +309,16 @@ def test_correct_pass_fail_and_boundaries() -> None:
         (LimitKind.MAX_TRADES_PER_DAY, "3", "3", CheckResult.PASS),
     ]
     for kind, o, l, want in cases:
-        assert LimitCheck.evaluate("x", kind, "1", observed_value=D(o), limit_value=D(l)).result is want
+        assert LimitCheck.evaluate("x", kind, "1", observed_value=D(o), limit_value=D(l), **EV_KW).result is want
     flags = [(LimitKind.KILL_SWITCH, False, CheckResult.PASS), (LimitKind.KILL_SWITCH, True, CheckResult.FAIL),
              (LimitKind.RESTRICTED_INSTRUMENT, False, CheckResult.PASS), (LimitKind.RESTRICTED_INSTRUMENT, True, CheckResult.FAIL),
              (LimitKind.TRADING_WINDOW, True, CheckResult.PASS), (LimitKind.TRADING_WINDOW, False, CheckResult.FAIL)]
     for kind, flag, want in flags:
-        assert LimitCheck.evaluate("x", kind, "1", observed_flag=flag).result is want
+        assert LimitCheck.evaluate("x", kind, "1", observed_flag=flag, **EV_KW).result is want
         with pytest.raises(RiskAssessmentContractError):
             LimitCheck("x", kind, "1", CheckResult.FAIL if want is CheckResult.PASS else CheckResult.PASS,
-                       kind in (LimitKind.KILL_SWITCH, LimitKind.RESTRICTED_INSTRUMENT), None, None, flag)
+                       kind in (LimitKind.KILL_SWITCH, LimitKind.RESTRICTED_INSTRUMENT), None, None, flag,
+                       EV_TS, "risk_obs_v1", "snap:risk:1", "1.0.0", 30)
 
 
 def test_missing_or_mistyped_limit_evidence() -> None:
@@ -308,11 +335,11 @@ def test_missing_or_mistyped_limit_evidence() -> None:
     ]
     for kind, kw in bad:
         with pytest.raises(RiskAssessmentContractError) as e:
-            LimitCheck.evaluate("x", kind, "1", **kw)
+            LimitCheck.evaluate("x", kind, "1", **EV_KW, **kw)
         assert code(e) in (V.MISSING_LIMIT_EVIDENCE.value, V.INCONSISTENT_LIMIT_EVIDENCE.value)
     for hard_kind in (LimitKind.KILL_SWITCH, LimitKind.DAILY_LOSS_LIMIT, LimitKind.POSITION_LIMIT,
                       LimitKind.EXPOSURE_LIMIT, LimitKind.RESTRICTED_INSTRUMENT):
-        good = LimitCheck.evaluate("soft_looking_name", hard_kind, "1",
+        good = LimitCheck.evaluate("soft_looking_name", hard_kind, "1", **EV_KW,
                                    **(dict(observed_flag=False) if hard_kind in (LimitKind.KILL_SWITCH, LimitKind.RESTRICTED_INSTRUMENT)
                                       else dict(observed_value=D("1"), limit_value=D("2"))))
         assert good.is_hard_control                                 # the id cannot make a hard control soft
@@ -321,9 +348,9 @@ def test_missing_or_mistyped_limit_evidence() -> None:
     p = make(long_kw())
     with pytest.raises(RiskAssessmentContractError) as e:           # MIN_EXPECTED_NET_R must use the prediction's value
         assess(p, state_at(p, T10), HARD + [LimitCheck.evaluate("min_r", LimitKind.MIN_EXPECTED_NET_R, "1",
-                                                                 observed_value=D("2"), limit_value=D("0.5"))])
+                                                                 observed_value=D("2"), limit_value=D("0.5"), **EV_KW)])
     assert code(e) == V.PREDICTION_MISMATCH.value
-    window = LimitCheck.evaluate("window", LimitKind.TRADING_WINDOW, "1", observed_flag=False)
+    window = LimitCheck.evaluate("window", LimitKind.TRADING_WINDOW, "1", observed_flag=False, **EV_KW)
     assert assess(p, state_at(p, T10), HARD + [window]).rejection_reasons == (RiskRejectionCode.TRADING_WINDOW,)
 
 
@@ -465,9 +492,14 @@ def test_session_evidence_must_be_calendar_verified_for_approval() -> None:
     assert not is_execution_eligible(p, st, ok)                     # verification without the calendar fails closed
     perp = make(perp_kw())
     pst = state_at(perp, T10)
+    perp_ev = StaticRiskEvidenceResolver()
+    perp_ev.add_from_checks([dataclasses.replace(c, observed_at_utc=T10) for c in HARD], instrument_id=perp.instrument_id)
     crypto = assess(perp, pst, calendar=None)
     assert crypto.session_verification is SessionVerification.NOT_REQUIRED and crypto.status is RiskStatus.APPROVED
-    assert is_execution_eligible(perp, pst, crypto)
+    assert is_execution_eligible(
+        perp, pst, crypto, registry=REGISTRY, snapshot_resolver=SNAPSHOTS,
+        label_resolver=LABELS, evidence_resolver=perp_ev, policy_resolver=POLICIES,
+    )
 
 
 # ================================================================================================ P2-6 alignment

@@ -1,7 +1,7 @@
 # Phase 0 — Step 3: Prediction Contract
 
 **Proposed Contract Version**: `1.0.0` (`PREDICTION_CONTRACT_VERSION = "1.0.0"`, `RISK_ASSESSMENT_CONTRACT_VERSION = "1.0.0"`)
-**Status**: Proposed, with the independent-review remediation applied (P1-1…P1-4, P2-5…P2-7). Awaiting independent review. Not self-approved.
+**Status**: Proposed, with final independent-review provenance, freshness and cross-market calendar remediation applied. Awaiting independent review. Not self-approved.
 **Depends on (frozen, unchanged)**: Step 1 Canonical Market-Data Contract `1.0.0`; Step 2 Chart Contract `1.0.0`
 **Implementation**: `ml_data/predictions/` (contract and validation only).
 **Not included**: model training, features, inference, backtesting, labels, a Risk Engine, orders or broker calls.
@@ -68,19 +68,19 @@ There is no existing ML prediction module. The repository-root `risk.py` named i
 | A6 | R denominator | Initial risk = gross price distance \|E − SL\| per unit (no costs) | Matches standard trading R. Costs enter only the numerator, so gross R and net R share one denominator |
 | A7 | Costs: required or optional? | Applicable costs depend on segment and direction (§7.2). Missing applicable costs make expected net R `UNAVAILABLE`, not zero. Inapplicable costs must be null | Never invent a cost; never report net R from incomplete costs |
 | A8 | Session boundaries | Exchange-traded instruments: the horizon must start inside the session and end at or before the session close. Policy `REJECT_BEYOND_SESSION_CLOSE`, no truncation. Crypto: `CONTINUOUS`, no session fields, capped at 24 h | Intraday predictions never silently extend overnight |
-| A9 | Supported segments | US_EQUITY, US_OPTIONS, US_FUTURES, IN_INDEX_FUTURES, IN_INDEX_OPTIONS (NIFTY/BANKNIFTY only), CRYPTO_SPOT, CRYPTO_PERPETUALS. Not supported: indices themselves (not tradable), dated crypto futures, single-stock Indian F&O | Agreed project scope |
+| A9 | Supported segments | US_EQUITY, US_OPTIONS, US_FUTURES (`ES`/`MES`, `NQ`/`MNQ`, `YM`/`MYM`, `RTY`/`M2K` index futures only, verified via Step 1 root regex + underlying symbol), IN_INDEX_FUTURES, IN_INDEX_OPTIONS (NIFTY/BANKNIFTY only), CRYPTO_SPOT, CRYPTO_PERPETUALS. Excluded: non-tradable indices, commodity/currency/bond US futures (`CL`, `GC`, `ZN`, etc.), dated crypto futures, single-stock Indian F&O | Agreed project scope |
 | A10 | SHORT support | SHORT is **not supported** on options (no option writing: undefined risk) or crypto spot (no uncollateralized shorting). US equity SHORT requires a borrow cost | Conservative risk boundary |
 | A11 | Options prices | For options, all prices (entry, stop, target) are **premiums**, and LONG means buying the contract | Keeps the price relationships of §7.1 well defined |
 | A12 | Research / retrospective predictions | `EVENT_TIME` → `usage_class = RESEARCH_RETROSPECTIVE`. The prediction is valid as a research record, but a Risk Engine can never approve it | Never silently promoted to production |
 | A13 | Leakage in research mode | Even `EVENT_TIME` requires event times, the feature snapshot, the model training cutoff and the calibration cutoff to be ≤ the decision time. Only *received/recorded* times may be later | Retrospective ≠ future-informed |
 | A14 | NO_TRADE and risk | A NO_TRADE assessment is `NOT_APPLICABLE` (a justified third state), never `APPROVED` or `REJECTED` | Nothing to approve; rejection would conflate with model abstention |
-| A16 | Cost currency | Read from the hashed Step 1 instrument specification (`price_currency`). Costs in another currency are rejected; no FX conversion. If the spec's currency is null, net R is `UNAVAILABLE` (`CURRENCY_UNVERIFIED`) | A currency is evidence, not a free string |
-| A17 | Artifact time | Training-data cutoff, training completion and artifact availability are separate. Live-faithful requires every artifact (model, feature set, decision policy, calibrator, cost model) to be available or effective by the decision | A model that did not exist yet cannot have produced a live prediction |
-| A18 | Calendar | Calendar must be allowed for the segment **and** equal the spec's `trading_calendar` (alias `XCME` = `XCME_GLOBEX`). `session_id` = `<calendar>_<exchange-local date>`. The Risk path re-verifies session bounds against the Step 1 calendar | No parallel calendar system; unverified sessions are never approvable |
+| A16 | Cost currency | Read from the hashed Step 1 specification (`price_currency`) AND bound authoritatively against `InstrumentRegistry` / `InstrumentSpecVersion` via `verify_instrument_specification()` & `verify_currency_binding()`. Unresolved instruments never yield verified currency binding or `APPROVED` risk status; no FX conversion | A currency is authoritative registry evidence, not a free string |
+| A17 | Artifact time | Training-data cutoff, training completion and artifact availability are separate. Live-faithful requires every artifact (model, feature set, decision policy, calibrator, cost model, label definition) to be available or effective by the decision | A model or label definition that did not exist yet cannot support a live prediction |
+| A18 | Calendar | Calendar must be allowed for the segment **and** equal the spec's `trading_calendar` (alias `XCME` = `XCME_GLOBEX`). `session_id` = `<calendar>_<exchange-local session date>` (using `session_close_utc` local date for Globex overnight sessions). The Risk path verifies `USCalendar` (`options_late_close` aware), `USFuturesCalendarAdapter`/`CMEGlobexCalendar` (`trade_date_for`, `is_trading_day`, `classify_session` including maintenance breaks & early closes), `IndiaNSECalendarAdapter` and `CryptoCalendarAdapter` | No parallel calendar system; unverified sessions are never approvable |
 | A19 | Bar alignment | `horizon_bars` counts **future canonical bars**, anchored at the session open (exchange) or UTC midnight (crypto). The first bar opens at the first boundary ≥ decision | Bar counts mean bars, not elapsed time |
 | A20 | Exit fills | `exit_fill_model = LEVEL_FILLS_ROUND_TRIP_COSTS_V1` (§8.1) | Makes the conditional nature of expected net R machine-readable |
 | A21 | State evidence | A state record carries its evidence and the prediction's expiry. It is self-checking and fully re-derived against the prediction before any risk use | A hand-made VALID record cannot be trusted |
-| A22 | Limit evidence | Every `LimitCheck` carries typed evidence (numeric or flag). PASS/FAIL is derived from it and must match | Contradictory evidence can never approve |
+| A22 | Limit evidence | Every `LimitCheck` carries typed evidence (numeric or flag) AND timestamped provenance (`observed_at_utc`, `evidence_source_id`, `evidence_reference`, `evidence_version`, `max_evidence_age_seconds`). PASS/FAIL, freshness ceilings (`RiskEvidencePolicy`) and version checks are enforced on construction, JSON load and verification | Stale, future-dated or contradictory evidence can never approve |
 | A15 | Override scope | Overrides are only for **soft** limits, named limit ids only, one instrument, ≤ 8 hours, and must be in force at assessment time. Hard controls can never be overridden | Hard safety controls are absolute |
 
 ---
@@ -100,7 +100,7 @@ All fields are required in JSON (explicit `null` for absent optionals). Unknown 
 | `inference_at_utc`, `created_at_utc` | UTC datetime | decision ≤ inference ≤ created; created − decision ≤ `max_decision_latency_seconds` |
 | `expires_at_utc` | UTC datetime | created < expires ≤ horizon end |
 | `max_decision_latency_seconds` | int > 0 | Staleness bound between decision and creation |
-| `model` | `ModelProvenance` | `model_id`, `model_version`, `model_artifact_sha256`; `training_data_end_utc` ≤ `model_trained_at_utc` ≤ `model_available_at_utc`; `feature_set_id`/`version`/`available_at_utc`; `feature_snapshot_id` (64-hex); `decision_policy_id`/`version`/`effective_from_utc`; `label_definition_id`/`version` |
+| `model` | `ModelProvenance` | `model_id`, `model_version`, `model_artifact_sha256`; `training_data_end_utc` ≤ `model_trained_at_utc` ≤ `model_available_at_utc`; `feature_set_id`/`version`/`available_at_utc`; `feature_snapshot_id` (64-hex); `decision_policy_id`/`version`/`effective_from_utc`; `label_definition_id`/`version`/`artifact_sha256`/`effective_from_utc`/`available_at_utc` (`effective_from ≤ available_at`, bounded to Phase 2B `LabelConfig`) |
 | `inputs` | `InputProvenance` | `availability_mode`; `data_snapshot_ids` (≥1, sorted, unique, 64-hex); `chart_snapshot_ids` (sorted, unique, may be empty); `max_input_event_time_utc`, `max_input_received_at_utc`, `feature_snapshot_as_of_utc`; Step 1 spec revision id, hash, `recorded_at` and **`instrument_specification`** (the Step 1 `spec_dict()` snapshot: must hash to `instrument_spec_hash` and contain `segment`, `asset_class`, `price_currency`, `trading_calendar`, `timezone`; read-only) |
 | `horizon` | `HorizonSpec` | §5 |
 | `direction_probabilities` | `DirectionProbabilities` | Always present (§6) |
@@ -314,6 +314,7 @@ Expected net R is a **model expectation conditional on fill assumptions**. It is
 | `model.model_available_at_utc ≤ d` (artifact existed) | | ✔ |
 | `model.feature_set_available_at_utc ≤ d` | | ✔ |
 | `model.decision_policy_effective_from_utc ≤ d` | | ✔ |
+| `model.label_definition_effective_from_utc ≤ d` and `label_definition_available_at_utc ≤ d` | | ✔ |
 | calibration `available_at_utc ≤ d` | | ✔ |
 | `costs.cost_model_effective_from_utc ≤ d` | | ✔ |
 | `entry.reference_observed_at_utc ≤ d` and not older than `max_reference_age_seconds` | ✔ | |
@@ -400,12 +401,18 @@ All codes are stable string enums in `reason_codes.py`. **No value appears in tw
 - **`prediction_state_id`**: the exact state record used
 - Audited copies of the prediction facts it relied on: `prediction_direction`, `prediction_usage_class`, `prediction_expected_net_r_status`, `prediction_probabilities_calibrated`, `prediction_expires_at_utc`, `prediction_state`, `prediction_state_evaluated_at_utc` (≤ assessed)
 - `max_state_age_seconds` (1–60, default 5)
+- `instrument_verification` (`VERIFIED` / `UNVERIFIED` against Step 1 `InstrumentRegistry`/`InstrumentSpecVersion`)
+- `snapshot_verification` (`VERIFIED` / `UNVERIFIED` against Step 2 `DataSnapshot`/`DatasetManifest`/`ChartSnapshotManifest` via full identity & image-bytes recomputation)
+- `label_verification` (`VERIFIED` / `UNVERIFIED` against authoritative `LabelDefinitionResolver` / `LabelDefinitionArtifact`)
+- `evidence_verification` (`VERIFIED` / `UNVERIFIED` against authoritative `RiskEvidenceResolver` / `ResolvedLimitEvidence`)
+- `policy_verification` (`VERIFIED` / `UNVERIFIED` against authoritative `RiskPolicyResolver` / `TrustedRiskPolicy`)
 - `session_verification` (`VERIFIED` / `NOT_REQUIRED` / `UNVERIFIED`)
-- `risk_policy_id` / `risk_policy_version`
+- `evidence_policy` (`RiskEvidencePolicy`: versioned, bounded per-limit freshness ceilings and `expected_evidence_version`)
+- `risk_policy_id` / `risk_policy_version` / `risk_policy_sha256` (content SHA-256 of `(risk_policy_id, risk_policy_version, evidence_policy)`)
 - `assessed_at_utc`
 - `status`
 - `rejection_reasons`
-- `limit_checks`: `LimitCheck` = limit id, kind, version, PASS/FAIL, `is_hard_control`, observed and limit values
+- `limit_checks`: `LimitCheck` = limit id, kind, version, PASS/FAIL, `is_hard_control`, observed/limit evidence, plus `observed_at_utc`, `evidence_source_id`, `evidence_reference`, `evidence_version`, `max_evidence_age_seconds`
 - `overrides`
 - `notes`
 
@@ -414,21 +421,32 @@ All codes are stable string enums in `reason_codes.py`. **No value appears in tw
   - the prediction is LONG/SHORT, `LIVE_FAITHFUL` and `VALID`
   - `assessed_at < prediction.expires_at`, even if the state says VALID
   - the state was evaluated no more than `max_state_age_seconds` before the assessment
+  - `instrument_verification` is `VERIFIED` (exact instrument, revision, spec, hash, currency/calendar/timezone/segment and point-in-time validity)
+  - `snapshot_verification` is `VERIFIED` (every data/chart snapshot & `DatasetManifest` resolved, recomputed from canonical candles / `ChartSpec` / `RendererInfo` / PNG image bytes, and mode/instrument/decision/cutoff aligned)
+  - `label_verification` is `VERIFIED` (mandatory authoritative `LabelDefinitionResolver` match on ID, version, `artifact_sha256`, `effective_from_utc` and `available_at_utc`; missing resolver fails closed)
+  - `evidence_verification` is `VERIFIED` (mandatory authoritative `RiskEvidenceResolver` resolution and content-digest verification for every hard/evaluated limit check, matching source ID, reference, version, timestamp, observed/limit values, and exact `instrument_id` for instrument-scoped controls)
+  - `policy_verification` is `VERIFIED` (mandatory authoritative `RiskPolicyResolver` or explicit `TrustedRiskPolicy` match binding `risk_policy_id`, `risk_policy_version`, `risk_policy_sha256` and every rule of `evidence_policy`; missing/unknown/altered policy fails closed)
   - `session_verification` is `VERIFIED` (exchange markets) or `NOT_REQUIRED` (crypto)
   - its probabilities are calibrated and its expected net R is `AVAILABLE`
-  - every hard control (`KILL_SWITCH`, `DAILY_LOSS_LIMIT`, `POSITION_LIMIT`, `EXPOSURE_LIMIT`, `RESTRICTED_INSTRUMENT`) was evaluated **and** passed
+  - every hard control (`KILL_SWITCH`, `DAILY_LOSS_LIMIT`, `POSITION_LIMIT`, `EXPOSURE_LIMIT`, `RESTRICTED_INSTRUMENT`) was evaluated, is non-future-dated, matches `evidence_policy` version and freshness limits (`assessed_at − observed_at ≤ min(c.max_evidence_age_seconds, rule.max_age_seconds)`), **and** passed
   - every failed soft check (`MIN_EXPECTED_NET_R`, `MAX_SPREAD`, `TRADING_WINDOW`, `MAX_TRADES_PER_DAY`) is covered by an in-force override
   - there are no rejection reasons
 - **`REJECTED`.** One or more `RISK_*` reasons:
   - Expired at the assessment time: `RISK_PREDICTION_EXPIRED`.
   - Stale state: `RISK_STALE_PREDICTION_STATE`.
+  - Unverified instrument specification: `RISK_INSTRUMENT_SPEC_UNVERIFIED`.
+  - Unverified data/chart snapshots: `RISK_SNAPSHOT_PROVENANCE_UNVERIFIED`.
+  - Unverified label definition: `RISK_LABEL_DEFINITION_UNVERIFIED`.
+  - Unverified limit-check evidence: `RISK_LIMIT_EVIDENCE_UNVERIFIED`.
+  - Unverified or mismatched risk policy: `RISK_RISK_POLICY_UNVERIFIED`.
   - Session not calendar-verified: `RISK_SESSION_UNVERIFIED`.
+  - Stale limit observation: `RISK_STALE_LIMIT_EVIDENCE`.
   - A hard control not evaluated: `RISK_POLICY_REJECTION` (fail closed).
 - **`NOT_APPLICABLE`.** NO_TRADE only. It carries no reasons or overrides, and is never executable.
 
 Mandatory boundaries, and how they are enforced:
 1. **Rejection never rewrites the prediction.** The prediction is frozen and separate. A test checks that its JSON is byte-identical after rejection.
-2. **LONG/SHORT ≠ approved.** `is_execution_eligible()` requires an APPROVED assessment that `verify_risk_assessment()` confirms against the exact prediction and state.
+2. **LONG/SHORT ≠ approved; `is_approved` ≠ execution authorization.** `RiskAssessment.is_approved` reflects *only* the stored `status` field and must never be used as execution authorization. `is_execution_eligible()` requires an APPROVED assessment that `verify_risk_assessment()` confirms end-to-end against the exact prediction, state, authoritative Step 1 registry, Step 2 snapshots, label definition, risk-evidence records, trusted risk policy (`policy_resolver` or `expected_policy`), and exchange calendar. Missing any trusted resolver/policy causes `is_execution_eligible()` to return `False`.
 3. **NO_TRADE never becomes executable.** Forging APPROVED (even with every other precondition faked) is rejected.
 4. **Independently auditable.** The record is content-addressed, carries machine-readable reasons, and is recomputable by `verify_risk_assessment()`.
 5. **Validity ≠ approval.** These are separate records. Approval requires a VALID state evaluated at or before the assessment.
@@ -442,10 +460,13 @@ Mandatory boundaries, and how they are enforced:
 
 9. **The assessment is bound to the exact state.** `verify_risk_assessment(assessment, prediction, state, calendar=…)` re-verifies the state record, requires `prediction_state_id == state.state_id`, recomputes every copied fact and the session verification, and re-derives the status. `is_execution_eligible()` uses it and also requires `assessed_at < expires_at`.
 
-### 12.1 Limit-check evidence and comparison semantics
+### 12.1 Limit-check evidence, freshness and comparison semantics
 
-`LimitCheck` holds `limit_id`, `limit_kind`, `limit_version`, `result`, `is_hard_control`, `observed_value`, `limit_value` and `observed_flag`.
-- **Semantics come from `limit_kind` only.** A custom `limit_id` can never change hardness or comparison.
+`LimitCheck` holds `limit_id`, `limit_kind`, `limit_version`, `result`, `is_hard_control`, `observed_value`, `limit_value`, `observed_flag`, `observed_at_utc`, `evidence_source_id`, `evidence_reference`, `evidence_version` and `max_evidence_age_seconds`.
+- **Semantics come from `limit_kind` only.** A custom `limit_id` can never change hardness, comparison or evidence requirements.
+- **Bounded freshness (`RiskEvidencePolicy`).** Each `LimitKind` has a bounded policy ceiling and expected `evidence_version`. Stale or mismatched evidence never approves; future-dated (`observed_at_utc > assessed_at_utc`) or missing evidence raises immediately.
+- **Authoritative policy binding (`TrustedRiskPolicy` / `RiskPolicyResolver`).** Callers cannot silently relax evidence freshness limits or versions by constructing a new `evidence_policy`; `assess_prediction()`, `verify_risk_assessment()` and `is_execution_eligible()` resolve and bind `(risk_policy_id, risk_policy_version, risk_policy_sha256, evidence_policy)` against an independent `RiskPolicyResolver` or explicit `TrustedRiskPolicy`.
+- **Authoritative resolution and scope (`RiskEvidenceResolver`).** Every check's `(evidence_source_id, evidence_reference, evidence_version, limit_kind)` must resolve to a content-addressed `ResolvedLimitEvidence` whose digest, observation timestamp, source/version, observed/limit value or flag, and freshness relative to `assessed_at_utc` match the `LimitCheck`; `verify_risk_assessment()` and `is_execution_eligible()` re-resolve and re-check every record. Instrument-specific controls (`RESTRICTED_INSTRUMENT`, `MAX_SPREAD`, `MIN_EXPECTED_NET_R` — `INSTRUMENT_SCOPED_LIMITS`) strictly require `instrument_id == prediction.instrument_id` (missing or mismatched instrument IDs fail closed). Portfolio/account/engine-wide controls (`KILL_SWITCH`, `DAILY_LOSS_LIMIT`, `POSITION_LIMIT`, `EXPOSURE_LIMIT`, `MAX_TRADES_PER_DAY`, `TRADING_WINDOW`) accept `instrument_id = null` unless the source supplies one (in which case it must match `prediction.instrument_id`); v1 does not fabricate synthetic account IDs.
 - **The result is derived from the evidence**, and a stored result that contradicts it is rejected (`VALIDATION_INCONSISTENT_LIMIT_EVIDENCE`) on construction and on JSON deserialization.
 - **Missing evidence is an error, never a PASS** (`VALIDATION_MISSING_LIMIT_EVIDENCE`).
 
@@ -465,13 +486,15 @@ Numeric kinds require both values and no flag. Flag kinds require the flag and n
 
 ### 12.2 Session verification
 
-`verify_session_with_calendar(prediction, calendar)` returns:
-- **`NOT_REQUIRED`** for continuous (crypto) horizons.
+`verify_session_with_calendar(prediction, calendar, *, instrument_verification=..., registry=...)` returns:
+- **`NOT_REQUIRED`** for continuous (crypto) horizons when compatible.
 - **`VERIFIED`** only when all of these hold:
+  - if `instrument_verification` / `registry` is supplied, the instrument spec is `VERIFIED` and matches the horizon calendar
   - the supplied Step 1 calendar has the same (aliased) `calendar_id` and `calendar_version`
-  - its `session_bounds(trade_date_for(session_open), require_verified=True)` equals the horizon's open and close exactly
-  - `session_id` matches that date
-- **`UNVERIFIED`** otherwise: no calendar, a wrong or unverified calendar (e.g. partially verified XNAS), or different bounds. An `UNVERIFIED` session is never approvable.
+  - for `XNYS`/`XNAS`: `USCalendar.session_bounds(day, options_late_close=..., require_verified=True)` matches open/close and `classify_session` is `REGULAR` (`options_late_close` respected for `US_OPTIONS`, forbidden for `US_EQUITY`)
+  - for `XCME_GLOBEX`: Step 1 `USFuturesCalendarAdapter`/`CMEGlobexCalendar` `trade_date_for`, `is_trading_day(..., require_verified=True)` and `classify_session(..., require_verified=True)` confirm open/close boundaries, zero maintenance breaks (`16:00–17:00 CT`) or closed gaps inside the session, and `session_id` matches the Globex trade date
+  - for `XNSE`: `NSECalendar.session_bounds(day, require_verified=True)` matches open/close and `classify_session` is not `CLOSED`
+- **`UNVERIFIED`** otherwise: no calendar, wrong or unverified calendar (`XNAS`, 2027 futures/NSE), late-close mismatch, maintenance-break crossing, or different bounds. An `UNVERIFIED` session is never approvable.
 
 This is a contract only. There is no live risk enforcement, sizing, order, or execution.
 
@@ -581,7 +604,7 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
     "availability_mode": "AS_KNOWN_AT_DECISION",
     "chart_snapshot_ids": [],
     "data_snapshot_ids": [
-      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      "86b5624df7df4b61493db1213e74402880632754d2cac24b82bbfc1985a79f12"
     ],
     "feature_snapshot_as_of_utc": "2026-01-05T15:00:02+00:00",
     "instrument_spec_hash": "24421ba2ae1c9664dbcf6be2db10b6747dd629394c6c25f2a7ded313e8e1ccc3",
@@ -636,6 +659,9 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
     "feature_set_id": "intraday_fs",
     "feature_set_version": "1",
     "feature_snapshot_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "label_definition_artifact_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "label_definition_available_at_utc": "2025-12-01T00:00:00+00:00",
+    "label_definition_effective_from_utc": "2025-12-01T00:00:00+00:00",
     "label_definition_id": "tb_label",
     "label_definition_version": "1.0.0",
     "model_artifact_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -662,7 +688,7 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
     "stop_first": "0.3",
     "target_first": "0.5"
   },
-  "prediction_id": "6b7e4513de9ee5096e443662acd7b9574ecbd882b79fb0862aab58f7df416a07",
+  "prediction_id": "1903863bc3632ccdc563e9e019323654a28cb34777e2e6b1a22e7bb78261bd4a",
   "segment": "US_EQUITY",
   "uncertainty": {
     "coverage": "0.8",
@@ -747,66 +773,145 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
   "max_market_data_age_seconds": 30,
   "prediction_expires_at_utc": "2026-01-05T15:05:02+00:00",
   "prediction_horizon_end_utc": "2026-01-05T16:05:00+00:00",
-  "prediction_id": "6b7e4513de9ee5096e443662acd7b9574ecbd882b79fb0862aab58f7df416a07",
+  "prediction_id": "1903863bc3632ccdc563e9e019323654a28cb34777e2e6b1a22e7bb78261bd4a",
   "state": "VALID",
-  "state_id": "7ded4f7b974aadafcb38c46063184c404399c23fdccebe322ce424e1cc006f1e"
+  "state_id": "99dfa9e9416c99f098e348a9e21a6dc59b27ea446e312c13be8d18517c39455b"
 }
 ```
 
-### 14.4 Risk assessment (APPROVED; bound to the state id; session calendar-verified; all hard controls passed)
+### 14.4 Risk assessment (APPROVED; bound to state id, Step 1/2 provenance, fresh limits & calendar)
 
 ```json
 {
   "assessed_at_utc": "2026-01-05T15:00:12+00:00",
   "contract_version": "1.0.0",
+  "evidence_policy": {
+    "policy_id": "default_v1_evidence_policy",
+    "policy_version": "1.0.0",
+    "rules": [
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "KILL_SWITCH",
+        "max_age_seconds": 10
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "DAILY_LOSS_LIMIT",
+        "max_age_seconds": 30
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "POSITION_LIMIT",
+        "max_age_seconds": 30
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "EXPOSURE_LIMIT",
+        "max_age_seconds": 30
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "RESTRICTED_INSTRUMENT",
+        "max_age_seconds": 300
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "MIN_EXPECTED_NET_R",
+        "max_age_seconds": 30
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "MAX_SPREAD",
+        "max_age_seconds": 10
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "TRADING_WINDOW",
+        "max_age_seconds": 60
+      },
+      {
+        "expected_evidence_version": "1.0.0",
+        "limit_kind": "MAX_TRADES_PER_DAY",
+        "max_age_seconds": 30
+      }
+    ]
+  },
+  "evidence_verification": "VERIFIED",
   "instrument_id": "US:NASDAQ:EQUITY:AAPL#67004d96eaeaf24f2a7aa16221464a2c",
+  "instrument_verification": "VERIFIED",
+  "label_verification": "VERIFIED",
   "limit_checks": [
     {
+      "evidence_reference": "snap:kill:1",
+      "evidence_source_id": "risk_obs_v1",
+      "evidence_version": "1.0.0",
       "is_hard_control": true,
       "limit_id": "kill_switch",
       "limit_kind": "KILL_SWITCH",
       "limit_value": null,
       "limit_version": "1",
+      "max_evidence_age_seconds": 10,
+      "observed_at_utc": "2026-01-05T15:00:12+00:00",
       "observed_flag": false,
       "observed_value": null,
       "result": "PASS"
     },
     {
+      "evidence_reference": "snap:risk:1",
+      "evidence_source_id": "risk_obs_v1",
+      "evidence_version": "1.0.0",
       "is_hard_control": true,
       "limit_id": "daily_loss",
       "limit_kind": "DAILY_LOSS_LIMIT",
       "limit_value": "150",
       "limit_version": "1",
+      "max_evidence_age_seconds": 30,
+      "observed_at_utc": "2026-01-05T15:00:12+00:00",
       "observed_flag": null,
       "observed_value": "120",
       "result": "PASS"
     },
     {
+      "evidence_reference": "snap:risk:1",
+      "evidence_source_id": "risk_obs_v1",
+      "evidence_version": "1.0.0",
       "is_hard_control": true,
       "limit_id": "position",
       "limit_kind": "POSITION_LIMIT",
       "limit_value": "3",
       "limit_version": "1",
+      "max_evidence_age_seconds": 30,
+      "observed_at_utc": "2026-01-05T15:00:12+00:00",
       "observed_flag": null,
       "observed_value": "1",
       "result": "PASS"
     },
     {
+      "evidence_reference": "snap:risk:1",
+      "evidence_source_id": "risk_obs_v1",
+      "evidence_version": "1.0.0",
       "is_hard_control": true,
       "limit_id": "exposure",
       "limit_kind": "EXPOSURE_LIMIT",
       "limit_value": "5000",
       "limit_version": "1",
+      "max_evidence_age_seconds": 30,
+      "observed_at_utc": "2026-01-05T15:00:12+00:00",
       "observed_flag": null,
       "observed_value": "2000",
       "result": "PASS"
     },
     {
+      "evidence_reference": "snap:restricted:1",
+      "evidence_source_id": "ref_lists_v1",
+      "evidence_version": "1.0.0",
       "is_hard_control": true,
       "limit_id": "restricted",
       "limit_kind": "RESTRICTED_INSTRUMENT",
       "limit_value": null,
       "limit_version": "1",
+      "max_evidence_age_seconds": 300,
+      "observed_at_utc": "2026-01-05T15:00:12+00:00",
       "observed_flag": false,
       "observed_value": null,
       "result": "PASS"
@@ -815,20 +920,23 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
   "max_state_age_seconds": 5,
   "notes": null,
   "overrides": [],
+  "policy_verification": "VERIFIED",
   "prediction_direction": "LONG",
   "prediction_expected_net_r_status": "AVAILABLE",
   "prediction_expires_at_utc": "2026-01-05T15:05:02+00:00",
-  "prediction_id": "6b7e4513de9ee5096e443662acd7b9574ecbd882b79fb0862aab58f7df416a07",
+  "prediction_id": "1903863bc3632ccdc563e9e019323654a28cb34777e2e6b1a22e7bb78261bd4a",
   "prediction_probabilities_calibrated": true,
   "prediction_state": "VALID",
   "prediction_state_evaluated_at_utc": "2026-01-05T15:00:12+00:00",
-  "prediction_state_id": "7ded4f7b974aadafcb38c46063184c404399c23fdccebe322ce424e1cc006f1e",
+  "prediction_state_id": "99dfa9e9416c99f098e348a9e21a6dc59b27ea446e312c13be8d18517c39455b",
   "prediction_usage_class": "LIVE_FAITHFUL",
   "rejection_reasons": [],
-  "risk_assessment_id": "90ca200e16fad8f011d9effffda27b2e5a632407c86914e885d9228b63cecdb1",
+  "risk_assessment_id": "6c65f8ce3afa8d62239febc0232cbef5b2510ea905adadf363aed3178a731c1a",
   "risk_policy_id": "us_paper_risk",
+  "risk_policy_sha256": "3b9dd294d71d23ff6ff8d43c5448e96d91555280111c329660f548c3cd664187",
   "risk_policy_version": "1.0.0",
   "session_verification": "VERIFIED",
+  "snapshot_verification": "VERIFIED",
   "status": "APPROVED"
 }
 ```
@@ -839,22 +947,24 @@ This is a contract only. There is no live risk enforcement, sizing, order, or ex
 
 | Module | Contents |
 |---|---|
-| `prediction.py` | `PREDICTION_CONTRACT_VERSION`, enums, `ModelProvenance`, `InputProvenance`, `HorizonSpec`, `EntryReference`, `CostAssumptions`, `RiskLevels`, `CalibrationRef`, `DirectionProbabilities`, `OutcomeProbabilities`, `Uncertainty`, `ExpectedNetR`, `compute_expected_net_r`, `applicable_costs`, `check_instrument_scope`, `Prediction` (`create`, `to_json`, `from_json`, `confidence`) |
+| `prediction.py` | `PREDICTION_CONTRACT_VERSION`, enums, `US_INDEX_FUTURES_ROOTS`, `ModelProvenance`, `InputProvenance`, `HorizonSpec`, `EntryReference`, `CostAssumptions`, `RiskLevels`, `CalibrationRef`, `DirectionProbabilities`, `OutcomeProbabilities`, `Uncertainty`, `ExpectedNetR`, `compute_expected_net_r`, `applicable_costs`, `check_instrument_scope`, `parse_us_index_future_root`, `Prediction` (`create`, `to_json`, `from_json`, `confidence`, `is_label_definition_known_at_decision`) |
+| `provenance.py` | `VerificationStatus`, `InstrumentResolver`, `StaticInstrumentResolver`, `InstrumentVerificationResult`, `verify_instrument_specification`, `verify_currency_binding`, `verify_calendar_selection`, `ImageBytesResolver`, `StaticImageBytesResolver`, `SnapshotResolver`, `AuthoritativeSnapshotStore`, `ResolvedDataSnapshot`, `ResolvedChartSnapshot`, `SnapshotVerificationResult`, `verify_snapshot_provenance`, `LabelDefinitionArtifact`, `LabelDefinitionResolver`, `StaticLabelDefinitionResolver`, `LabelVerificationResult`, `compute_label_definition_sha256`, `verify_label_definition`, `verify_label_definition_provenance` |
 | `state.py` | `PredictionState`, `PredictionStateRecord` (content-addressed, with evidence), `evaluate_prediction_state`, `verify_prediction_state` |
-| `risk_assessment.py` | `RISK_ASSESSMENT_CONTRACT_VERSION`, `RiskStatus`, `LimitKind`, `HARD_CONTROLS`, `LimitCheck`, `RiskOverride`, `RiskAssessment`, `SessionVerification`, `derive_check_result`, `verify_session_with_calendar`, `assess_prediction`, `verify_risk_assessment`, `is_execution_eligible` |
+| `risk_assessment.py` | `RISK_ASSESSMENT_CONTRACT_VERSION`, `RISK_EVIDENCE_POLICY_VERSION`, `RiskStatus`, `LimitKind`, `HARD_CONTROLS`, `INSTRUMENT_SCOPED_LIMITS`, `LimitEvidenceRule`, `RiskEvidencePolicy`, `DEFAULT_RISK_EVIDENCE_POLICY`, `TrustedRiskPolicy`, `RiskPolicyResolver`, `StaticRiskPolicyResolver`, `RiskPolicyVerificationResult`, `LimitCheck`, `ResolvedLimitEvidence`, `RiskEvidenceResolver`, `StaticRiskEvidenceResolver`, `RiskEvidenceVerificationResult`, `RiskOverride`, `RiskAssessment`, `SessionVerification`, `derive_check_result`, `verify_risk_policy`, `verify_risk_evidence`, `verify_session_with_calendar`, `assess_prediction`, `verify_risk_assessment`, `is_execution_eligible` |
 | `reason_codes.py` | The five reason-code families |
 | `_records.py` | Strict record base: field kinds, no-coercion validation, strict JSON parsing, canonical serialization, content ids |
 | `exceptions.py` | `PredictionContractError` / `RiskAssessmentContractError` (with `.code`) |
 
-Standard library only. No new dependency.
+Standard library + existing Step 1/2 repository dependencies (`pyarrow` transitively via `ml_data.charts` / `ml_data.storage`). No new third-party dependency.
 
 ---
 
 ## 16. Known limitations (v1.0.0)
 
-- **Session verification is a separate step.** A `Prediction` validates calendar identity (segment, spec `trading_calendar`, `session_id` format) but cannot itself call the calendar. Exact session bounds are verified against the Step 1 calendar in the risk path (`verify_session_with_calendar`), so an unverified session can never be approved.
-- **Calendar alias.** Step 1 instrument specs name the CME calendar `XCME`, while the Step 1 calendar adapter is `XCME_GLOBEX`. v1 declares them equivalent (`CALENDAR_ALIASES`). This is reported as a Step 1 naming inconsistency, and Step 1 was not changed.
-- **XNAS is not yet verified.** XNAS is `PARTIALLY_VERIFIED` in Step 1, so XNAS-calendar sessions verify as `UNVERIFIED` until Step 1 verifies it.
-- **Instrument records.** The contract checks the identity format, segment scope and NIFTY/BANKNIFTY prefix. It does not look up the instrument in the `InstrumentRegistry`, which is Step 1's registry boundary.
+- **Snapshot resolver boundary:** Step 2 defines `DataSnapshot` and `ChartSnapshotManifest` without an on-disk snapshot catalog index. Step 3 provides `SnapshotResolver` / `AuthoritativeSnapshotStore` and `ImageBytesResolver` / `StaticImageBytesResolver` so production callers supply authoritative canonical candles, `DatasetManifest`, `ChartSpec`, `RendererInfo` and image bytes for full identity/hash recomputation; absent any required content or resolver, snapshot provenance stays `UNVERIFIED`.
+- **Account-wide vs instrument-scoped risk limits:** `INSTRUMENT_SCOPED_LIMITS` (`RESTRICTED_INSTRUMENT`, `MAX_SPREAD`, `MIN_EXPECTED_NET_R`) enforce exact `instrument_id == prediction.instrument_id` on resolved evidence. Portfolio/account/engine-wide limits (`KILL_SWITCH`, `DAILY_LOSS_LIMIT`, `POSITION_LIMIT`, `EXPOSURE_LIMIT`, `MAX_TRADES_PER_DAY`, `TRADING_WINDOW`) do not invent synthetic account IDs in v1 and accept `instrument_id = null` unless explicitly populated by the evidence source.
+- **US futures session bounds API:** Step 1's `CMEGlobexCalendar` exposes `trade_date_for()`, `is_trading_day(..., require_verified=True)` and `classify_session(..., require_verified=True)` rather than a dedicated `session_bounds()` method. Step 3 verifies boundaries and maintenance breaks through Step 1's actual `classify_session` and `trade_date_for` APIs without modifying Step 1.
+- **Calendar alias:** Step 1 instrument specs name the CME calendar `XCME`, while the Step 1 calendar adapter is `XCME_GLOBEX`. v1 declares them equivalent (`CALENDAR_ALIASES`). Step 1 was not changed.
+- **XNAS is not yet verified:** XNAS is `PARTIALLY_VERIFIED` in Step 1, so XNAS-calendar sessions verify as `UNVERIFIED` until Step 1 verifies it.
 - **Single uncertainty kind.** Only `NET_R_PREDICTIVE_INTERVAL` exists. Other kinds need a new contract version.
 - **Exit-move responsibility.** `expected_horizon_exit_move_per_unit` is a model output. The contract only bounds it to `[−risk, +reward]`.
