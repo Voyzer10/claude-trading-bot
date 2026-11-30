@@ -100,6 +100,7 @@ class CanonicalCandleStore:
         quality_summary: Optional[Dict[str, Any]] = None,
         git_commit: Optional[str] = None,
         registry: Optional[DatasetRegistry] = None,
+        partition_granularity: str = "day",
     ) -> DatasetManifest:
         # Deduplicate exact duplicates; reject same-key conflicting content regardless of input order
         dedup: Dict[tuple, CanonicalCandle] = {}
@@ -117,21 +118,23 @@ class CanonicalCandleStore:
             dedup[k] = c
             dedup_sigs[k] = sig
 
-        # Group by low-to-medium cardinality partition: (market, asset_class, trading_date, timeframe)
+        # Group by low-to-medium cardinality partition: (market, asset_class, trading_date/month, timeframe)
         partitions: Dict[Tuple[str, str, str, str], List[CanonicalCandle]] = {}
         for c in dedup.values():
-            pkey = (c.market, c.asset_class, c.trading_date.isoformat(), c.timeframe)
+            t_key = c.trading_date.strftime("%Y-%m") if partition_granularity == "month" else c.trading_date.isoformat()
+            pkey = (c.market, c.asset_class, t_key, c.timeframe)
             partitions.setdefault(pkey, []).append(c)
 
         file_paths: List[str] = []
         file_sha256s: Dict[str, str] = {}
 
+        t_part_name = "trading_month" if partition_granularity == "month" else "trading_date"
         for (mkt, ac, tdate, tf), part_candles in sorted(partitions.items()):
             pdir = os.path.join(
                 self.canonical_root,
                 f"market={mkt}",
                 f"asset_class={ac}",
-                f"trading_date={tdate}",
+                f"{t_part_name}={tdate}",
                 f"timeframe={tf}",
             )
             part_hash = _partition_content_hash(part_candles)

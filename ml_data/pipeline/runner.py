@@ -118,6 +118,7 @@ def run_phase1_pit_sip_pipeline(
     chart_overlays: Sequence[OverlaySpec] = (),
     corporate_action_coverage_complete: Optional[bool] = None,
     allow_incomplete_universe: bool = False,
+    require_verified_calendar: bool = True,
 ) -> PipelineSummary:
     """Execute the complete PIT SIP pipeline with bounded-memory streaming, replay, and chart verification."""
     if feed != "sip":
@@ -243,6 +244,7 @@ def run_phase1_pit_sip_pipeline(
                     request_metadata=req_meta,
                     raw_pages=ret.raw_pages,
                     corporate_action_coverage_complete=corporate_action_coverage_complete,
+                    require_verified_calendar=require_verified_calendar,
                 )
                 can_man_path = os.path.join(canonical_root, "manifests", can_man.dataset_id, f"{can_man.dataset_version}.json")
                 if os.path.isfile(can_man_path):
@@ -315,6 +317,7 @@ def run_phase1_pit_sip_pipeline(
                     chart_image_path=chart_img_path,
                     expected_chart_image_sha256=chart_img_sha,
                     manifest_path=can_man_path if os.path.isfile(can_man_path) else None,
+                    require_verified_calendar=require_verified_calendar,
                 )
                 if rep_chk.reproducible:
                     replay_cnt += 1

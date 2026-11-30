@@ -389,6 +389,8 @@ def persist_three_layer_datasets(
     request_metadata: Optional[Mapping[str, Any]] = None,
     raw_pages: Optional[Sequence[Mapping[str, Any]]] = None,
     corporate_action_coverage_complete: Optional[bool] = None,
+    require_verified_calendar: bool = True,
+    partition_granularity: str = "day",
 ) -> Tuple[RawArchiveRecord, QualityReport, DatasetManifest, Dict[str, DatasetManifest]]:
     """Persist RAW -> CANONICAL (5m) -> RESEARCH (5m/15m/1h) partitioned by exchange/feed/adjustment/version."""
     if feed != "sip":
@@ -421,7 +423,7 @@ def persist_three_layer_datasets(
         dataset_version=dataset_version,
         adjustment_mode="RAW",
         source_snapshot_id=raw_rec.raw_sha256[:16],
-        require_verified_calendar=True,
+        require_verified_calendar=require_verified_calendar,
     )
 
     can_store = CanonicalCandleStore(
@@ -454,6 +456,7 @@ def persist_three_layer_datasets(
         missing_timestamps_count=q_report.missing_expected_bars,
         pagination_complete=raw_rec.pagination_complete,
         quality_summary=q_summary,
+        partition_granularity=partition_granularity,
     )
 
     ca_res = apply_corporate_actions(
@@ -496,6 +499,7 @@ def persist_three_layer_datasets(
             missing_timestamps_count=q_report.missing_expected_bars,
             pagination_complete=raw_rec.pagination_complete,
             quality_summary={**q_summary, **ca_meta, **extra},
+            partition_granularity=partition_granularity,
         )
 
     return raw_rec, q_report, can_man, research_manifests
@@ -519,6 +523,7 @@ def replay_dataset(
     chart_image_path: Optional[str] = None,
     expected_chart_image_sha256: Optional[str] = None,
     manifest_path: Optional[str] = None,
+    require_verified_calendar: bool = True,
 ) -> ReproducibilityReport:
     """Re-run the complete RAW -> Quality -> Canonical 5m -> Corporate Actions -> 15m/1h -> Manifest -> Chart chain."""
     checks: List[str] = []
@@ -585,7 +590,7 @@ def replay_dataset(
         dataset_version=expected_manifest.dataset_version,
         adjustment_mode="RAW",
         source_snapshot_id=raw_record.raw_sha256[:16],
-        require_verified_calendar=True,
+        require_verified_calendar=require_verified_calendar,
     )
 
     if expected_quality_report is not None and q_rep.report_sha256 != expected_quality_report.report_sha256:

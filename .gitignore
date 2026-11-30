@@ -18,3 +18,7 @@ data/
 # Test fixtures that V6 tests need are copied into tests/scanner_v6/fixtures/.
 /research/v6/
 .venv/
+
+# Downloaded ML market data (raw archives, canonical/research parquet, checkpoints, charts)
+ml_data/datasets/*/
+!ml_data/datasets/reports/
