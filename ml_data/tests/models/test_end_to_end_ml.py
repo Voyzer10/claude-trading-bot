@@ -105,14 +105,14 @@ def _make_5m_series(start_utc: datetime, count: int) -> List[CanonicalCandle]:
 def test_point_in_time_features_zero_lookahead_and_parquet_roundtrip(tmp_path: Path) -> None:
     t0 = datetime(2026, 1, 5, 14, 30, tzinfo=UTC)
     bars = _make_5m_series(t0, 40)
-    snaps_full = build_point_in_time_features(bars)
+    snaps_full = build_point_in_time_features(bars, unsafe_diagnostic_bypass=True)
     assert len(snaps_full) == 40
     assert snaps_full[0].feature_names == FEATURE_NAMES
 
     # Zero look-ahead: mutating bar 30+ must not alter snapshot 25
     mutated = list(bars)
     mutated[35] = CanonicalCandle(**{**bars[35].__dict__, "close": D("999.00"), "high": D("999.50")})
-    snaps_mut = build_point_in_time_features(mutated)
+    snaps_mut = build_point_in_time_features(mutated, unsafe_diagnostic_bypass=True)
     assert snaps_full[25].content_sha256 == snaps_mut[25].content_sha256
 
     # Parquet round-trip
@@ -126,7 +126,7 @@ def test_point_in_time_features_zero_lookahead_and_parquet_roundtrip(tmp_path: P
 def test_six_ml_components_boundaries_vision_and_online_guard(tmp_path: Path) -> None:
     t0 = datetime(2026, 1, 5, 14, 30, tzinfo=UTC)
     bars = _make_5m_series(t0, 30)
-    snaps = build_point_in_time_features(bars)
+    snaps = build_point_in_time_features(bars, unsafe_diagnostic_bypass=True)
     dirs = [1 if i % 3 == 0 else (-1 if i % 3 == 1 else 0) for i in range(len(snaps))]
     outcomes = [0 if d == 1 else (1 if d == -1 else 2) for d in dirs]
     moves = [D("0.005") if d == 1 else (D("-0.004") if d == -1 else D("0")) for d in dirs]
@@ -249,6 +249,24 @@ def test_end_to_end_ml_research_pipeline_walk_forward_and_benchmarks(tmp_path: P
         effective_from_utc=p.model.decision_policy_effective_from_utc,
     )
 
+    # Production gate fails closed without validation_artifact / readiness_report
+    from ml_data.pipeline.training_gate import TrainingGateError
+
+    with pytest.raises(TrainingGateError):
+        run_end_to_end_ml_research_pipeline(
+            candles_5m=bars_5m,
+            candles_15m=bars_15m,
+            candles_1h=bars_1h,
+            label_config=lcfg,
+            execution_contract=contract,
+            protocol_config=vcfg,
+            thresholds=thresholds,
+            policy_artifact=policy_art,
+            dataset_id="us_aapl_pilot",
+            run_id="e2e-run-fail",
+            output_dir=str(tmp_path / "ml_fail"),
+        )
+
     rep = run_end_to_end_ml_research_pipeline(
         candles_5m=bars_5m,
         candles_15m=bars_15m,
@@ -261,11 +279,17 @@ def test_end_to_end_ml_research_pipeline_walk_forward_and_benchmarks(tmp_path: P
         dataset_id="us_aapl_pilot",
         run_id="e2e-run-1",
         output_dir=str(tmp_path / "ml_out"),
+        unsafe_diagnostic_mode=True,
     )
+    assert rep.diagnostic_mode is True
     assert rep.leakage_audit.passed is True
     assert rep.fold_count >= 1
+    assert rep.oof_fusion_samples_count > 0
     assert set(rep.model_artifacts.keys()) == {"numerical_model", "regime_model", "outcome_model", "fusion_model"}
-    assert rep.online_proposal is not None
+    assert rep.holdout_evaluated is True
+    assert rep.holdout_metrics is not None
+    assert rep.holdout_decision is not None
+    assert rep.online_proposal is None  # Strictly forbidden from using OOS test/holdout labels without post-eval stream
     assert os.path.isfile(rep.report_json_path) and os.path.isfile(rep.report_md_path)
     doc = json.loads(Path(rep.report_json_path).read_text(encoding="utf-8"))
     assert "scanner_v6" in doc["benchmarks"] and "fusion_model" in doc["benchmarks"]

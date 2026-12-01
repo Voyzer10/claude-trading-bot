@@ -1,4 +1,4 @@
-"""Deterministic Scanner V6 SMC rule benchmark & simple trading benchmarks."""
+"""Deterministic SMC proxy rule benchmark & simple trading benchmarks."""
 from __future__ import annotations
 
 from decimal import Decimal
@@ -6,9 +6,11 @@ from typing import Tuple
 
 from ..features.builder import FeatureSnapshot
 
+SCANNER_V6_BENCHMARK_KIND = "SCANNER_V6_PROXY"
 
-def scanner_v6_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:
-    """Causal SMC BOS/CHoCH + liquidity sweep + FVG rule baseline."""
+
+def scanner_v6_proxy_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:
+    """Causal SMC proxy rule baseline (SCANNER_V6_PROXY — NOT the production V6 scanner engine)."""
     d = snapshot.as_dict()
     bos = float(d["smc_bos_choch"])
     sweep = float(d["smc_liq_sweep"])
@@ -20,6 +22,10 @@ def scanner_v6_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal,
     if score <= -1.0:
         return -1, (Decimal("0.15"), Decimal("0.70"), Decimal("0.15"))
     return 0, (Decimal("0.20"), Decimal("0.20"), Decimal("0.60"))
+
+
+# Backward-compatible alias explicitly marked as proxy benchmark
+scanner_v6_benchmark = scanner_v6_proxy_benchmark
 
 
 def momentum_ema_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:

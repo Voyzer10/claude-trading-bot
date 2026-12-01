@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ..calendars.us_equity import USEquityCalendarAdapter
 from ..storage.checkpoints import IngestionCheckpointStore
@@ -27,6 +27,7 @@ from ..us.exceptions import (
     AlpacaAdapterError,
     AlpacaAuthError,
     AlpacaInputError,
+    AlpacaPaginationIncompleteError,
     AlpacaRateLimitError,
     AlpacaSubscriptionError,
 )
@@ -89,6 +90,7 @@ class SymbolRetrievalResult:
     coverage_ratio: float = 0.0
     response_status: int = 200
     error_message: Optional[str] = None
+    chunk_ids: Tuple[str, ...] = ()
 
 
 def verify_sip_entitlement(
@@ -163,6 +165,8 @@ class AlpacaHistoricalIngestor:
         *,
         client: Optional[AlpacaDataClient] = None,
         checkpoint_store: Optional[IngestionCheckpointStore] = None,
+        download_tracker: Optional[Any] = None,
+        execution_id: str = "exec-1",
         feed: str = "sip",
         adjustment: str = "raw",
         requests_per_second: float = 20.0,
@@ -175,6 +179,8 @@ class AlpacaHistoricalIngestor:
             )
         self.client = client
         self.checkpoint_store = checkpoint_store
+        self.download_tracker = download_tracker
+        self.execution_id = execution_id
         self.feed = feed
         self.adjustment = adjustment
         self.requests_per_second = max(0.1, float(requests_per_second))
@@ -192,29 +198,48 @@ class AlpacaHistoricalIngestor:
                 time.sleep(wait)
             self._last_req_ts = time.monotonic()
 
-    def _request_with_retry(self, params: Dict[str, Any]):
+    def _sleep_or_stop(self, seconds: float, stop_event: Optional[threading.Event]) -> None:
+        if seconds <= 0:
+            return
+        if stop_event is not None:
+            if stop_event.wait(seconds):
+                raise InterruptedError("Ingestion interrupted by user stop signal")
+        else:
+            time.sleep(seconds)
+
+    def _request_with_retry_info(self, params: Dict[str, Any], *, stop_event: Optional[threading.Event] = None):
         assert self.client is not None
         last_exc: Optional[Exception] = None
         for attempt in range(self.max_retries + 1):
+            if stop_event is not None and stop_event.is_set():
+                raise InterruptedError("Ingestion interrupted by user stop signal")
             self._throttle()
             try:
-                return self.client.request("data", ALPACA_BARS_ENDPOINT, params=params)
+                return self.client.request("data", ALPACA_BARS_ENDPOINT, params=params), attempt
             except (AlpacaAuthError, AlpacaSubscriptionError, AlpacaInputError):
                 raise
             except AlpacaRateLimitError as exc:
                 last_exc = exc
                 if attempt >= self.max_retries:
                     raise
-                time.sleep(self.backoff_base_s * (2 ** attempt))
+                self._sleep_or_stop(self.backoff_base_s * (2 ** attempt), stop_event)
             except AlpacaAdapterError as exc:
                 sc = getattr(exc, "status_code", None)
-                if sc in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                msg_s = str(exc)
+                transient = sc in (429, 500, 502, 503, 504) or any(
+                    tok in msg_s for tok in ("HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504", "timeout", "temporarily")
+                )
+                if transient and attempt < self.max_retries:
                     last_exc = exc
-                    time.sleep(self.backoff_base_s * (2 ** attempt))
+                    self._sleep_or_stop(self.backoff_base_s * (2 ** attempt), stop_event)
                     continue
                 raise
         assert last_exc is not None
         raise last_exc
+
+    def _request_with_retry(self, params: Dict[str, Any], *, stop_event: Optional[threading.Event] = None):
+        resp, _ = self._request_with_retry_info(params, stop_event=stop_event)
+        return resp
 
     def _fetch_ticker_window(
         self,
@@ -224,6 +249,8 @@ class AlpacaHistoricalIngestor:
         start_utc: datetime,
         end_utc: datetime,
         limit: int,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> SymbolRetrievalResult:
         now_iso = datetime.now(timezone.utc).isoformat()
         if self.client is None:
@@ -254,9 +281,17 @@ class AlpacaHistoricalIngestor:
             "feed": self.feed,
             "adjustment": self.adjustment,
         }
+        chunk_id = f"{instrument_id}|{ticker}|5Min|{start_utc.astimezone(UTC_TZ).isoformat()}|{end_utc.astimezone(UTC_TZ).isoformat()}"
         if self.checkpoint_store is not None:
             cached = self.checkpoint_store.load(ckpt_key)
-            if cached is not None and cached.get("state", {}).get("pagination_complete") is True:
+            tracker_ok = True
+            if self.download_tracker is not None:
+                try:
+                    cur_ck = self.download_tracker.get_resume_cursor(chunk_id)
+                    tracker_ok = bool(cur_ck["pagination_exhausted"])
+                except Exception:
+                    tracker_ok = False
+            if cached is not None and cached.get("state", {}).get("pagination_complete") is True and tracker_ok:
                 st = cached["state"]
                 bars = tuple(st.get("raw_bars", []))
                 return SymbolRetrievalResult(
@@ -284,12 +319,46 @@ class AlpacaHistoricalIngestor:
         pages = 0
         req_ids: List[str] = []
         page_tokens: List[str] = []
+        seen_tokens: set[str] = set()
         feed_returned: Optional[str] = None
         last_status_code = 200
         started_iso = now_iso
+        chunk_id = f"{instrument_id}|{ticker}|5Min|{start_utc.astimezone(UTC_TZ).isoformat()}|{end_utc.astimezone(UTC_TZ).isoformat()}"
+
+        if self.download_tracker is not None:
+            import gzip as _gzip
+
+            self.download_tracker.register_chunk(
+                chunk_id=chunk_id,
+                execution_id=self.execution_id,
+                instrument_id=instrument_id,
+                historical_symbol=ticker,
+                timeframe="5Min",
+                requested_start_utc=start_utc.astimezone(UTC_TZ).isoformat(),
+                requested_end_utc=end_utc.astimezone(UTC_TZ).isoformat(),
+                feed=self.feed,
+                adjustment_mode=self.adjustment,
+            )
+            cursor = self.download_tracker.get_resume_cursor(chunk_id)
+            if cursor["verified_page_count"] > 0 and not cursor["pagination_exhausted"]:
+                for vp in cursor["verified_pages"]:
+                    body_vp = json.loads(_gzip.decompress(open(vp["raw_archive_path"], "rb").read()).decode("utf-8"))
+                    sym_vp = ((body_vp.get("bars") or {}).get(ticker)) or []
+                    for b in sym_vp:
+                        row = dict(b)
+                        row.setdefault("S", ticker)
+                        all_bars.append(row)
+                    raw_pages.append({"page_index": vp["page_index"], "next_page_token": vp["next_page_token"], "response_body": body_vp})
+                    pages = vp["page_index"]
+                    if vp["next_page_token"]:
+                        page_tokens.append(vp["next_page_token"])
+                        seen_tokens.add(vp["next_page_token"])
+                page_token = cursor["next_page_token"]
 
         try:
             while True:
+                if stop_event is not None and stop_event.is_set():
+                    raise InterruptedError("Ingestion interrupted by user stop signal")
                 params: Dict[str, Any] = {
                     "symbols": ticker,
                     "timeframe": "5Min",
@@ -301,8 +370,11 @@ class AlpacaHistoricalIngestor:
                 }
                 if page_token is not None:
                     params["page_token"] = page_token
-                    page_tokens.append(page_token)
-                resp = self._request_with_retry(params)
+                    if page_token not in page_tokens:
+                        page_tokens.append(page_token)
+                req_ts_iso = datetime.now(timezone.utc).isoformat()
+                resp, retries_used = self._request_with_retry_info(params, stop_event=stop_event)
+                resp_ts_iso = datetime.now(timezone.utc).isoformat()
                 last_status_code = int(getattr(resp, "status_code", 200))
                 pages += 1
                 rid = (resp.headers or {}).get("X-Request-ID") or (resp.headers or {}).get("x-request-id")
@@ -318,13 +390,22 @@ class AlpacaHistoricalIngestor:
                     )
                 feed_returned = str(resp_feed).lower() if resp_feed is not None else self.feed
 
+                next_tok = body.get("next_page_token")
+                if next_tok is not None and str(next_tok) != "":
+                    next_tok_s = str(next_tok)
+                    if next_tok_s == page_token or next_tok_s in seen_tokens:
+                        raise AlpacaPaginationIncompleteError(
+                            f"PAGINATION_LOOP: repeated next_page_token {next_tok_s!r} at page {pages} for {ticker}"
+                        )
+                    seen_tokens.add(next_tok_s)
+
                 raw_pages.append(
                     {
                         "page_index": pages,
                         "request_id": str(rid) if rid else None,
                         "status_code": last_status_code,
                         "page_token": page_token,
-                        "next_page_token": body.get("next_page_token"),
+                        "next_page_token": next_tok,
                         "request_params": dict(params),
                         "ticker_window": {
                             "ticker": ticker,
@@ -348,7 +429,46 @@ class AlpacaHistoricalIngestor:
                     row.setdefault("S", ticker)
                     all_bars.append(row)
 
-                page_token = body.get("next_page_token")
+                if self.download_tracker is not None:
+                    self.download_tracker.record_page(
+                        chunk_id=chunk_id,
+                        execution_id=self.execution_id,
+                        instrument_id=instrument_id,
+                        historical_symbol=ticker,
+                        timeframe="5Min",
+                        requested_start_utc=start_utc.astimezone(UTC_TZ).isoformat(),
+                        requested_end_utc=end_utc.astimezone(UTC_TZ).isoformat(),
+                        feed=self.feed,
+                        adjustment_mode=self.adjustment,
+                        endpoint=ALPACA_BARS_ENDPOINT,
+                        query_params=params,
+                        request_timestamp_utc=req_ts_iso,
+                        response_status=last_status_code,
+                        response_timestamp_utc=resp_ts_iso,
+                        page_index=pages,
+                        page_token_sent=page_token,
+                        next_page_token=next_tok,
+                        response_body=body,
+                        returned_record_count=len(sym_bars),
+                        retry_count=retries_used,
+                        headers=resp.headers or {},
+                    )
+
+                if progress_callback is not None:
+                    progress_callback(
+                        {
+                            "event": "page",
+                            "symbol": ticker,
+                            "start_utc": start_utc.astimezone(UTC_TZ).isoformat(),
+                            "end_utc": end_utc.astimezone(UTC_TZ).isoformat(),
+                            "page": pages,
+                            "page_rows": len(sym_bars),
+                            "window_cumulative_rows": len(all_bars),
+                            "status_code": last_status_code,
+                        }
+                    )
+
+                page_token = next_tok
                 if not page_token:
                     break
 
@@ -404,6 +524,19 @@ class AlpacaHistoricalIngestor:
                 response_status=last_status_code,
             )
         except (AlpacaAuthError, AlpacaSubscriptionError) as exc:
+            if progress_callback is not None:
+                progress_callback(
+                    {
+                        "event": "error",
+                        "symbol": ticker,
+                        "start_utc": start_utc.astimezone(UTC_TZ).isoformat(),
+                        "end_utc": end_utc.astimezone(UTC_TZ).isoformat(),
+                        "page": pages,
+                        "page_rows": 0,
+                        "window_cumulative_rows": len(all_bars),
+                        "error": str(exc)[:200],
+                    }
+                )
             return SymbolRetrievalResult(
                 symbol=ticker,
                 instrument_id=instrument_id,
@@ -425,7 +558,49 @@ class AlpacaHistoricalIngestor:
                 response_status=getattr(exc, "status_code", 403) or 403,
                 error_message=str(exc)[:200],
             )
+        except AlpacaPaginationIncompleteError as exc:
+            if self.download_tracker is not None:
+                from .download_tracker import ChunkState
+
+                try:
+                    self.download_tracker.transition_chunk(chunk_id, ChunkState.FAILED, reason=str(exc)[:200])
+                except Exception:
+                    pass
+            return SymbolRetrievalResult(
+                symbol=ticker,
+                instrument_id=instrument_id,
+                feed_requested=self.feed,
+                feed_returned=feed_returned,
+                status=RetrievalStatus.INVALID_RESPONSE.value,
+                pages_fetched=pages,
+                pagination_complete=False,
+                raw_bar_count=len(all_bars),
+                earliest_ts_utc=None,
+                latest_ts_utc=None,
+                raw_bars=tuple(all_bars),
+                raw_payload_sha256=hashlib.sha256(b"[]").hexdigest(),
+                retrieval_timestamp_utc=now_iso,
+                retrieval_started_at_utc=started_iso,
+                retrieval_completed_at_utc=datetime.now(timezone.utc).isoformat(),
+                request_ids=tuple(req_ids),
+                historical_tickers_used=(ticker,),
+                response_status=last_status_code,
+                error_message=str(exc)[:200],
+            )
         except AlpacaInputError as exc:
+            if progress_callback is not None:
+                progress_callback(
+                    {
+                        "event": "error",
+                        "symbol": ticker,
+                        "start_utc": start_utc.astimezone(UTC_TZ).isoformat(),
+                        "end_utc": end_utc.astimezone(UTC_TZ).isoformat(),
+                        "page": pages,
+                        "page_rows": 0,
+                        "window_cumulative_rows": len(all_bars),
+                        "error": str(exc)[:200],
+                    }
+                )
             st = RetrievalStatus.FEED_MISMATCH.value if "FEED_MISMATCH" in str(exc) else RetrievalStatus.INVALID_RESPONSE.value
             return SymbolRetrievalResult(
                 symbol=ticker,
@@ -471,7 +646,22 @@ class AlpacaHistoricalIngestor:
                 response_status=last_status_code,
                 error_message=str(exc)[:200],
             )
+        except InterruptedError:
+            raise
         except Exception as exc:
+            if progress_callback is not None:
+                progress_callback(
+                    {
+                        "event": "error",
+                        "symbol": ticker,
+                        "start_utc": start_utc.astimezone(UTC_TZ).isoformat(),
+                        "end_utc": end_utc.astimezone(UTC_TZ).isoformat(),
+                        "page": pages,
+                        "page_rows": 0,
+                        "window_cumulative_rows": len(all_bars),
+                        "error": str(exc)[:200],
+                    }
+                )
             return SymbolRetrievalResult(
                 symbol=ticker,
                 instrument_id=instrument_id,
@@ -504,6 +694,8 @@ class AlpacaHistoricalIngestor:
         limit: int = 10000,
         calendar: Optional[USEquityCalendarAdapter] = None,
         require_verified_calendar: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        stop_event: Optional[threading.Event] = None,
     ) -> SymbolRetrievalResult:
         """Retrieve 5m SIP bars using the exact historical ticker active in each [start, end) sub-interval
         and validate coverage against the exchange trading-calendar expected-bar schedule.
@@ -625,6 +817,7 @@ class AlpacaHistoricalIngestor:
         total_pages = 0
         all_complete = True
         tickers_used: List[str] = []
+        chunk_ids: List[str] = []
         req_ids: List[str] = []
         page_tokens: List[str] = []
         last_err: Optional[str] = None
@@ -637,12 +830,17 @@ class AlpacaHistoricalIngestor:
             if sub_start >= sub_end:
                 continue
             tickers_used.append(m.ticker)
+            chunk_ids.append(
+                f"{security.instrument_id}|{m.ticker}|5Min|{sub_start.astimezone(UTC_TZ).isoformat()}|{sub_end.astimezone(UTC_TZ).isoformat()}"
+            )
             sub_res = self._fetch_ticker_window(
                 instrument_id=security.instrument_id,
                 ticker=m.ticker,
                 start_utc=sub_start,
                 end_utc=sub_end,
                 limit=limit,
+                progress_callback=progress_callback,
+                stop_event=stop_event,
             )
             total_pages += sub_res.pages_fetched
             req_ids.extend(sub_res.request_ids)
@@ -663,7 +861,7 @@ class AlpacaHistoricalIngestor:
             "5Min",
             eff_start,
             eff_end,
-            require_verified=bool(cal.inner.verified_years),
+            require_verified=require_verified_calendar and bool(cal.inner.verified_years),
         )
         seen_ts = set()
         for b in combined_bars:
@@ -717,6 +915,7 @@ class AlpacaHistoricalIngestor:
             coverage_ratio=cov_ratio,
             response_status=last_status_code,
             error_message=last_err,
+            chunk_ids=tuple(chunk_ids),
         )
 
     def fetch_universe_5m_streaming(

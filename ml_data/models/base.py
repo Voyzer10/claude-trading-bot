@@ -173,6 +173,79 @@ class SoftmaxLinearModel:
         ).hexdigest()
 
 
+CALIBRATION_STATUS_UNCALIBRATED = "UNCALIBRATED"
+CALIBRATION_STATUS_CALIBRATED = "CALIBRATED"
+
+
+@dataclass(frozen=True)
+class TemperatureCalibrationResult:
+    method: str
+    temperature: float
+    val_nll_before: float
+    val_nll_after: float
+    val_sample_count: int
+    fitted_on_dataset_id: str
+    fitted_until_utc: datetime
+    available_at_utc: datetime
+
+
+def _mean_nll(model: SoftmaxLinearModel, X: Sequence[Sequence[float]], y: Sequence[int], temperature: float) -> float:
+    total = 0.0
+    for row, cls_idx in zip(X, y):
+        probs = _softmax(model.predict_logits(row), temperature=temperature)
+        p = max(1e-12, min(1.0, float(probs[cls_idx])))
+        total -= math.log(p)
+    return total / max(1, len(y))
+
+
+def fit_temperature_scaling(
+    model: SoftmaxLinearModel,
+    val_X: Sequence[Sequence[float]],
+    val_y: Sequence[int],
+    *,
+    fitted_on_dataset_id: str,
+    fitted_until_utc: datetime,
+    available_at_utc: Optional[datetime] = None,
+) -> Tuple[SoftmaxLinearModel, TemperatureCalibrationResult]:
+    """Fit post-hoc temperature scaling strictly on a held-out validation split."""
+    if not val_X or len(val_X) != len(val_y):
+        raise ValueError("Validation X and y must be non-empty and equal length for temperature calibration")
+    avail = (available_at_utc or fitted_until_utc).astimezone(timezone.utc)
+    f_until = fitted_until_utc.astimezone(timezone.utc)
+    if avail < f_until:
+        raise ValueError("Calibrator available_at_utc cannot precede fitted_until_utc")
+
+    base_nll = _mean_nll(model, val_X, val_y, temperature=1.0)
+    candidates = [round(0.25 + 0.05 * i, 2) for i in range(56)]  # 0.25 .. 3.00
+    best_t = 1.0
+    best_nll = base_nll
+    for t in candidates:
+        nll = _mean_nll(model, val_X, val_y, temperature=t)
+        if nll < best_nll - 1e-12:
+            best_nll = nll
+            best_t = t
+    cal_model = SoftmaxLinearModel(
+        n_features=model.n_features,
+        n_classes=model.n_classes,
+        means=list(model.means),
+        stds=list(model.stds),
+        weights=[list(r) for r in model.weights],
+        biases=list(model.biases),
+        temperature=best_t,
+        l2_reg=model.l2_reg,
+    )
+    return cal_model, TemperatureCalibrationResult(
+        method="temperature_scaling",
+        temperature=best_t,
+        val_nll_before=round(base_nll, 8),
+        val_nll_after=round(best_nll, 8),
+        val_sample_count=len(val_y),
+        fitted_on_dataset_id=fitted_on_dataset_id,
+        fitted_until_utc=f_until,
+        available_at_utc=avail,
+    )
+
+
 def save_model_artifact(
     model: SoftmaxLinearModel,
     *,
@@ -184,18 +257,35 @@ def save_model_artifact(
     available_at_utc: datetime,
     output_dir: str,
     dataset_id: str = "research_dataset",
+    extra_metadata: Optional[Dict[str, Any]] = None,
+    calibration_result: Optional[TemperatureCalibrationResult] = None,
 ) -> Tuple[str, ModelArtifact, CalibrationRef]:
-    """Persist deterministic JSON model artifact and return (path, ModelArtifact, CalibrationMetadata)."""
+    """Persist deterministic JSON model artifact and return (path, ModelArtifact, CalibrationRef)."""
     os.makedirs(win_long_path(output_dir), exist_ok=True)
-    payload = {
+    cal_status = CALIBRATION_STATUS_CALIBRATED if calibration_result is not None else CALIBRATION_STATUS_UNCALIBRATED
+    payload: Dict[str, Any] = {
         "model_id": model_id,
         "model_version": model_version,
         "role": role,
+        "calibration_status": cal_status,
         "training_data_end_utc": training_data_end_utc.astimezone(timezone.utc).isoformat(),
         "trained_at_utc": trained_at_utc.astimezone(timezone.utc).isoformat(),
         "available_at_utc": available_at_utc.astimezone(timezone.utc).isoformat(),
         "weights": model.to_dict(),
     }
+    if calibration_result is not None:
+        payload["calibration"] = {
+            "method": calibration_result.method,
+            "temperature": calibration_result.temperature,
+            "val_nll_before": calibration_result.val_nll_before,
+            "val_nll_after": calibration_result.val_nll_after,
+            "val_sample_count": calibration_result.val_sample_count,
+            "fitted_on_dataset_id": calibration_result.fitted_on_dataset_id,
+            "fitted_until_utc": calibration_result.fitted_until_utc.isoformat(),
+            "available_at_utc": calibration_result.available_at_utc.isoformat(),
+        }
+    if extra_metadata:
+        payload["metadata"] = dict(extra_metadata)
     raw_bytes = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
     sha = hashlib.sha256(raw_bytes).hexdigest()
     path = os.path.join(output_dir, f"{model_id}_{model_version}.json")
@@ -210,14 +300,24 @@ def save_model_artifact(
         trained_at_utc=trained_at_utc.astimezone(timezone.utc),
         available_at_utc=available_at_utc.astimezone(timezone.utc),
     )
-    cal = CalibrationRef(
-        method="temperature_scaling",
-        method_version="1.0.0",
-        artifact_sha256=sha,
-        fitted_on_dataset_id=dataset_id,
-        fitted_until_utc=training_data_end_utc.astimezone(timezone.utc),
-        available_at_utc=available_at_utc.astimezone(timezone.utc),
-    )
+    if calibration_result is not None:
+        cal = CalibrationRef(
+            method=calibration_result.method,
+            method_version="1.0.0",
+            artifact_sha256=sha,
+            fitted_on_dataset_id=calibration_result.fitted_on_dataset_id,
+            fitted_until_utc=calibration_result.fitted_until_utc.astimezone(timezone.utc),
+            available_at_utc=calibration_result.available_at_utc.astimezone(timezone.utc),
+        )
+    else:
+        cal = CalibrationRef(
+            method=CALIBRATION_STATUS_UNCALIBRATED,
+            method_version="0.0.0",
+            artifact_sha256=sha,
+            fitted_on_dataset_id=dataset_id,
+            fitted_until_utc=training_data_end_utc.astimezone(timezone.utc),
+            available_at_utc=available_at_utc.astimezone(timezone.utc),
+        )
     return path, art, cal
 
 

@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .enums import AssetClass, Market
 from .identity import IDENTITY_VERSION, build_instrument_id, compute_spec_hash
@@ -324,11 +324,14 @@ class SQLiteInstrumentRepository:
                             f"Cannot overwrite immutable identity fields for {instrument.instrument_id}"
                         )
                     d = instrument.to_dict()
-                    d["created_at"] = prev.created_at.isoformat()
+                    created_at_val = prev.created_at if prev.created_at is not None else recorded_dt
+                    d["created_at"] = created_at_val.isoformat()
                     stored = Instrument.from_dict(d)
                 else:
                     stored = instrument
 
+                stored_created_at = stored.created_at if stored.created_at is not None else recorded_dt
+                stored_updated_at = stored.updated_at if stored.updated_at is not None else recorded_dt
                 payload_json = stored.to_json()
                 self._conn.execute(
                     """
@@ -370,8 +373,8 @@ class SQLiteInstrumentRepository:
                         1 if stored.is_active else 0,
                         1 if stored.is_tradable else 0,
                         stored.instrument_status.value,
-                        stored.created_at.isoformat(),
-                        stored.updated_at.isoformat(),
+                        stored_created_at.isoformat(),
+                        stored_updated_at.isoformat(),
                         payload_json,
                     ),
                 )
@@ -430,10 +433,13 @@ class SQLiteInstrumentRepository:
             return
 
         # Dated spec version: check for duplicate effective_from
-        dated_rows = sorted(
-            [(r, _parse_opt_dt(r["effective_from"]), _parse_opt_dt(r["effective_to"])) for r in rows if r["effective_from"]],
-            key=lambda x: x[1],
-        )
+        dated_rows: List[Tuple[sqlite3.Row, datetime, Optional[datetime]]] = []
+        for r in rows:
+            if r["effective_from"]:
+                parsed_from = _parse_opt_dt(r["effective_from"])
+                if parsed_from is not None:
+                    dated_rows.append((r, parsed_from, _parse_opt_dt(r["effective_to"])))
+        dated_rows.sort(key=lambda x: x[1])
         for _, r_from, _ in dated_rows:
             if r_from == eff_dt:
                 raise RegistryConflictError(

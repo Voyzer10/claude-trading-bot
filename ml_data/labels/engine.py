@@ -197,6 +197,7 @@ class LabelEngine:
         exit_px = exit_bar.close
         bars_used = horizon
         status = "COMPLETE"
+        event_outcome = "HORIZON_EXIT"
 
         if self.config.method == "TRIPLE_BARRIER":
             assert self.config.take_profit_bps is not None and self.config.stop_loss_bps is not None
@@ -216,16 +217,19 @@ class LabelEngine:
                     exit_px = sl_fill_px
                     bars_used = k_idx
                     status = "AMBIGUOUS_BARRIER"
+                    event_outcome = "AMBIGUOUS_BARRIER"
                     break
                 if sl_hit:
                     exit_bar = wb
                     exit_px = sl_fill_px
                     bars_used = k_idx
+                    event_outcome = "STOP_FIRST"
                     break
                 if tp_hit:
                     exit_bar = wb
                     exit_px = tp_fill_px
                     bars_used = k_idx
+                    event_outcome = "TARGET_FIRST"
                     break
 
         gross_ret = ((exit_px - entry_px) / entry_px) if is_long else ((entry_px - exit_px) / entry_px)
@@ -268,4 +272,5 @@ class LabelEngine:
             manifest_sha256=self.config.manifest_sha256,
             spec_version_id=spec_ver,
             quality_flags=dec_bar.quality_flags,
+            event_outcome=event_outcome,
         )

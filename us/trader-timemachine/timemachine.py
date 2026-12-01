@@ -800,7 +800,7 @@ def report(doc):
             lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
     else:
         lines.append("History: " + h.get("note", "skipped."))
-    lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or []) + [""]
+    lines += [""] + _verdict_lines(doc) + [""]
     for w in doc.get("warnings") or []:
         lines.append("Note: " + w + ".")
     if doc["data"]["short_sessions_left_out"]:
@@ -892,6 +892,12 @@ def cmd_run(a):
     return 0
 
 
+def _verdict_lines(doc):
+    verdict = doc.get("verdict")
+    v_str = verdict if isinstance(verdict, str) else ("" if verdict is None else str(verdict))
+    return [v_str] + list(doc.get("verdict_notes") or [])
+
+
 def cmd_chart(a):
     if a.from_file:
         if not os.path.exists(a.from_file):
@@ -905,7 +911,7 @@ def cmd_chart(a):
     else:
         doc = compute(a)
     print("\n".join(render_chart(doc)))
-    print("\n".join([doc.get("verdict", "")] + list(doc.get("verdict_notes") or [])))
+    print("\n".join(_verdict_lines(doc)))
     return 0
 
 

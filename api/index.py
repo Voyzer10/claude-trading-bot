@@ -24,6 +24,7 @@ Environment variables (Vercel project settings):
 import base64
 import importlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -434,6 +435,45 @@ def health():
 
 # ------------------------------------------------------------------ operations (PC / VPS only)
 
+_log = logging.getLogger("trader.api")
+OPTIONAL_ROUTERS: dict[str, str] = {}   # label -> "loaded" | "missing: ..." | "failed: ..." (for the logs and tests)
+
+
+def _missing_module(err, name):
+    """True when `err` says the module `name` itself (or its package) is absent, not something it imports."""
+    missing = getattr(err, "name", None)
+    return isinstance(err, ModuleNotFoundError) and missing is not None and (
+        name == missing or name.startswith(missing + "."))
+
+
+def _include_optional_router(label, *modules):
+    """Mount `router` from the first of `modules` that exists (api.X, then X when api/ itself is on sys.path, as
+    the routers above do). Missing everywhere -> a warning; present but failing to import or mount -> the error and
+    its traceback are logged. Either way the app keeps the routers it has. Returns True when mounted."""
+    missing = []
+    for name in modules:
+        try:
+            mod = importlib.import_module(name)
+        except Exception as e:   # includes ImportError from a dependency inside the module: a real failure
+            if _missing_module(e, name):
+                missing.append(name)
+                continue
+            OPTIONAL_ROUTERS[label] = "failed: %s: %s" % (type(e).__name__, e)
+            _log.exception("optional API router %r (%s) failed to import; the rest of the API is up", label, name)
+            return False
+        try:
+            app.include_router(mod.router)
+        except Exception as e:
+            OPTIONAL_ROUTERS[label] = "failed: %s: %s" % (type(e).__name__, e)
+            _log.exception("optional API router %r (%s) could not be mounted; the rest of the API is up", label, name)
+            return False
+        OPTIONAL_ROUTERS[label] = "loaded"
+        return True
+    OPTIONAL_ROUTERS[label] = "missing: " + ", ".join(missing)
+    _log.warning("optional API router %r not available (no module %s)", label, " / ".join(missing))
+    return False
+
+
 if LOCAL:
     try:
         from api._ops import router as _ops_router
@@ -460,13 +500,7 @@ if LOCAL:
     except ImportError:
         from _timemachine import router as _tm_router
     app.include_router(_tm_router)
-    try:
-        from api_v6.app import router as _v6_router
-        app.include_router(_v6_router)
-    except ImportError:
-        pass
-    try:
-        from api._chart_test import router as _chart_test_router
-        app.include_router(_chart_test_router)
-    except ImportError:
-        pass
+    # optional routers: one that is missing or fails to load is logged and left out; the routers above (and the
+    # rest of the API) still load. The required routers above are not wrapped: a failure there stops the app.
+    _include_optional_router("v6", "api_v6.app")
+    _include_optional_router("chart_test", "api._chart_test", "_chart_test")

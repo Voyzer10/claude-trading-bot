@@ -143,6 +143,7 @@ def _hash_records(records: Sequence[LabelRecord]) -> str:
                 "mae": normalize_decimal_str(r.mae) if r.mae is not None else None,
                 "bars_to_exit": r.bars_to_exit,
                 "completion_status": r.completion_status,
+                "event_outcome": r.event_outcome,
                 "dataset_id": r.dataset_id,
                 "dataset_version": r.dataset_version,
                 "manifest_sha256": r.manifest_sha256,

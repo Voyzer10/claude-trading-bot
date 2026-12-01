@@ -26,6 +26,7 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from typing import Any, TypedDict
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
@@ -48,8 +49,21 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 
 router = APIRouter(prefix="/api/py/ops")
 
+# One editable field: {"type": "bool" | "choice" | "time" | "setups" | "int" | "float", optional "choices", "min",
+# "max", "allow_empty", "accounts"}. The keys differ per type, so a plain str -> Any mapping.
+FieldSpec = dict[str, Any]
+
+
+class MarketRuleSpec(TypedDict):
+    """One market's strategy rules tab: the agent's config file, its module (DEFAULTS), account and fields."""
+    file: str
+    module: str
+    account: str
+    fields: dict[str, FieldSpec]
+
+
 # What the dashboard may change, with limits. Anything else in the files is left alone.
-RULE_FIELDS = {
+RULE_FIELDS: dict[str, FieldSpec] = {
     "enabled_setups": {"type": "setups", "choices": ["range_breakout_4h", "range_breakdown_4h", "smc_sweep_long",
                                                      "smc_sweep_short", "smcp_doji_long", "smcp_doji_short",
                                                      "smcp_star_long", "smcp_hammer_short", "smcp_fvg_long",
@@ -88,8 +102,8 @@ RULE_FIELDS = {
     "smcp_min_disp": {"type": "float", "min": 0.0, "max": 3.0},
 }
 # the other markets' strategy rules (Settings > Strategy rules, one tab per market): the agent's own config file
-_T = {"type": "time"}
-MARKET_RULES = {
+_T: FieldSpec = {"type": "time"}
+MARKET_RULES: dict[str, MarketRuleSpec] = {
     "NSE": {"file": "auto_nse_config.json", "module": "auto_nse", "account": "INDIA", "fields": {
         "entry_start": _T, "entry_end": _T, "fresh_minutes": {"type": "int", "min": 1, "max": 60},
         "stop": {"type": "choice", "choices": ["range-mid", "range-low"]},
@@ -120,7 +134,7 @@ MARKET_RULES = {
         "min_history_avg_r": {"type": "float", "min": -1.0, "max": 2.0}}},
 }
 
-RISK_FIELDS = {
+RISK_FIELDS: dict[str, FieldSpec] = {
     "capital": {"type": "float", "min": 100},
     "risk_limits": {"type": "bool"},
     "trade_setups": {"type": "bool"},
@@ -244,16 +258,51 @@ def _paper_defaults():
         return {"accounts": {}}
 
 
+def _config_error(what):
+    """A config file the dashboard cannot read safely: refuse (nothing is written over it) and say what to fix."""
+    return HTTPException(500, "%s: fix or replace the file; nothing was changed" % what)
+
+
 def _paper_cfg():
+    """trader/paper/config.json with every default account's missing settings filled from paper.DEFAULT_CONFIG.
+
+    A missing (or unparsable) file -> the defaults, as before. "accounts" missing or null, or an account set to null,
+    -> that account's defaults (it has no settings of its own). A file, "accounts" or an account that is some other
+    kind of JSON value cannot be normalised: HTTP 500 that names it, and nothing is written back over it."""
     cfg = _read_json(PAPER_CFG, None)
     d = _paper_defaults()
     if cfg is None:
         cfg = json.loads(json.dumps(d))
-    for name, acc in d.get("accounts", {}).items():
+    if not isinstance(cfg, dict):
+        raise _config_error("trader/paper/config.json is a JSON %s, not an object" % type(cfg).__name__)
+    accs = cfg.get("accounts")
+    if accs is None:
+        accs = cfg["accounts"] = {}
+    elif not isinstance(accs, dict):
+        raise _config_error('trader/paper/config.json "accounts" is a JSON %s, not an object' % type(accs).__name__)
+    for name, acc in accs.items():
+        if acc is not None and not isinstance(acc, dict):
+            raise _config_error('trader/paper/config.json account %s is a JSON %s, not an object'
+                                % (name, type(acc).__name__))
+    defaults = d.get("accounts")
+    for name, acc in (defaults.items() if isinstance(defaults, dict) else ()):
+        if not isinstance(acc, dict):
+            continue
         merged = dict(acc)
-        merged.update((cfg.get("accounts") or {}).get(name) or {})
-        cfg.setdefault("accounts", {})[name] = merged
+        merged.update(accs.get(name) or {})
+        accs[name] = merged
+    for name in [k for k, v in accs.items() if v is None]:   # a non-default account set to null: no settings
+        accs[name] = {}
     return cfg
+
+
+def _rules_file(path):
+    """An agent's rules file -> (its JSON object, None), ({}, None) when it is missing or not valid JSON (as before),
+    or (None, why) when it parsed but is not a JSON object (the agent cannot read it either)."""
+    doc = _read_json(path, {})
+    if isinstance(doc, dict):
+        return doc, None
+    return None, "trader/live/%s is a JSON %s, not an object" % (os.path.basename(path), type(doc).__name__)
 
 
 def _mask(tok):
@@ -282,13 +331,17 @@ def settings_get():
     al = _read_json(ALERTS, {})
     prefs = dict(PREF_DEFAULT)
     prefs.update(_read_json(PREFS, {}))
-    markets = {}
+    markets: dict[str, dict[str, Any]] = {}
     for m, spec in MARKET_RULES.items():
         d = _market_defaults(m)
+        saved, bad = _rules_file(os.path.join(LIVE, spec["file"]))
         cur = dict(d)
-        cur.update(_read_json(os.path.join(LIVE, spec["file"]), {}))
-        markets[m] = {"rules": {k: cur.get(k) for k in spec["fields"]}, "defaults": {k: d.get(k) for k in spec["fields"]},
+        cur.update(saved or {})
+        markets[m] = {"rules": {k: (None if bad else cur.get(k)) for k in spec["fields"]},
+                      "defaults": {k: d.get(k) for k in spec["fields"]},
                       "fields": spec["fields"], "account": spec["account"]}
+        if bad:   # shown, not hidden: the current values are unknown; "reset to defaults" rewrites the file
+            markets[m]["file_error"] = bad + "; reset this market's rules to the defaults to repair it"
     return {"markets": markets,
             "rules": {k: rules.get(k) for k in RULE_FIELDS}, "rule_defaults": {k: defaults.get(k) for k in RULE_FIELDS},
             "rule_fields": RULE_FIELDS, "rules_version": rules.get("rules_version"),
@@ -343,7 +396,9 @@ async def settings_market_rules(request: Request):
         raise HTTPException(400, "unknown market %r" % m)
     spec = MARKET_RULES[m]
     path = os.path.join(LIVE, spec["file"])
-    saved = _read_json(path, None)
+    saved, bad = _rules_file(path)
+    if bad:
+        raise _config_error(bad + " (reset this market's rules to the defaults to repair it)")
     cur = dict(_market_defaults(m))
     cur.update(saved or {})
     diffs = []
@@ -373,9 +428,12 @@ async def settings_market_rules_reset(request: Request):
     if not d:
         raise HTTPException(500, "could not load the default rules")
     path = os.path.join(LIVE, MARKET_RULES[m]["file"])
-    keep = {k: v for k, v in _read_json(path, {}).items() if k not in MARKET_RULES[m]["fields"]}
-    _write_json(path, dict(d, **keep))     # keeps the on/off switches (auto_buy ...) set elsewhere
-    audit("%s rules reset to the defaults" % m)
+    saved, bad = _rules_file(path)
+    # keeps the on/off switches (auto_buy ...) set elsewhere; JSON keys are always strings and a key in both
+    # simply takes the saved value. A file that is not a JSON object has nothing to keep: reset repairs it.
+    keep = {k: v for k, v in (saved or {}).items() if k not in MARKET_RULES[m]["fields"]}
+    _write_json(path, dict(d, **keep))
+    audit("%s rules reset to the defaults%s" % (m, " (repaired: %s)" % bad if bad else ""))
     return {"ok": True}
 
 
@@ -537,20 +595,30 @@ def commands():
 # ------------------------------------------------------------------ system and data health
 
 def _proc_alive(pid):
+    """True / False, or None when it cannot be known (no pid, a malformed pid, no psutil on Windows)."""
     if not pid:
         return None
     try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    try:
         import psutil
-        return psutil.pid_exists(int(pid))
     except ImportError:
-        if os.name == "posix":
-            return os.path.exists("/proc/%d" % int(pid))
-        return None  # unknown without psutil on Windows (never os.kill there: it terminates the process)
+        psutil = None
+    if psutil is not None:
+        try:
+            return bool(psutil.pid_exists(pid))
+        except Exception:   # psutil present but refused (permissions, sandbox): fall back below
+            pass
+    if os.name == "posix":
+        return os.path.exists("/proc/%d" % pid)
+    return None  # unknown without psutil on Windows (never os.kill there: it terminates the process)
 
 
 @router.get("/system")
 def system():
-    out = {"host": os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME"),
+    out: dict[str, Any] = {"host": os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME"),
            "platform": sys.platform, "python": sys.version.split()[0], "root": ROOT,
            "service_mode": bool(os.environ.get("TRADER_SERVICE"))}
     du = shutil.disk_usage(ROOT)
@@ -558,16 +626,25 @@ def system():
                    "free_gb": round(du.free / 1e9, 1), "pct": round(du.used / du.total * 100, 1)}
     try:
         import psutil
-        vm = psutil.virtual_memory()
-        out["cpu_pct"] = psutil.cpu_percent(interval=0.3)
-        out["cpus"] = psutil.cpu_count()
-        out["mem"] = {"total_gb": round(vm.total / 1e9, 2), "used_gb": round((vm.total - vm.available) / 1e9, 2),
-                      "pct": vm.percent}
-        out["boot_time"] = datetime.fromtimestamp(psutil.boot_time(), IST).isoformat()
     except ImportError:
+        psutil = None
         out["note"] = "install psutil for CPU and memory (pip install psutil)"
-        if hasattr(os, "getloadavg"):
+    if psutil is not None:
+        try:   # all or nothing: a partial set would look like a complete reading
+            vm = psutil.virtual_memory()
+            stats = {"cpu_pct": psutil.cpu_percent(interval=0.3), "cpus": psutil.cpu_count(),
+                     "mem": {"total_gb": round(vm.total / 1e9, 2), "used_gb": round((vm.total - vm.available) / 1e9, 2),
+                             "pct": vm.percent},
+                     "boot_time": datetime.fromtimestamp(psutil.boot_time(), IST).isoformat()}
+            out.update(stats)
+        except Exception as e:   # psutil present but this machine will not say (permissions, containers)
+            psutil = None
+            out["note"] = "CPU and memory unavailable: %s" % (str(e)[:160] or type(e).__name__)
+    if psutil is None and hasattr(os, "getloadavg"):
+        try:
             out["load"] = [round(x, 2) for x in os.getloadavg()]
+        except OSError:
+            pass   # the load average is not available here either: left out, not guessed
     state = _read_json(os.path.join(LIVE, "state.json"), {})
     pid = state.get("pid")
     out["runner"] = {"pid": pid, "alive": _proc_alive(pid), "status": state.get("status"),
@@ -647,8 +724,8 @@ def performance():
         return not at or (c.get("exit_time") or "") >= at
     every = led.get("closed") or []
     closed = [c for c in every if counted(c)]
-    by_day = {}
-    accounts = {a: {"trades": 0, "wins": 0, "pnl": 0.0, "r_sum": 0.0, "today": 0.0, "d7": 0.0, "d30": 0.0,
+    by_day: dict[str, float] = {}
+    accounts: dict[str, dict[str, Any]] = {a: {"trades": 0, "wins": 0, "pnl": 0.0, "r_sum": 0.0, "today": 0.0, "d7": 0.0, "d30": 0.0,
                     "best": None, "worst": None} for a in (led.get("accounts") or {}) if resets.get(a)}
     for c in closed:
         a = _acct(c.get("market"))
@@ -893,7 +970,7 @@ def _decision_rows():
 
 
 def _agg(trades):
-    x = {"trades": len(trades), "wins": sum(1 for c in trades if (c.get("pnl") or 0) > 0)}
+    x: dict[str, Any] = {"trades": len(trades), "wins": sum(1 for c in trades if (c.get("pnl") or 0) > 0)}
     x["win_rate"] = round(x["wins"] / x["trades"], 3) if trades else None
     x["pnl"] = round(sum(c.get("pnl") or 0 for c in trades), 2)
     x["total_r"] = round(sum(c.get("r") or 0 for c in trades), 2)
@@ -1278,7 +1355,7 @@ def _tm_status(led, openpos, now):
                 break
     watch = [{"symbol": p.get("symbol"), "market": p.get("market"), "side": p.get("side") or "long",
               "state": _tm_state(p), "best_r": p.get("mfe_r"), "stop": p.get("stop")} for p in openpos]
-    out = {"tm": {"watching": watch, "today": count, "last": acts[-5:][::-1]}}
+    out: dict[str, Any] = {"tm": {"watching": watch, "today": count, "last": acts[-5:][::-1]}}
     if openpos:
         bits = ", ".join("%s %s%s" % (w["symbol"], w["state"], " (best +%.1fR)" % w["best_r"] if w["best_r"] else "")
                          for w in watch[:5])

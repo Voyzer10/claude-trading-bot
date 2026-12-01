@@ -472,11 +472,12 @@ def resample_candles(
     anchor_time_utc: Optional[datetime] = None,
     calendar: Optional[Any] = None,
 ) -> List[CanonicalCandle]:
-    """Deterministically resample finer-grained candles into 5m/15m/1h within identical (instrument_id, trading_date, session_id).
+    """Deterministically resample finer-grained candles into 5m/15m/1h within identical
+    (instrument_id, trading_date, trading_session, session_id).
 
-    Derives session-aligned anchors from the exchange calendar (e.g. 09:30 ET / 09:15 IST) so missing opening bars
-    never shift subsequent buckets, validates source timeframe/provenance consistency, detects missing bars, and
-    preserves all source quality flags.
+    Derives per-session anchors from the exchange calendar (e.g. 04:00 ET PRE_MARKET, 09:30 ET REGULAR,
+    16:00 ET POST_MARKET / 13:00 ET on early close) so missing opening bars never shift subsequent buckets
+    and distinct trading sessions sharing a daily session_id are never merged.
     """
     if target_timeframe not in STANDARD_TIMEFRAMES_MINUTES:
         raise SchemaValidationError(f"Unsupported target_timeframe: {target_timeframe!r}")
@@ -485,7 +486,7 @@ def resample_candles(
     step_min = STANDARD_TIMEFRAMES_MINUTES[target_timeframe]
     step = timedelta(minutes=step_min)
 
-    by_session: Dict[Tuple[str, date, str], List[CanonicalCandle]] = {}
+    by_session: Dict[Tuple[str, date, str, str], List[CanonicalCandle]] = {}
     for c in sorted(candles, key=lambda x: (x.instrument_id, x.timestamp_start_utc)):
         if c.trading_session == "CLOSED":
             continue
@@ -493,10 +494,12 @@ def resample_candles(
             raise SchemaValidationError(f"Unsupported source timeframe: {c.timeframe!r}")
         if STANDARD_TIMEFRAMES_MINUTES[c.timeframe] >= step_min:
             raise SchemaValidationError(f"Cannot resample {c.timeframe} into {target_timeframe}")
-        by_session.setdefault((c.instrument_id, c.trading_date, c.session_id), []).append(c)
+        by_session.setdefault((c.instrument_id, c.trading_date, c.trading_session, c.session_id), []).append(c)
 
     out: List[CanonicalCandle] = []
-    for (iid, t_date, sess_id), sess_bars in sorted(by_session.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+    for (iid, t_date, _trading_sess, sess_id), sess_bars in sorted(
+        by_session.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[1][0].timestamp_start_utc, kv[0][2], kv[0][3])
+    ):
         ref = sess_bars[0]
         src_min = STANDARD_TIMEFRAMES_MINUTES[ref.timeframe]
         src_step = timedelta(minutes=src_min)

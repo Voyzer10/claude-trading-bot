@@ -152,11 +152,14 @@ def test_p2_1_2_3_provenance_year_versions_and_nasdaq_url() -> None:
     assert VERIFIED_CALENDAR_SPECS[("us_equity", 2027)].source_published_at == "2024-11-08"
     assert VERIFIED_CALENDAR_SPECS[("us_equity", 2028)].source_published_at == "2025-12-23"
 
-    # Nasdaq has independent URL and does NOT copy NYSE publication date
+    # Nasdaq has independent URLs, 2019-2026 officially verified with archived SHA-256s; 2027 remains PARTIALLY_VERIFIED
     nas_2026 = VERIFIED_CALENDAR_SPECS[("nasdaq", 2026)]
-    assert nas_2026.source_published_at == ""
-    assert nas_2026.verification_status == "PARTIALLY_VERIFIED"
+    assert nas_2026.source_published_at == "2025-12-03"
+    assert nas_2026.verification_status == "VERIFIED_OFFICIAL"
     assert "nasdaq.com" in nas_2026.source_url
+    nas_2027 = VERIFIED_CALENDAR_SPECS[("nasdaq", 2027)]
+    assert nas_2027.source_published_at == ""
+    assert nas_2027.verification_status == "PARTIALLY_VERIFIED"
 
     nyse_2028 = USEquityCalendarAdapter(calendar_id="XNYS", effective_year=2028)
     assert nyse_2028.metadata.calendar_version == "2028.1"
@@ -250,17 +253,18 @@ def test_p2_5_extended_hours_and_dst_resampling_anchors() -> None:
 
 
 # ------------------------------------------------------------------ Final Patch: XNAS Partial Verification Consistency
-@pytest.mark.parametrize("yr", [2026, 2027])
-def test_final_patch_xnas_partial_verification_consistency(yr: int) -> None:
+def test_final_patch_xnas_partial_verification_consistency() -> None:
     from ml_data.quality import DataQualityEngine
 
+    # 2026 is now independently verified; 2027 remains PARTIALLY_VERIFIED
+    assert audit_calendar("nasdaq", 2026)["verification_status"] == "VERIFIED_OFFICIAL"
+    yr = 2027
     aud = audit_calendar("nasdaq", yr)
     assert aud["verification_status"] == "PARTIALLY_VERIFIED"
 
     nas = USEquityCalendarAdapter(calendar_id="XNAS", effective_year=yr)
     assert nas.metadata.verification_status == "PARTIALLY_VERIFIED"
     assert yr not in nas.metadata.verified_years
-    assert nas.metadata.verified_years == frozenset()
     assert nas.is_verified_for_range(date(yr, 1, 5), date(yr, 1, 9)) is False
 
     with pytest.raises(USCalendarError):
@@ -292,7 +296,7 @@ def test_final_patch_xnas_partial_verification_consistency(yr: int) -> None:
 def test_final_patch_xnys_remains_fully_verified(yr: int) -> None:
     nyse = USEquityCalendarAdapter(calendar_id="XNYS", effective_year=yr)
     assert nyse.metadata.verification_status == "VERIFIED"
-    assert nyse.metadata.verified_years == frozenset({2026, 2027, 2028})
+    assert nyse.metadata.verified_years == frozenset(range(2019, 2029))
     assert nyse.version_for_year(yr, require_verified=True) == f"{yr}.1"
     ord_day = date(yr, 1, 5)
     while ord_day.weekday() >= 5:

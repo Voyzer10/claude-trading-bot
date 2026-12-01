@@ -654,11 +654,11 @@ def fetch_price(m, t):
     if m == "US":
         uq = us_live_price(t)            # US: Alpaca IEX, live (owner, 11 Nov 2026)
         if uq:
-            return float(uq[0]), uq[1]
+            return uq[0], uq[1]
     if m == "CRYPTO":
         cq = crypto_live_price(t)        # crypto: Coinbase live (CoinDCX blocks the VPS; 11 Nov 2026)
         if cq:
-            return float(cq[0]), cq[1]
+            return cq[0], cq[1]
     if m == "USOPT":                     # Alpaca options data, indicative feed (paper key, data only)
         import us_options
         try:
@@ -722,7 +722,7 @@ def fetch_price(m, t):
     if m == "US":      # Yahoo failed outright: the backup sources
         b = us_backup_quote(t)
         if b:
-            return float(b[0]), min(b[1], datetime.now(timezone.utc))
+            return b[0], min(b[1], datetime.now(timezone.utc))
     if m == "CRYPTO":  # cloud servers are sometimes refused by Yahoo: Coinbase's public ticker as a fallback
         try:
             req = urllib.request.Request("https://api.exchange.coinbase.com/products/%s-USD/ticker" % t,
@@ -923,7 +923,7 @@ def round_px(m, x, down=True):
     if m == "CRYPTO":  # 6 significant digits, so SHIB-sized prices keep their precision
         if x <= 0:
             return x
-        d = max(2, 5 - int(math.floor(math.log10(x))))
+        d = max(2, 5 - math.floor(math.log10(x)))
         return f(x * 10 ** d) / 10 ** d
     if m in ("NSE", "BSE", "NFO"):  # NSE tick size 0.05
         return round(f(round(x / 0.05, 6)) * 0.05, 2)
@@ -978,11 +978,13 @@ def rulebook_guards(led, m, acc, now, short):
                   key=lambda c: c["exit_time"])
     n, mins = int(acc.get("cooldown_losses") or 0), float(acc.get("cooldown_minutes") or 0)
     if n > 0 and mins > 0 and len(mine) >= n and all(c["pnl"] < 0 for c in mine[-n:]):
-        last = datetime.fromisoformat(mine[-1]["exit_time"])
-        until = last + timedelta(minutes=mins)
-        if now < until:
-            raise PaperError("cooldown: %d losing trades in a row for %s, no new entries until %s"
-                             % (n, name, local_now(m, until).strftime("%H:%M")))
+        last = _iso(mine[-1]["exit_time"])
+        if last is not None:
+            now_cmp = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
+            until = last + timedelta(minutes=mins)
+            if now_cmp < until:
+                raise PaperError("cooldown: %d losing trades in a row for %s, no new entries until %s"
+                                 % (n, name, local_now(m, until).strftime("%H:%M")))
     wx = float(acc.get("weekly_loss_x") or 0)
     if wx > 0:
         today = local_now(m, now).date()
@@ -1100,7 +1102,7 @@ def cmd_buy(a, cfg, led):
                   " (intraday margin, %gx)" % lev if lev > 1 else ""):
             book["cash"] / (unit_cost + fee_unit_stop),
     }
-    limiter = min(caps, key=caps.get)
+    limiter = min(caps, key=lambda name: caps[name])
     q = caps[limiter]
     want = None
     if getattr(a, "lots", None):
@@ -1203,9 +1205,9 @@ TM_KEYS = ("tm_be_r", "tm_trail", "tm_trail_step", "tm_trail_gap", "tm_lock_at",
 
 
 def pdf_only(pos):
-    """A Scanner v4 trade (the crypto agent's own time stop skips it). Its exits are the account's Trade Manager,
-    like every other scanner's trades (13 Nov 2026)."""
-    return pos.get("scanner") == "v4"
+    """True for Scanner v4, v5, and v6 trades (skipped by auto_crypto's 12h rules time stop; also skips
+    any position carrying an explicit V6 exit_policy). Their exits are governed by Trade Manager or V6 exit policy."""
+    return pos.get("scanner") in ("v4", "v5", "v6") or pos.get("exit_policy") in V6_EXIT_POLICIES
 
 
 def tm_trail(pos, best, sh, when, tm):
@@ -1486,7 +1488,7 @@ def underlying_data(market, symbol, since, now):
                   zip(d["t"], d["o"], d["h"], d["l"], d["c"]) if None not in (o, h, l, c)]
             bars = bars or ys
             if price is None and ys:
-                price = float(ys[-1][4])
+                price = ys[-1][4]
     else:
         price = fetch_price(market, symbol)[0]
         try:
@@ -1735,26 +1737,53 @@ def v4_timemachine(market, symbol, s, acc, entry, stop, target):
         return "not run: %s" % str(e)[:160]
 
 
-def _option_setup(st, done, cfg, acc, symbol, s, op, version, led, v4_fields, mk="NFO"):
+def _option_setup(st, done, cfg, acc, symbol, s, op, version, led, v4_fields, mk="NFO",
+                  trace_st=None, trace_rs=None, trace_lvl=None):
     """setup_decision for an option trade: an Indian index / F&O stock (NFO) or QQQ / SPY (USOPT): the ATM option is
     paper bought."""
+    def _finish(result, why, stopped_agent=None):
+        if (trace_st is not None or trace_rs is not None or trace_lvl is not None) and stopped_agent is not None:
+            return done(result, why, stopped_agent=stopped_agent)
+        return done(result, why)
+
     word = {"CE": "call", "PE": "put"}[op["kind"]] if mk == "USOPT" else op["kind"]
     entry, stop = s["price"], s["stop"]
     target = s.get("target") or s.get("target_2r")
     name = s.get("name") or s["setup"]
     risk_u = op["premium"] - op["stop"]
+    r_mult = round((op["target"] - op["premium"]) / risk_u, 2)
     st["4_exit"] = {"instrument": mk + ":" + op["name"], "why": "%s setup -> buy the ATM %s" % (s["side"], word),
                     "premium": op["premium"], "premium_stop": op["stop"], "premium_target": op["target"],
                     "stock_entry": entry, "stock_stop": stop, "stock_target": target, "lot": op["lot"],
                     "iv": op["iv"], "delta": op["delta"], "expiry": op["expiry"],
-                    "r_multiple": round((op["target"] - op["premium"]) / risk_u, 2)}
+                    "r_multiple": r_mult}
     st["5_timemachine"] = v4_timemachine("US" if mk == "USOPT" else "NSE", symbol, s, acc, entry, stop, target) or \
         "n/a (backtest: research.py %s)" % ("usopt-sv4" if mk == "USOPT" else "fno-sv4 / bnf-sv4")
+    if trace_st is not None:
+        trace_st[4] = "PASS"
+        trace_st[5] = "PASS"
+    if trace_rs is not None:
+        trace_rs[4] = "option %s:%s @ %s, stop %s, target %s (%.2fR)" % (
+            mk, op["name"], op["premium"], op["stop"], op["target"], r_mult)
+        trace_rs[5] = str(st["5_timemachine"])
+    if trace_lvl is not None:
+        trace_lvl.update({
+            "entry": entry, "stop": stop, "target": target, "rr": r_mult,
+            "option": op["name"], "premium": op["premium"],
+            "premium_stop": op["stop"], "premium_target": op["target"],
+        })
     if not acc.get("trade_setups", True):
         st["6-8_budget_risk_broker"] = {"verdict": "pass, NOT sent to the broker (trade_setups off)"}
         st["9_alerts"] = "no trade, nothing to watch"
-        return done("LOG ONLY", "%s on %s: ATM %s %s recorded only (trade_setups is off)" % (name, symbol, word,
-                                                                                            op["name"]))
+        if trace_st is not None:
+            trace_st[6] = "NOT_EVALUATED"
+            trace_st[7] = "NOT_EVALUATED"
+            trace_st[8] = "NOT_EVALUATED"
+            trace_st[9] = "NO_POSITION"
+        if trace_rs is not None:
+            trace_rs[8] = "trade_setups is off (LOG ONLY)"
+        return _finish("LOG ONLY", "%s on %s: ATM %s %s recorded only (trade_setups is off)" % (name, symbol, word,
+                                                                                                op["name"]))
     import contextlib
     import io
     if led is None:
@@ -1778,7 +1807,7 @@ def _option_setup(st, done, cfg, acc, symbol, s, op, version, led, v4_fields, mk
         save_json(LEDGER, led)
     except PaperError as e:
         st["6-8_budget_risk_broker"] = "BLOCK: %s" % e
-        return done("blocked", str(e), stopped_agent=8)
+        return _finish("blocked", str(e), stopped_agent=8)
     if version in ("v4", "v6") and stop is not None:
         # the v4 plan on the underlying's own chart (owner, 17 Nov 2026): the option also exits when QQQ / Nifty
         # reaches the v4 stop or target, as the engine and the backtests do; the premium stop / target still count
@@ -1793,7 +1822,17 @@ def _option_setup(st, done, cfg, acc, symbol, s, op, version, led, v4_fields, mk
     st["9_alerts"] = "live.py / Trade Manager watch the premium: stop %s, target %s" % (pos["stop"], pos["target"]) + (
         "; and %s itself: exit when it reaches the v4 stop %s or target %s" % (symbol, stop, target)
         if pos.get("underlying_plan") else "")
-    return done("PAPER BUY", "%s %s @ %s, stop %s, target %s (Scanner %s: %s on %s)" % (
+    if trace_st is not None:
+        trace_st[6] = "PASS"
+        trace_st[7] = "PASS"
+        trace_st[8] = "TRADED"
+        trace_st[9] = "PASS"
+    if trace_rs is not None:
+        trace_rs[6] = "option lot %s affordable" % op["lot"]
+        trace_rs[7] = "option risk & R:R %.2fR approved" % r_mult
+        trace_rs[8] = "filled %s @ %s" % (pos["qty"], pos["entry"])
+        trace_rs[9] = st["9_alerts"]
+    return _finish("PAPER BUY", "%s %s @ %s, stop %s, target %s (Scanner %s: %s on %s)" % (
         pos["qty"], pos["key"], pos["entry"], pos["stop"], pos["target"], version, name, symbol))
 
 
@@ -1899,14 +1938,15 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
     import smc_playbook as _PB
     sv = _PB.setup_version(s["setup"])
     if sv != version:
-        return done("skipped", "this account runs Scanner %s: %s setups are off" % (version, sv))
+        return done("skipped", "this account runs Scanner %s: %s setups are off" % (version, sv), stopped_agent=1)
     if version == "v4" and s["setup"] not in acc.get("v4_setups", _PB.V4_SETUPS):
-        return done("skipped", "%s is unticked in Settings (Scanner v4: setups traded)" % (s.get("name") or s["setup"]))
+        return done("skipped", "%s is unticked in Settings (Scanner v4: setups traded)" % (s.get("name") or s["setup"]), stopped_agent=1)
     if version == "v5" and s["setup"] not in acc.get("v5_setups", _PB.V5_SETUPS):
-        return done("skipped", "%s is unticked in Settings (Scanner v5: setups traded)" % (s.get("name") or s["setup"]))
+        return done("skipped", "%s is unticked in Settings (Scanner v5: setups traded)" % (s.get("name") or s["setup"]), stopped_agent=1)
     if version == "v6" and s["setup"] not in acc.get("v6_setups", _PB.V6_SETUPS):
-        return done("skipped", "%s is unticked in Settings (Scanner v6: setups traded)" % (s.get("name") or s["setup"]))
-    led, v4_fields = None, {}
+        return done("skipped", "%s is unticked in Settings (Scanner v6: setups traded)" % (s.get("name") or s["setup"]), stopped_agent=1)
+    led = None
+    v4_fields: dict[str, str | bool] = {}
     if version == "v4":
         import scanner_v4 as V4
         chart = key(market, symbol)
@@ -1917,10 +1957,13 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
         bar_end = s.get("bar_end")
         if signal is not None and bar_end:
             first = first_trigger(chart, s["side"], signal, bar_end)
-            if (_iso(first) or _iso(bar_end)) < _iso(bar_end):
+            first_dt, bar_dt = _iso(first), _iso(bar_end)
+            if first_dt is not None and bar_dt is not None and first_dt < bar_dt:
+                first_label = str(first)[:16] if first is not None else ""
                 return done("skipped", "late entry: this signal's trigger was the candle ending %s and it was not "
-                                       "taken then; a missed trigger is not taken later (owner, 19 Nov 2026)" % first[:16])
+                                       "taken then; a missed trigger is not taken later (owner, 19 Nov 2026)" % first_label, stopped_agent=3)
         opens = V4.chart_open(led, chart) or ([opened] if opened else [])
+        max_open = int(V4.DEFAULTS.get("max_open", 1) or 1) if isinstance(V4.DEFAULTS.get("max_open", 1), (int, float, str)) else 1
         if opens:
             det = s.get("details") or {}
             prim = s["setup"].startswith("v4_primary_")
@@ -1940,7 +1983,7 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
                                                             % s["side"], datetime.now(timezone.utc)))
                         save_json(LEDGER, led)
                     except Exception as e:
-                        return done("blocked", "v4 flip: could not close %s first: %s" % (o["key"], str(e)[:160]))
+                        return done("blocked", "v4 flip: could not close %s first: %s" % (o["key"], str(e)[:160]), stopped_agent=3)
                 flipped = done_flip[0]
                 rec["flipped_from"] = ", ".join(c["key"] for c in done_flip)
                 st["0_flip"] = {"closed": rec["flipped_from"], "side": V4.direction(olds[0]),
@@ -1948,24 +1991,24 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
                                 "r": round(sum(c["r"] for c in done_flip), 2),
                                 "why": "previous day's BOS trade closed: today's opposite BOS setup triggered"}
                 opens = [o for o in opens if o not in olds]
-            elif prim and det.get("latest_bos") and len(opens) < int(V4.DEFAULTS["max_open"]):
+            elif prim and det.get("latest_bos") and len(opens) < max_open:
                 # the latest-BOS rule (owner, 14 Nov 2026): a setup of a BOS newer than the open trade's triggered:
                 # take it as well (its own position, key ...#2)
                 st["0_latest_bos"] = {"open": [o["key"] for o in opens],
                                       "why": "a newer BOS's setup triggered while a trade is open: taken as well"}
             elif prim and det.get("latest_bos"):
                 return done("skipped", "v4: a newer BOS's setup, but %d trades are open on this chart already (max %d)"
-                            % (len(opens), int(V4.DEFAULTS["max_open"])))
+                            % (len(opens), max_open), stopped_agent=3)
             elif not det.get("flip") and not det.get("latest_bos"):
                 # the v4 engine had no trade open on this chart (its stop or target on the chart was hit) but the
                 # paper position is still open, e.g. an option whose premium stop was not reached (owner, 17 Nov)
                 return done("skipped", "v4: %s is still open on this chart, so this trigger is skipped (the v4 "
-                                       "engine had already closed that trade on the chart)" % ", ".join(o["key"] for o in opens))
+                                       "engine had already closed that trade on the chart)" % ", ".join(o["key"] for o in opens), stopped_agent=3)
             else:
-                return done("skipped", "v4: wait for the open trade on this chart to close")
+                return done("skipped", "v4: wait for the open trade on this chart to close", stopped_agent=3)
         exited = _iso(closed.get("exit_time")) if closed else None
         if signal is None or (not flipped and exited is not None and signal <= exited):
-            return done("skipped", "v4: no fresh confirmed signal after the last exit")
+            return done("skipped", "v4: no fresh confirmed signal after the last exit", stopped_agent=3)
         if s["setup"].startswith("v4_secondary_"):
             details = s.get("details") or {}
             primary = _iso(details.get("primary_at"))
@@ -1973,8 +2016,9 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
             if (not closed or closed.get("setup") != "v4_primary_" + s["side"]
                     or primary is None or primary != _iso(closed.get("v4_signal_at"))
                     or exited is None or tap is None or not exited < tap <= signal):
-                return done("skipped", "v4: secondary needs a matching closed primary and a later confirmed zone tap")
-        v4_fields = {"v4_chart": chart, "v4_signal_at": signal.isoformat()}
+                return done("skipped", "v4: secondary needs a matching closed primary and a later confirmed zone tap", stopped_agent=3)
+        v4_fields["v4_chart"] = chart
+        v4_fields["v4_signal_at"] = signal.isoformat()
         if opens:
             v4_fields["allow_second"] = True
     entry, stop, short = float(s["price"]), s.get("stop"), s["side"] == "short"
@@ -2019,15 +2063,22 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
             import scanner_v6_bridge as _V6B
             from decimal import Decimal as _Dec
             tick_d = _Dec(str(det0.get("tick") or _V6B.tick_for(market, [(None, entry, entry, entry, entry)])))
+            sl_ticks = det0.get("sl_buffer_ticks")
+            if sl_ticks is None:
+                sl_ticks = acc.get("v6_sl_buffer_ticks", 2)
+            tp_ticks = det0.get("tp_offset_ticks")
+            if tp_ticks is None:
+                tp_ticks = acc.get("v6_tp_offset_ticks", 1)
             reval, rej_why = _V6B.revalidate_v6_levels(
                 pools_snap, s["side"], entry, float(det0["sweep_low"]), float(det0["sweep_high"]),
-                tick_d, int(det0.get("sl_buffer_ticks", acc.get("v6_sl_buffer_ticks", 2))),
-                int(det0.get("tp_offset_ticks", acc.get("v6_tp_offset_ticks", 1))),
+                tick_d, int(sl_ticks if isinstance(sl_ticks, (int, float, str)) else 2),
+                int(tp_ticks if isinstance(tp_ticks, (int, float, str)) else 1),
                 float(acc.get("min_reward_risk", 1.0)),
             )
-            if rej_why:
-                st["4_exit"] = {"entry": entry, "stop": stop, "target": target, "rejected": rej_why}
-                return done("skipped", rej_why, stopped_agent=4)
+            if rej_why or reval is None:
+                why_reval = rej_why or "V6 exit rejected: level revalidation returned no result"
+                st["4_exit"] = {"entry": entry, "stop": stop, "target": target, "rejected": why_reval}
+                return done("skipped", why_reval, stopped_agent=4)
             entry, stop, target = reval["entry"], reval["stop"], reval["target"]
             trace_lvl.update({"entry": entry, "stop": stop, "target": target, "rr": reval["rr"]})
         else:
@@ -2046,6 +2097,7 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
         return done("skipped", "price %s is already past the stop %s" % (entry, stop), stopped_agent=4 if version == "v6" else 3)
     is_index = symbol.upper() in INDEX_UNDERLYINGS
     fno_ok = [u.upper() for u in (fno_acc.get("fno_underlyings") or ["NIFTY", "BANKNIFTY"])]
+    plan_setup = dict(s, price=entry, stop=stop, target=target)
     if market in ("NSE", "BSE") and (is_index or fno_acc.get("fno_stock_options")):
         # F&O only on the owner's underlyings (12 Nov 2026: Nifty 50 and Bank Nifty): an index setup buys its ATM option; a
         # stock's setup buys the option only if the stock is listed there, else the shares (backtests: research.py
@@ -2057,22 +2109,24 @@ def setup_decision(market, symbol, s, news=None, now_iso=None):
         else:
             import fno_stock as _FS
             try:
-                op = _FS.plan(symbol, s)
+                op = _FS.plan(symbol, plan_setup)
             except _FS.NoOption as e:
                 if is_index or "has no F&O" not in str(e):
                     st["4_exit"] = {"underlying_entry": entry, "underlying_stop": stop, "underlying_target": target}
                     return done("skipped", "option: %s" % e, stopped_agent=4)
         if op:
-            return _option_setup(st, done, cfg, fno_acc, symbol, s, op, version, led, v4_fields)
+            return _option_setup(st, done, cfg, fno_acc, symbol, plan_setup, op, version, led, v4_fields,
+                                 trace_st=trace_st, trace_rs=trace_rs, trace_lvl=trace_lvl)
     if us_opt:
         # US F&O (owner, 13 Nov 2026): a QQQ / SPY setup buys its ATM weekly option, never the ETF's shares
         import us_options as _UO
         try:
-            op = _UO.plan(symbol, s)
+            op = _UO.plan(symbol, plan_setup)
         except _UO.NoOption as e:
             st["4_exit"] = {"underlying_entry": entry, "underlying_stop": stop, "underlying_target": target}
-            return done("skipped", "option: %s" % e)
-        return _option_setup(st, done, cfg, usf_acc, symbol, s, op, version, led, v4_fields, mk="USOPT")
+            return done("skipped", "option: %s" % e, stopped_agent=4)
+        return _option_setup(st, done, cfg, usf_acc, symbol, plan_setup, op, version, led, v4_fields, mk="USOPT",
+                             trace_st=trace_st, trace_rs=trace_rs, trace_lvl=trace_lvl)
     # the position cap counts the intraday margin, like the paper buy (cmd_buy): with $1,000 and 4x, a $300 stock
     # fits; without it every US stock above ~$250 was "0 units fit" (owner's audit, 18 Nov 2026)
     units = min(acc["max_loss_per_trade"] / risk,

@@ -307,8 +307,9 @@ def quote(name, now_utc=None, prefer_nse=True):
                 if ins["index"] in FNO and ins["type"] != "FUT":
                     try:
                         extra["delta"] = round(delta(name, now_utc), 3)
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        extra["delta_error"] = str(e)
+                        sys.stderr.write("fno.quote: delta lookup failed for %s: %s\n" % (name, e))
                 return float(p), qt, "Zerodha live", extra
         except Exception:
             pass
@@ -333,9 +334,9 @@ def quote(name, now_utc=None, prefer_nse=True):
             pass
     vix, _, _ = yahoo_last(VIX)
     vol = vix / 100 * FNO[ins["index"]]["iv_mult"]
-    price, delta = bs(spot, ins["strike"], t, vol, ins["type"])
+    price, opt_delta = bs(spot, ins["strike"], t, vol, ins["type"])
     return round(max(price, 0.05), 2), qt, "model (Black-Scholes, India VIX %.2f)" % vix, {
-        "spot": spot, "vol": round(vol, 4), "delta": round(delta, 3), "years": round(t, 5)}
+        "spot": spot, "vol": round(vol, 4), "delta": round(opt_delta, 3), "years": round(t, 5)}
 
 
 def delta(name, now_utc=None):

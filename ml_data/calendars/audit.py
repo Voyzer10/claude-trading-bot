@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import date, datetime, time as dt_time, timezone
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -22,11 +23,27 @@ def _parse_iso_dt(val: str, *, end_of_day: bool = False) -> datetime:
 def _validate_spec_contents(spec: VerifiedCalendarSpec, *, now_utc: Optional[datetime] = None) -> List[str]:
     errors: List[str] = []
     ref_now = now_utc or datetime.now(timezone.utc)
-    if spec.calendar_id == "XNAS" and "nyse.com" in spec.source_url.lower():
+    src_low = spec.source_url.lower()
+    ref_low = spec.source_document_reference.lower()
+    doc_low = f"{spec.source_document_reference} {spec.notes}".lower()
+    if spec.calendar_id == "XNAS" and "nyse.com" in src_low:
         errors.append(f"exchange/source mismatch: XNAS points to {spec.source_url}")
-    if spec.calendar_id == "XNYS" and "nasdaq.com" in spec.source_url.lower():
+    if spec.calendar_id == "XNYS" and "nasdaq.com" in src_low:
         errors.append(f"exchange/source mismatch: XNYS points to {spec.source_url}")
     if spec.verification_status in ("VERIFIED_OFFICIAL", "VERIFIED_OFFICIAL_WITH_UPDATES"):
+        if spec.calendar_id == "XNAS":
+            if ("nyse" in ref_low and "nasdaq" not in ref_low) or "sip bar" in doc_low or "inferred from bars" in doc_low:
+                errors.append("unacceptable XNAS provenance: NYSE-only or bar-inferred schedule cannot verify XNAS")
+            if not spec.source_evidence_ids or not spec.source_sha256s:
+                errors.append("XNAS official verification requires archived source_evidence_ids and source_sha256s")
+            elif len(spec.source_evidence_ids) != len(spec.source_sha256s):
+                errors.append("XNAS source_evidence_ids length mismatches source_sha256s length")
+            elif any(not re.fullmatch(r"[0-9a-f]{64}", h) for h in spec.source_sha256s):
+                errors.append("invalid XNAS source_sha256 digest format (expected 64 lowercase hex chars)")
+            if spec.year == 2025 and "2025-01-09" not in set(spec.holidays):
+                errors.append("XNAS 2025 missing mandatory National Day of Mourning closure 2025-01-09")
+            if spec.year == 2025 and not spec.exceptional_closures:
+                errors.append("XNAS 2025 missing exceptional_closures evidence record for 2025-01-09")
         if not spec.source_document_reference or spec.source_document_reference == "UNPUBLISHED":
             errors.append("missing source_document_reference")
         if not spec.source_published_at:

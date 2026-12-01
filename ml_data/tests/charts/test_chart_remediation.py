@@ -398,9 +398,13 @@ def test_p1c_missing_opening_or_session_bars_are_explicitly_incomplete() -> None
 def test_p1c_context_rules_and_calendar_provenance() -> None:
     with pytest.raises(ProvenanceError):                            # calendar must be the candles' calendar
         vwap_chart(US4, US4[:200], calendar=XNSE)
-    xnas = us_series([date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)], cal_id="XNAS", cal_ver="2026.1")
-    ds, _, man = vwap_chart(xnas, xnas[:200], calendar=USEquityCalendarAdapter(calendar_id="XNAS"))
-    assert ds.vwap_session_context_issues[0].startswith("CALENDAR_NOT_VERIFIED")   # XNAS is partially verified
+    # XNAS 2026 is now independently verified; 2027 remains PARTIALLY_VERIFIED so 2027 fails closed on VWAP context
+    xnas_2026 = us_series([date(2026, 1, 5), date(2026, 1, 6), date(2026, 1, 7)], cal_id="XNAS", cal_ver="2026.1")
+    ds_ok, _, man_ok = vwap_chart(xnas_2026, xnas_2026[:200], calendar=USEquityCalendarAdapter(calendar_id="XNAS", effective_year=2026))
+    assert ds_ok.vwap_session_context_issues == ()
+    xnas_2027 = us_series([date(2027, 1, 5), date(2027, 1, 6), date(2027, 1, 7)], cal_id="XNAS", cal_ver="2027.1")
+    ds, _, man = vwap_chart(xnas_2027, xnas_2027[:200], calendar=USEquityCalendarAdapter(calendar_id="XNAS", effective_year=2027))
+    assert ds.vwap_session_context_issues[0].startswith("CALENDAR_NOT_VERIFIED")   # XNAS 2027 is partially verified
     assert man.render_status == STATUS_INCOMPLETE
     ctx = US4[78:112]
     changed = ctx[:5] + [dataclasses.replace(ctx[5], volume=ctx[5].volume + 1)] + ctx[6:]

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -705,14 +706,35 @@ def _analyze_v6(rows: List[tuple], opts: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _scanner_rows(rows: List[tuple]) -> List[tuple]:
+    """Chart-test rows (t = epoch seconds) -> the scanners' rows (t = aware UTC datetime), the shape every live
+    caller passes (scanner_v4 reads t.astimezone(), smc_playbook keys days on day_of(t)). Same instants, same prices."""
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    out = []
+    for r in rows:
+        try:
+            t = epoch + timedelta(seconds=int(r[0]))
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"candle time {r[0]!r} is out of range") from exc
+        out.append((t, *r[1:]))
+    return out
+
+
+def _utc_day(t: datetime) -> date:
+    """day_of for an uploaded chart: its market and session are unknown, so the UTC calendar day (the crypto /
+    24h-market convention, intraday=False), as smc_playbook.Context and the scanners expect: a callable t -> date."""
+    return t.astimezone(timezone.utc).date()
+
+
 def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> Dict[str, Any]:
     import smc_playbook as PB
 
     direction = str(opts.get("direction", "both")).lower()
     min_rr = float(opts.get("min_rr", 1.0))
     c_level = float(opts.get("c_level", 0.146))
-    ctx = PB.Context(rows, k=2)
     n = len(rows)
+    rows = _scanner_rows(rows)   # Context (swings, every version) and the scanners need datetime candle times
+    ctx = PB.Context(rows, _utc_day, k=2)
 
     swings, lines, zones, markers, trades = [], [], [], [], []
     for i, p in ctx.sh_known[-1]:
@@ -723,13 +745,13 @@ def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> D
     if version == "v5":
         import scanner_v5 as V5
         p = dict(V5.DEFAULTS, c=c_level, min_rr=min_rr)
-        day_of = [0] * n
+        # V5.longs works in "src" terms: the chart for longs, its mirror for shorts (V5._real flips them back)
         for side_flag, mirror_rows in ((False, rows), (True, V5.mirror(rows))):
             if direction == "long" and side_flag:
                 continue
             if direction == "short" and not side_flag:
                 continue
-            s_ctx = ctx if not side_flag else PB.Context(mirror_rows, k=2)
+            s_ctx = ctx if not side_flag else PB.Context(mirror_rows, _utc_day, k=2)
             leg = V5._legs_swing(s_ctx, n - 1)
             if leg:
                 lo_i, lo, hi_i, hi = leg
@@ -739,7 +761,7 @@ def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> D
                 lines.append({"kind": "FIB", "label": f"{c_level} Level ({'Short' if side_flag else 'Long'})",
                               "start": min(lo_i, hi_i), "end": n - 1, "price": real_lvl,
                               "side": "SELL" if side_flag else "BUY"})
-            for tr in V5.longs(mirror_rows, day_of, p, intraday=False, ctx=s_ctx):
+            for tr in V5.longs(mirror_rows, _utc_day, p, intraday=False, ctx=s_ctx):
                 rt = V5._real(tr, side_flag)
                 rr_val = V5.rr(rt)
                 if rr_val >= min_rr:
@@ -759,11 +781,13 @@ def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> D
 
     if version == "v4":
         import scanner_v4 as V4
-        day_of = [0] * n
-        for tr in V4.sequence(rows, day_of, intraday=False):
-            side = "SELL" if tr.get("short") else "BUY"
+        # V4.sequence returns both sides with normal prices and "side": "long" | "short" (V4._real)
+        for tr in V4.sequence(rows, _utc_day, intraday=False):
+            side = "SELL" if tr.get("side") == "short" else "BUY"
             if (direction == "long" and side != "BUY") or (direction == "short" and side != "SELL"):
                 continue
+            if tr.get("target") is None or tr.get("stop") is None:
+                continue   # no level to draw or score: left out, not invented
             rr_val = V4.rr(tr)
             if rr_val >= min_rr:
                 idx = tr.get("i", n - 1)
@@ -781,20 +805,20 @@ def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> D
 
     if version == "v3":
         import sweep_reversal as V3
-        day_of = [0] * n
-        for side_flag, mirror_rows in ((False, rows), (True, V3.mirror(rows))):
+        # as smc_playbook.v3_setups calls it: signals(rows, day_of, short=...) mirrors internally and returns
+        # (ctx, [signals]) with prices in normal terms and side "long" | "short"; stop_for / target_for follow side
+        for side_flag in (False, True):
             side = "SELL" if side_flag else "BUY"
             if (direction == "long" and side != "BUY") or (direction == "short" and side != "SELL"):
                 continue
-            for sig in V3.signals(mirror_rows, day_of):
+            _, sigs = V3.signals(rows, _utc_day, short=side_flag, ctx=None if side_flag else ctx)
+            for sig in sigs:
                 st = V3.stop_for(sig)
                 tp = V3.target_for(sig, "2R", st)
                 rr_val = V3.rr(sig, st, tp)
                 if rr_val >= min_rr:
                     idx = sig["i"]
-                    entry = -sig["entry"] if side_flag else sig["entry"]
-                    sl = -st if side_flag else st
-                    target = -tp if side_flag else tp
+                    entry, sl, target = sig["entry"], st, tp
                     markers.append({"index": idx, "price": _r(entry), "kind": "SIGNAL", "label": f"v3 {side}", "side": side})
                     trades.append({"side": side, "status": "CONFIRMED", "entry_index": idx,
                                    "entry": _r(entry), "sl": _r(sl), "tp": _r(target),
@@ -807,18 +831,20 @@ def _analyze_smc_ctx(rows: List[tuple], version: str, opts: Dict[str, Any]) -> D
 
     if version == "v2":
         import abcd as V2
-        day_of = [0] * n
-        for side_flag, mirror_rows in ((False, rows), (True, V2.mirror(rows))):
+        # as smc_playbook.v2_setups calls it: signals(rows, day_of, short=...) mirrors internally (so the chart's
+        # own rows go in, never pre-mirrored ones) and returns (ctx, [signals]) in normal prices; the stop is below
+        # / above the doji (stop_for mode "c_low", the PDF's example; the other mode is "sweep")
+        for side_flag in (False, True):
             side = "SELL" if side_flag else "BUY"
             if (direction == "long" and side != "BUY") or (direction == "short" and side != "SELL"):
                 continue
-            s_ctx = ctx if not side_flag else PB.Context(mirror_rows, k=2)
-            for sig in V2.signals(mirror_rows, day_of, short=side_flag, ctx=s_ctx):
-                st = V2.stop_for(sig, "c", 0.1)
+            s_ctx, sigs = V2.signals(rows, _utc_day, short=side_flag, ctx=None if side_flag else ctx)
+            for sig in sigs:
+                st = V2.stop_for(sig, "c_low", 0.1)
                 tp = V2.target_for(s_ctx, sig, "2R", st)
-                entry = -sig["entry"] if side_flag else sig["entry"]
-                sl = -st if side_flag else st
-                target = -tp if side_flag else tp
+                if tp is None:
+                    continue
+                entry, sl, target = sig["entry"], st, tp
                 risk = abs(entry - sl)
                 rr_val = abs(target - entry) / risk if risk > 0 else 0.0
                 if rr_val >= min_rr:

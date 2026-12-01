@@ -323,3 +323,4 @@ def test_p1_e2e_sip(tmp_path: Path) -> None:
     )
     assert summary.instruments_total == 2 and summary.instruments_retrieved == 1 and summary.instruments_failed_or_unavailable == 1
     assert len(summary.failed_retry_queue) == 1
+    assert (tmp_path / "p" / "download_tracker" / "download_integrity_ledger.sqlite3").is_file()

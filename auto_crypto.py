@@ -26,12 +26,14 @@ A simulation is not a prediction; a paper result is not a real result.
 import contextlib
 import io
 import json
+import math
 import os
 import random
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import paper as P
 import scan_crypto as C
@@ -159,32 +161,141 @@ def headlines(sym, n=3):
 
 # ------------------------------------------------------------------ time machine
 
-def candles(d):
-    rows = []
-    for t, o, h, l, c in zip(d["t"], d["o"], d["h"], d["l"], d["c"]):
-        st = datetime.fromtimestamp(t, timezone.utc)
-        if st.minute % C.BAR_MIN or st.second:
+DATA_QUALITY: Dict[str, Dict[str, object]] = {}
+LAST_QUALITY: Optional[Dict[str, object]] = None
+
+
+def last_data_quality(source: Optional[str] = None) -> Optional[Dict[str, object]]:
+    """Return the latest recorded chart data-quality summary (globally or by source key)."""
+    if source is None:
+        return dict(LAST_QUALITY) if LAST_QUALITY is not None else None
+    entry = DATA_QUALITY.get(source)
+    return dict(entry) if entry is not None else None
+
+
+def _record_quality(source: str, info: Dict[str, object]) -> None:
+    global LAST_QUALITY
+    snap = {"source": source, **info}
+    DATA_QUALITY[source] = snap
+    LAST_QUALITY = snap
+
+
+def _note_quality(st: Dict[str, object], source: str, log) -> None:
+    dq = last_data_quality(source)
+    if dq and (dq.get("unequal_lengths") or dq.get("discontinuous") or dq.get("invalid_rows")):
+        notes = st.setdefault("data_quality", [])
+        if isinstance(notes, list):
+            notes.append(dq)
+        log("AUTO data quality (%s): invalid_rows=%s unequal=%s gaps=%s reason=%s" % (
+            source, dq.get("invalid_rows"), dq.get("unequal_lengths"), dq.get("gap_count"), dq.get("reason")))
+
+
+def _as_num(v: object) -> Optional[float]:
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _extract_chart_series(
+    d: object,
+    keys: Tuple[str, ...],
+    interval_min: int,
+    *,
+    cut: Optional[datetime] = None,
+    source: str,
+) -> Tuple[List[Tuple[datetime, List[float]]], Dict[str, object]]:
+    """Validate parallel OHLCV columns, reject non-finite/corrupt rows, and detect length/gap anomalies."""
+    info: Dict[str, object] = {
+        "valid_rows": 0,
+        "invalid_rows": 0,
+        "unequal_lengths": False,
+        "gap_count": 0,
+        "discontinuous": False,
+        "reason": None,
+    }
+    if not isinstance(d, dict):
+        info["reason"] = "missing_chart"
+        _record_quality(source, info)
+        return [], info
+    cols: List[Sequence[object]] = []
+    for k in ("t",) + keys:
+        raw = d.get(k)
+        if not isinstance(raw, (list, tuple)):
+            info["unequal_lengths"] = True
+            info["reason"] = "missing_column:%s" % k
+            _record_quality(source, info)
+            return [], info
+        cols.append(raw)
+    lengths = [len(c) for c in cols]
+    if len(set(lengths)) != 1:
+        info["unequal_lengths"] = True
+        info["invalid_rows"] = max(lengths) - min(lengths)
+        info["reason"] = "unequal_column_lengths:%s" % ",".join(str(x) for x in lengths)
+        _record_quality(source, info)
+        return [], info
+    n_total = lengths[0]
+    invalid_rows = 0
+    parsed: List[Tuple[datetime, List[float]]] = []
+    for idx in range(n_total):
+        t = _as_num(cols[0][idx])
+        if t is None:
+            invalid_rows += 1
             continue
-        rows.append((h, l, c))
-    return rows
+        st = datetime.fromtimestamp(t, timezone.utc)
+        if st.minute % interval_min or st.second:
+            continue
+        if cut is not None and st + timedelta(minutes=interval_min) > cut:
+            continue
+        vals: List[float] = []
+        bad_val = False
+        for c_col in cols[1:]:
+            fv = _as_num(c_col[idx])
+            if fv is None:
+                bad_val = True
+                break
+            vals.append(fv)
+        if bad_val:
+            invalid_rows += 1
+            continue
+        parsed.append((st, vals))
+    step = timedelta(minutes=interval_min)
+    gap_count = 0
+    for prev_item, cur_item in zip(parsed, parsed[1:]):
+        if cur_item[0] - prev_item[0] != step:
+            gap_count += 1
+    info["valid_rows"] = len(parsed)
+    info["invalid_rows"] = invalid_rows
+    info["gap_count"] = gap_count
+    info["discontinuous"] = gap_count > 0
+    if gap_count > 0:
+        info["reason"] = "timestamp_gap"
+    elif invalid_rows > 0:
+        info["reason"] = "invalid_rows_filtered"
+    _record_quality(source, info)
+    return parsed, info
+
+
+def candles(d):
+    parsed, info = _extract_chart_series(d, ("o", "h", "l", "c"), C.BAR_MIN, source="candles")
+    if info["unequal_lengths"] or info["discontinuous"]:
+        return []
+    return [(vals[1], vals[2], vals[3]) for _, vals in parsed]
 
 
 def atr15(sym, bar_end_iso, n=14):
     """ATR(n) of the coin's completed candles (the live timeframe) up to the breakout candle (inclusive)."""
     d = C.crypto_chart(sym, "5d", "%dm" % C.BAR_MIN)
+    source = "atr15:%s" % sym
     if not d:
+        _record_quality(source, {"valid_rows": 0, "invalid_rows": 0, "unequal_lengths": False,
+                                 "gap_count": 0, "discontinuous": False, "reason": "missing_chart"})
         return None
     cut = datetime.fromisoformat(bar_end_iso)
-    bars = []
-    for t, h, l, c in zip(d["t"], d["h"], d["l"], d["c"]):
-        st = datetime.fromtimestamp(t, timezone.utc)
-        if st.minute % C.BAR_MIN or st.second or None in (h, l, c):
-            continue
-        if st + timedelta(minutes=C.BAR_MIN) > cut:
-            continue
-        bars.append((h, l, c))
-    if len(bars) < n + 1:
+    parsed, info = _extract_chart_series(d, ("h", "l", "c"), C.BAR_MIN, cut=cut, source=source)
+    if info["unequal_lengths"] or info["discontinuous"] or len(parsed) < n + 1:
         return None
+    bars = [tuple(vals) for _, vals in parsed]
     trs = [max(bars[j][0] - bars[j][1], abs(bars[j][0] - bars[j - 1][2]), abs(bars[j][1] - bars[j - 1][2]))
            for j in range(len(bars) - n, len(bars))]
     return sum(trs) / n
@@ -221,7 +332,7 @@ def simulate(rows, entry, stop, target, paths, bars, seed):
             "avg_r": round(total_r / paths, 3)}
 
 
-def history(rows, target_r, bars, stop_mode):
+def history(rows, target_r, bars, stop_mode) -> Dict[str, Union[int, float]]:
     """Every past fresh 4-hour breakout in the window, traded with the same stop/target/time limit."""
     rb = 16  # the time machine replays 15-minute candles (recorded only, not a gate) on any timeframe
     results, i = [], rb + 1
@@ -294,9 +405,10 @@ def btc_regime():
         return hit[1]
     try:
         d = C.crypto_chart("BTC", "2d", "15m")
-        closes = [c for t, c in zip(d["t"], d["c"]) if not datetime.fromtimestamp(t, timezone.utc).minute % 15]
-        if len(closes) < 18:
+        parsed, info = _extract_chart_series(d, ("c",), 15, source="btc_regime")
+        if info["unequal_lengths"] or info["discontinuous"] or len(parsed) < 18:
             return None
+        closes = [vals[0] for _, vals in parsed]
         w = closes[-17:-1]
         v = closes[-1] > (max(w) + min(w)) / 2
     except Exception:
@@ -346,6 +458,7 @@ def run_smc(h, cfg, log):
         atr = atr15(sym, h["bar_end"])
     except Exception as e:
         return done("skipped", "no candles for the ATR: %s" % e)
+    _note_quality(st, "atr15:%s" % sym, log)
     if not atr:
         return done("skipped", "not enough candles for the ATR")
     level, extreme, mid = s["level"], s["extreme"], (h["range_high"] + h["range_low"]) / 2
@@ -382,6 +495,7 @@ def run_smc(h, cfg, log):
         return done("skipped", "sweep volume %.2fx the 4h average (min %.1fx)" % (s.get("vol_x", 0), cfg["smc_min_vol_x"]))
     if cfg.get("smc_regime"):
         reg = btc_regime()
+        _note_quality(st, "btc_regime", log)
         st["regime"] = reg
         if reg is None:
             return done("skipped", "BTC regime unknown")
@@ -433,10 +547,10 @@ def downtrend(sym, bar_end_iso):
         return _trend_cache[key]
     d = C.crypto_chart(sym, "15d", "15m")
     cut = datetime.fromisoformat(bar_end_iso)
-    closes = [c for t, c in zip(d["t"], d["c"]) if c is not None and not datetime.fromtimestamp(t, timezone.utc).minute % 15
-              and datetime.fromtimestamp(t, timezone.utc) + timedelta(minutes=15) <= cut] if d else []
+    parsed, info = _extract_chart_series(d, ("c",), 15, cut=cut, source="downtrend:%s" % sym)
     out = "unknown"
-    if len(closes) >= 400:
+    if not info["unequal_lengths"] and not info["discontinuous"] and len(parsed) >= 400:
+        closes = [vals[0] for _, vals in parsed]
         def ema(vals, n):
             k, e, res = 2 / (n + 1), None, []
             for v in vals:
@@ -479,7 +593,9 @@ def run_smcp(h, cfg, log):
     pattern = {"doji_long": "doji", "doji_short": "doji", "star_long": "bottom star", "hammer_short": "top hammer",
                "fvg_long": "FVG retest", "fvg_short": "FVG retest", "ob_long": "order block retest",
                "ob_short": "order block retest"}
-    st["3_entry"] = {"side": "short" if short else "long", "pattern": pattern.get(s.get("setup"), s.get("setup")),
+    setup_key = s.get("setup")
+    pat_name = pattern.get(setup_key, setup_key) if isinstance(setup_key, str) else setup_key
+    st["3_entry"] = {"side": "short" if short else "long", "pattern": pat_name,
                      "trigger_high": s.get("hi"), "trigger_low": s.get("lo"), "body_pct": round(s.get("body_pct", 0), 3),
                      "confirmed_by": "candle %s close %s %s" % (s.get("confirm_at"), "<" if short else ">",
                                                                 s.get("lo") if short else s.get("hi"))}
@@ -548,6 +664,7 @@ def run_smcp(h, cfg, log):
                                "the stop" % (rr - fee_r, float(cfg.get("smcp_min_rr", 1.0))))
     if cfg.get("smcp_regime"):
         reg = btc_regime()
+        _note_quality(st, "btc_regime", log)
         st["regime"] = reg
         if reg is None:
             return done("skipped", "BTC regime unknown")
@@ -638,6 +755,7 @@ def run_one(h, cfg, log):
                 tr = downtrend(sym, h["bar_end"])
             except Exception as e:
                 tr = "unknown (%s)" % e
+            _note_quality(st, "downtrend:%s" % sym, log)
             st["short_trend"] = tr
             if tr not in (("ema", "ema+slope") if want == "ema" else ("ema+slope",)):
                 return done("skipped", "short: coin not in a downtrend (%s; rule wants %s: close < EMA50 < EMA200%s)"
@@ -654,6 +772,7 @@ def run_one(h, cfg, log):
             atr = atr15(sym, h["bar_end"])
         except Exception as e:
             return done("skipped", "no candles for the ATR stop: %s" % e)
+        _note_quality(st, "atr15:%s" % sym, log)
         if not atr:
             return done("skipped", "not enough candles for the ATR stop")
         st["3_atr"] = {"atr14_15m": round(atr, 8), "k": cfg["stop_atr_k"]}
@@ -705,6 +824,7 @@ def run_one(h, cfg, log):
         return done("skipped", "breakout volume %.2fx the 4h average (min %.1fx)" % (h["vol_ratio"], min_vol))
     if cfg.get("btc_regime"):
         reg = btc_regime()
+        _note_quality(st, "btc_regime", log)
         st["regime"] = reg
         if reg is None:
             return done("skipped", "BTC regime unknown")
@@ -722,6 +842,7 @@ def run_one(h, cfg, log):
             rows = candles(d) if d else []
         except Exception as e:
             return done("skipped", "time machine had no history: %s" % e)
+        _note_quality(st, "candles", log)
         sim = simulate(rows, price, stop, target, cfg["sim_paths"], cfg["sim_bars"], cfg["seed"])
         hist = history(rows, cfg["target_r"], cfg["sim_bars"], cfg["stop"])
         if sim is None:
@@ -784,9 +905,13 @@ def time_stops(cfg, log):
     now = datetime.now(timezone.utc)
     changed = False
     for pos in list(led["open"]):
-        if pos["market"] != "CRYPTO" or P.pdf_only(pos):   # the crypto rules' time stop is not for v4 trades
+        if pos["market"] != "CRYPTO" or P.pdf_only(pos):   # skip v4, v5, v6 & explicit FIXED_SL_TP/exit_policy trades
             continue
-        age = now - datetime.fromisoformat(pos["entry_time"])
+        entry_dt = P._iso(pos.get("entry_time"))
+        if entry_dt is None:
+            log("AUTO time stop skipped %s: invalid or missing entry_time %r" % (pos.get("key"), pos.get("entry_time")))
+            continue
+        age = now - entry_dt
         if age >= timedelta(hours=cfg["max_hold_hours"]):
             try:
                 price = P.fetch_price("CRYPTO", pos["symbol"])[0]

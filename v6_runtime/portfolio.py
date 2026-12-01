@@ -9,9 +9,10 @@ BOOKED into the book's ledger:
   3. risk: Module E's loss estimate <= 1% of current book equity     -> BOOK_RISK_EXCEEDED
   4. margin: Module E's required margin <= book cash                  -> BOOK_INSUFFICIENT_CASH
 
-An entry that fails a gate is recorded as a rejection; its Module E trade continues as a SHADOW trade inside that
-instrument's stream only and never touches book cash. Booked trades use Module E's fills, quantity, fees and P&L
-unchanged (no recomputation), so book figures equal Module E figures.
+An entry that fails a gate is recorded as a rejection (`NO_TRADE`); its setup_id is added to `self.shadow`, and
+the book gate prevents it from entering or mutating the instrument's ExecutionStream account state (no fee/cash
+debit, no open shadow position, no false daily-loss latch). Booked trades use Module E's fills, quantity, fees
+and P&L unchanged (no recomputation), so book figures equal Module E figures.
 
 NOT APPROVED design points (kept explicit, see v6_runtime/README.md): Module E sizes on the instrument stream's own
 equity (which starts at the book budget); the book only enforces the 1% / margin limits above. Simultaneous entries on
@@ -30,7 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from scanner_v6.data.candle_models import Candle
-from scanner_v6.data.market_config import MarketDataConfig
+from scanner_v6.data.market_config import MarketDataConfig, SessionCalendar
 from scanner_v6.entry.candlesticks import CandlestickConfig
 from scanner_v6.exit import execution as E
 from scanner_v6.exit.execution_config import ExecutionConfig
@@ -97,13 +98,26 @@ class Portfolio:
                 raise PortfolioError("instrument %s has no session calendar" % i.instrument_id)
         self.root, self.ledger, self.journal_on = root, ledger, journal
         self.specs = {i.instrument_id: i for i in sorted(instruments, key=lambda s: s.instrument_id)}
-        self.streams = {iid: E.ExecutionStream(iid, s.timeframe, s.market, s.execution, s.candlestick)
-                        for iid, s in self.specs.items()}
+        self.streams = self._new_streams()
         self.shadow: set = set()
         self.mtm: Optional[Dict[str, Any]] = None
         self.last_day: Optional[str] = None
+        self.unscorable_days: set = set()
         self.replaying = False
+        self._entry_decisions: Dict[str, Tuple[str, Optional[str]]] = {}
+        self._replayed_count: int = 0
+        self._live_seen: bool = False
+        self._last_candle_info: Optional[Tuple[str, Candle]] = None
         self._signal_keys = {self._sig_key(r) for r in root.read_jsonl(*self._signals_file())}
+
+    def _new_streams(self) -> Dict[str, E.ExecutionStream]:
+        return {
+            iid: E.ExecutionStream(
+                iid, s.timeframe, s.market, s.execution, s.candlestick,
+                entry_gate=lambda cand, iid=iid: self._gate_entry(iid, cand),
+            )
+            for iid, s in self.specs.items()
+        }
 
     # ------------------------------------------------------------ files
     def _journal_file(self) -> tuple:
@@ -126,14 +140,19 @@ class Portfolio:
         if self.replaying:
             # the ledger already holds the FINAL state: during replay nothing is derived from it (no day-start
             # equity, no MTM, no daily-loss latch); MTM is rebuilt once after the replay ends
-            self.last_day = self._day(instrument_id, c.ts)
+            day = self._day(instrument_id, c.ts)
+            if day in self.ledger.state["day_start_equity"]:
+                self.last_day = day
             changed = st.on_candle(c)
+            self._last_candle_info = (instrument_id, c)
             return [o for o in (self._handle(instrument_id, c, r) for r in changed) if o is not None]
+        self._live_seen = True
         self._day_rollover(instrument_id, c)
         changed = st.on_candle(c)
         out = [self._handle(instrument_id, c, r) for r in changed]
         self._update_mtm(instrument_id, c)
         self._check_daily_loss(instrument_id, c)
+        self._last_candle_info = (instrument_id, c)
         return [o for o in out if o is not None]
 
     def on_data_interrupted(self, instrument_id: str, ts: datetime) -> List[Dict[str, Any]]:
@@ -161,8 +180,22 @@ class Portfolio:
     # ------------------------------------------------------------ recovery
     def recover(self) -> int:
         """Replay the journal into fresh streams (call on a new Portfolio before any live input). Returns the number of
-        journal entries replayed. Bookings are verified, never repeated."""
+        journal entries replayed. Bookings are verified, never repeated. Idempotent across repeated calls."""
         entries = self.root.read_jsonl(*self._journal_file())
+        if self._replayed_count == len(entries) and not self._live_seen:
+            return len(entries)
+        if self._live_seen or self._replayed_count > 0 or any(
+            st.candles or st.d.data_changes for st in self.streams.values()
+        ):
+            self.streams = self._new_streams()
+            self.shadow.clear()
+            self.mtm = None
+            self.last_day = None
+            self.unscorable_days.clear()
+            self._entry_decisions.clear()
+            self._last_candle_info = None
+            self._replayed_count = 0
+            self._live_seen = False
         self.replaying = True
         try:
             for e in entries:
@@ -172,6 +205,7 @@ class Portfolio:
                     self._data(e["instrument"], e["kind"], datetime.fromisoformat(e["ts"]))
         finally:
             self.replaying = False
+        self._replayed_count = len(entries)
         ot = self.ledger.open_trade
         if ot is not None:
             rec = self.streams[ot["instrument"]].record(ot["setup_id"]) if ot["instrument"] in self.streams else None
@@ -181,15 +215,35 @@ class Portfolio:
             st = self.streams[ot["instrument"]]
             if st.candles:
                 self._update_mtm(ot["instrument"], st.candles[-1])
+        if self._last_candle_info is not None:
+            last_iid, last_c = self._last_candle_info
+            last_day = self._day(last_iid, last_c.ts)
+            if last_day in self.ledger.state["day_start_equity"]:
+                self.last_day = last_day
+            elif not self._has_trade_on_day(last_day):
+                if ot is None:
+                    self.ledger.mark_day_start(last_day, self.ledger.cash())
+                    self.last_day = last_day
+                else:
+                    sod_eq = self._recover_open_sod(ot, last_day)
+                    if sod_eq is not None:
+                        self.ledger.mark_day_start(last_day, sod_eq)
+                        self.last_day = last_day
+                    else:
+                        self.unscorable_days.add(last_day)
+            else:
+                self.unscorable_days.add(last_day)
+            self._check_daily_loss(last_iid, last_c)
         return len(entries)
 
     # ------------------------------------------------------------ booking
     def _handle(self, iid: str, c: Optional[Candle], r: E.TradeRecord) -> Optional[Dict[str, Any]]:
-        decision, detail = None, None
-        if r.status == E.ENTERED and c is not None and r.entry_index == c.index:
-            decision, detail = self._entry(iid, r)
-        elif r.status in E.EXIT_STATUSES:
-            decision, detail = self._exit(iid, c, r)
+        decision, detail = self._entry_decisions.pop(r.setup_id, (None, None))
+        if decision is None:
+            if r.status == E.ENTERED and c is not None and r.entry_index == c.index:
+                decision, detail = self._entry(iid, r)
+            elif r.status in E.EXIT_STATUSES:
+                decision, detail = self._exit(iid, c, r)
         return self._signal(iid, c, r, decision, detail)
 
     def _equity_now(self) -> Tuple[str, Optional[Decimal]]:
@@ -199,20 +253,35 @@ class Portfolio:
             return "OK", self.ledger.cash() + D(self.mtm["unrealized"]) - D(self.mtm["est_exit_fee"])
         return E.UNSCORABLE, None
 
+    def _gate_entry(self, iid: str, r: E.TradeRecord) -> Tuple[Optional[str], Optional[str]]:
+        code, decision, detail = self._evaluate_entry(iid, r)
+        self._entry_decisions[r.setup_id] = (decision, detail)
+        if code is not None:
+            return code, detail or code
+        return None, None
+
     def _entry(self, iid: str, r: E.TradeRecord) -> Tuple[str, Optional[str]]:
+        _, decision, detail = self._evaluate_entry(iid, r)
+        return decision, detail
+
+    def _evaluate_entry(self, iid: str, r: E.TradeRecord) -> Tuple[Optional[str], str, Optional[str]]:
         led = self.ledger
         if led.seen(r.setup_id):                                     # replay after a restart: verify, do not re-book
             ot = led.open_trade
             booked = next((t for t in led.trades() if t["setup_id"] == r.setup_id), None)
             if booked is None:
                 self.shadow.add(r.setup_id)
-                return "REJECTED (journal)", None
+                rej = next((x for x in led.state["rejections"] if x["setup_id"] == r.setup_id), None)
+                rej_code = rej["code"] if rej and rej.get("code") else BOOK_RISK_EXCEEDED
+                rej_why = rej.get("detail") if rej else None
+                return rej_code, "REJECTED (journal)", rej_why
             if booked["entry_fill"] != str(r.entry_fill) or booked["quantity"] != str(r.quantity):
                 raise LedgerCorrupt("replayed entry %s differs from the ledger" % r.setup_id)
-            return "BOOKED (verified)", None if ot else "already closed"
+            return None, "BOOKED (verified)", None if ot else "already closed"
         day = self._day(iid, r.history[-1].ts)
         st, equity = self._equity_now()
-        code = None
+        code: Optional[str] = None
+        why = ""
         spec = self.specs[iid]
         if r.side == "SELL" and not spec.shorts_enabled:
             code, why = BOOK_SHORT_NOT_READY, "short-side assumptions are not all approved for book %s" % led.book_id
@@ -220,6 +289,8 @@ class Portfolio:
             code, why = BOOK_POSITION_LIMIT, "book %s already holds %s" % (led.book_id, led.open_trade["setup_id"])
         elif day in led.state["latched_days"]:
             code, why = BOOK_DAILY_LOSS, "daily loss latch for %s" % day
+        elif day in self.unscorable_days or day not in led.state["day_start_equity"]:
+            code, why = BOOK_MTM_UNSCORABLE, "start-of-day equity for %s is unavailable or unscorable" % day
         elif st != "OK" or equity is None:
             code, why = BOOK_MTM_UNSCORABLE, "book equity is not scorable"
         elif r.loss_estimate is None or r.loss_estimate > RISK_FRACTION * equity:
@@ -229,21 +300,25 @@ class Portfolio:
         if code is not None:
             self.shadow.add(r.setup_id)
             led.record_rejection(r.setup_id, iid, code, why)
-            return "REJECTED", "%s: %s" % (code, why)
-        M = spec.execution.contract_multiplier
+            return code, "REJECTED", "%s: %s" % (code, why)
+        if r.entry_open is None or r.entry_fill is None or r.quantity is None or r.entry_fee is None:
+            raise LedgerCorrupt("entry %s is missing required fill fields" % r.setup_id)
+        entry_open, entry_fill, quantity, entry_fee = r.entry_open, r.entry_fill, r.quantity, r.entry_fee
+        raw_mult = spec.execution.contract_multiplier
+        M = raw_mult if isinstance(raw_mult, Decimal) else D(raw_mult)
         led.book_entry({
             "setup_id": r.setup_id, "instrument": iid, "market": led.state["market"], "data_source": spec.data_source,
             "timeframe": spec.timeframe, "side": r.side, "entry_index": r.entry_index,
-            "entry_ts": r.history[-1].ts.isoformat(), "entry_open": _s(r.entry_open), "entry_fill": _s(r.entry_fill),
-            "quantity": _s(r.quantity), "contract_multiplier": _s(M), "sl": _s(r.sl), "tp": _s(r.tp),
-            "tp_pool_id": r.tp_pool_id, "entry_fee": _s(r.entry_fee), "loss_estimate": _s(r.loss_estimate),
+            "entry_ts": r.history[-1].ts.isoformat(), "entry_open": _s(entry_open), "entry_fill": _s(entry_fill),
+            "quantity": _s(quantity), "contract_multiplier": _s(M), "sl": _s(r.sl), "tp": _s(r.tp),
+            "tp_pool_id": r.tp_pool_id, "entry_fee": _s(entry_fee), "loss_estimate": _s(r.loss_estimate),
             "net_rr": _s(r.net_rr), "required_margin": _s(r.required_margin), "risk_budget": _s(r.risk_budget),
-            "entry_slippage": _s(abs(r.entry_fill - r.entry_open) * r.quantity * M),
+            "entry_slippage": _s(abs(entry_fill - entry_open) * quantity * M),
             "position_side": "LONG" if r.side == "BUY" else "SHORT",
-            "entry_fee_components": self._fee_parts(spec, r.entry_fill, r.quantity, r.side, r.history[-1].ts,
-                                                    r.entry_fee),
+            "entry_fee_components": self._fee_parts(spec, entry_fill, quantity, r.side, r.history[-1].ts,
+                                                    entry_fee),
         })
-        return "BOOKED", None
+        return None, "BOOKED", None
 
     def _exit(self, iid: str, c: Optional[Candle], r: E.TradeRecord) -> Tuple[Optional[str], Optional[str]]:
         led = self.ledger
@@ -258,51 +333,110 @@ class Portfolio:
                 return "BOOKED (verified)", None
             raise LedgerCorrupt("exit of %s, which the book does not hold" % r.setup_id)
         M = D(ot["contract_multiplier"])
+        if r.exit_fill is None or r.quantity is None or r.exit_fee is None:
+            raise LedgerCorrupt("exit %s is missing required fill fields" % r.setup_id)
+        exit_fill, quantity, exit_fee = r.exit_fill, r.quantity, r.exit_fee
         if r.status == E.TARGET_HIT:
             ref = r.tp
         elif r.status == E.EOD_FLATTEN:                               # market exit at the close (or next open)
+            if c is None:
+                raise LedgerCorrupt("EOD_FLATTEN exit of %s requires a candle" % r.setup_id)
             ref = D(repr(c.open)) if r.exit_gap else D(repr(c.close))
         else:
             ref = D(repr(c.open)) if r.exit_gap and c is not None else r.sl
+        if ref is None:
+            raise LedgerCorrupt("exit %s is missing exit reference price" % r.setup_id)
         exit_side = "SELL" if r.side == "BUY" else "BUY"
         led.book_exit(r.setup_id, {
             "status": r.status, "exit_index": r.exit_index, "exit_ts": r.history[-1].ts.isoformat(),
-            "exit_fill": _s(r.exit_fill), "exit_gap": r.exit_gap, "exit_fee": _s(r.exit_fee),
+            "exit_fill": _s(exit_fill), "exit_gap": r.exit_gap, "exit_fee": _s(exit_fee),
             "gross_pnl": _s(r.gross_pnl), "realized_pnl": _s(r.realized_pnl),
-            "exit_reference": _s(ref), "exit_slippage": _s(abs(r.exit_fill - ref) * r.quantity * M),
+            "exit_reference": _s(ref), "exit_slippage": _s(abs(exit_fill - ref) * quantity * M),
             "exit_reason": r.status, "exit_detail": r.detail if r.status == E.EOD_FLATTEN else None,
-            "exit_fee_components": self._fee_parts(self.specs[iid], r.exit_fill, r.quantity, exit_side,
-                                                   r.history[-1].ts, r.exit_fee),
+            "exit_fee_components": self._fee_parts(self.specs[iid], exit_fill, quantity, exit_side,
+                                                   r.history[-1].ts, exit_fee),
         })
         self.mtm = None
         return "BOOKED", None
 
     @staticmethod
-    def _fee_parts(spec: InstrumentSpec, price, qty, fill_side: str, at, total) -> Optional[Dict[str, str]]:
+    def _fee_parts(spec: InstrumentSpec, price: Decimal, qty: Decimal, fill_side: str, at: datetime,
+                   total: Decimal) -> Optional[Dict[str, str]]:
         """Fee components of one fill for the audit trail (only for schedules that expose them). They must add up to
         Module E's fee for that fill, otherwise the booking stops (LedgerCorrupt)."""
         fs = spec.execution.fee_schedule
-        if not hasattr(fs, "components"):
+        comp_fn = getattr(fs, "components", None) if fs is not None else None
+        if comp_fn is None:
             return None
-        parts = fs.components(price, qty, spec.execution.contract_multiplier, fill_side=fill_side, at=at)
+        parts = comp_fn(price, qty, spec.execution.contract_multiplier, fill_side=fill_side, at=at)
         if sum(parts.values(), D(0)) != total:
             raise LedgerCorrupt("fee components %s do not add up to Module E's fee %s" % (parts, total))
         return {k: str(v) for k, v in parts.items()}
 
     # ------------------------------------------------------------ MTM, days, daily loss
+    def _session(self, iid: str) -> SessionCalendar:
+        cal = self.specs[iid].market.session
+        if cal is None:
+            raise PortfolioError("instrument %s has no session calendar" % iid)
+        return cal
+
     def _tz(self, iid: str) -> ZoneInfo:
-        return ZoneInfo(self.specs[iid].market.session.timezone)
+        return ZoneInfo(self._session(iid).timezone)
 
     def _day(self, iid: str, ts: datetime) -> str:
+        st = self.streams[iid]
+        cal = self._session(iid)
+        if cal.kind is not E.SessionKind.CONTINUOUS or st.cfg.trading_day_start is not None:
+            res = st._day(ts)
+            if res is not None:
+                return res[0]
         return ts.astimezone(self._tz(iid)).date().isoformat()
+
+    def _trade_day(self, iid: Optional[str], ts_iso: Optional[str]) -> Optional[str]:
+        if not ts_iso:
+            return None
+        dt = datetime.fromisoformat(ts_iso)
+        return self._day(iid, dt) if iid in self.streams else dt.date().isoformat()
+
+    def _has_trade_on_day(self, day: str) -> bool:
+        for t in self.ledger.trades():
+            iid = t.get("instrument")
+            if self._trade_day(iid, t.get("entry_ts")) == day or self._trade_day(iid, t.get("exit_ts")) == day:
+                return True
+        return False
+
+    def _recover_open_sod(self, ot: Dict[str, Any], day: str) -> Optional[Decimal]:
+        iid = ot["instrument"]
+        st = self.streams.get(iid)
+        if st is None:
+            return None
+        rec = st.record(ot["setup_id"])
+        prev = [c for c in st.candles if self._day(iid, c.ts) != day]
+        if not prev:
+            return None
+        last_prev = prev[-1]
+        status, est, _ = st.estimate_exit(rec, D(repr(last_prev.close)), at=last_prev.ts)
+        if status != "OK" or est is None:
+            return None
+        return self.ledger.cash() + est[2] - est[3]
 
     def _day_rollover(self, iid: str, c: Candle) -> None:
         day = self._day(iid, c.ts)
-        if day != self.last_day:
-            st, eq = self._equity_now()
-            if st == "OK" and eq is not None:
-                self.ledger.mark_day_start(day, eq)
+        if day in self.ledger.state["day_start_equity"]:
+            if day not in self.unscorable_days:
+                self.last_day = day
+            return
+        if day in self.unscorable_days:
+            return
+        if self._has_trade_on_day(day):
+            self.unscorable_days.add(day)
+            return
+        st, eq = self._equity_now()
+        if st == "OK" and eq is not None:
+            self.ledger.mark_day_start(day, eq)
             self.last_day = day
+        else:
+            self.unscorable_days.add(day)
 
     def _update_mtm(self, iid: str, c: Candle) -> None:
         ot = self.ledger.open_trade
@@ -315,7 +449,7 @@ class Portfolio:
             raise LedgerCorrupt("book %s holds %s, unknown to the %s stream" % (self.ledger.book_id, ot["setup_id"],
                                                                                 iid)) from None
         status, est, why = st.estimate_exit(rec, D(repr(c.close)), at=c.ts)
-        if status != "OK":
+        if status != "OK" or est is None:
             self.mtm = {"status": E.UNSCORABLE, "reason": why}
         else:
             self.mtm = {"status": "OK", "mark": str(est[0]), "est_exit_fill": str(est[1]), "unrealized": str(est[2]),
@@ -325,7 +459,10 @@ class Portfolio:
         day = self._day(iid, c.ts)
         sod = self.ledger.state["day_start_equity"].get(day)
         st, eq = self._equity_now()
-        if sod is None or st != "OK" or eq is None:
+        if st != "OK" or eq is None:
+            self.unscorable_days.add(day)
+            return
+        if sod is None:
             return
         if D(sod) - eq >= E.DAILY_LOSS_FRACTION * D(sod):
             self.ledger.latch_day(day, "equity %s <= start-of-day %s - 2%%" % (eq, sod))

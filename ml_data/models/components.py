@@ -19,6 +19,7 @@ from ..predictions.prediction import (
     ProbabilityKind,
 )
 from ..predictions.provenance import DecisionPolicyArtifact
+from ..research.exceptions import ModelBoundaryError
 from ..research.model_boundaries import (
     FusionModelOutput,
     ModelLifecycleState,
@@ -137,13 +138,20 @@ class NumericalModel:
 
 
 class RegimeModel:
-    """Component 2: Market regime classifier (TREND/RANGE/HIGH_VOL/ILLIQUID) -> RegimeStateDistribution."""
+    """Component 2: Market regime classifier (TREND/RANGE/HIGH_VOL/ILLIQUID) -> RegimeStateDistribution.
 
-    def __init__(self, core: SoftmaxLinearModel) -> None:
+    Note: default labels from `derive_regime_label` are WEAK_LABEL / HEURISTIC_DERIVED.
+    """
+
+    LABELING_KIND = "HEURISTIC_DERIVED_WEAK_LABEL"
+
+    def __init__(self, core: SoftmaxLinearModel, *, labeling_kind: str = LABELING_KIND) -> None:
         self.core = core
+        self.labeling_kind = labeling_kind
 
     @staticmethod
     def derive_regime_label(snapshot: FeatureSnapshot) -> int:
+        """Heuristic weak-label rule derived from point-in-time volatility/volume/trend indicators."""
         d = snapshot.as_dict()
         rvol = float(d["realized_vol_12"])
         rel_vol = float(d["rel_volume_20"])
@@ -160,8 +168,9 @@ class RegimeModel:
     def fit(cls, snapshots: Sequence[FeatureSnapshot], labels: Optional[Sequence[int]] = None) -> "RegimeModel":
         X = [[float(v) for v in s.values] for s in snapshots]
         y = list(labels) if labels is not None else [cls.derive_regime_label(s) for s in snapshots]
+        kind = "EXPLICIT_LABELS" if labels is not None else cls.LABELING_KIND
         core = SoftmaxLinearModel.fit(X, y, n_classes=4, epochs=60, lr=0.15)
-        return cls(core)
+        return cls(core, labeling_kind=kind)
 
     def predict(self, snapshot: FeatureSnapshot) -> RegimeStateDistribution:
         probs = self.core.predict_proba([float(v) for v in snapshot.values])
@@ -179,7 +188,12 @@ class RegimeModel:
 
 
 class VisionModel:
-    """Component 3: Chart PNG spatial feature classifier -> VisionModelOutput."""
+    """Component 3: Standalone chart PNG spatial prototype classifier -> VisionModelOutput.
+
+    Status: STANDALONE_PROTOTYPE_NOT_INTEGRATED in default numerical/tabular E2E training unless chart PNGs are supplied.
+    """
+
+    INTEGRATION_STATUS = "STANDALONE_PROTOTYPE_NOT_INTEGRATED"
 
     def __init__(self, core: SoftmaxLinearModel, *, width_px: int, height_px: int) -> None:
         self.core = core
@@ -368,9 +382,36 @@ class ControlledOnlineLearner:
         training_window_start_utc: datetime,
         training_window_end_utc: datetime,
         max_step_lr: float = 0.02,
+        evaluation_cutoff_utc: Optional[datetime] = None,
+        label_available_timestamps_utc: Optional[Sequence[datetime]] = None,
+        ledger_path: Optional[str] = None,
     ) -> ControlledOnlineLearnerResult:
         if not new_snapshots or len(new_snapshots) != len(new_directions):
             raise ValueError("new_snapshots and new_directions must be non-empty and equal length")
+        if evaluation_cutoff_utc is not None:
+            if training_window_start_utc <= evaluation_cutoff_utc:
+                raise ModelBoundaryError(
+                    f"Online learning blocked: training_window_start_utc ({training_window_start_utc.isoformat()}) "
+                    f"must strictly post-date evaluation_cutoff_utc ({evaluation_cutoff_utc.isoformat()})"
+                )
+            for snap in new_snapshots:
+                if snap.as_of_utc <= evaluation_cutoff_utc:
+                    raise ModelBoundaryError(
+                        f"Online learning blocked: snapshot {snap.instrument_id}@{snap.as_of_utc.isoformat()} "
+                        f"overlaps evaluation/holdout cutoff {evaluation_cutoff_utc.isoformat()}"
+                    )
+        if label_available_timestamps_utc is not None:
+            if len(label_available_timestamps_utc) != len(new_snapshots):
+                raise ValueError("label_available_timestamps_utc length must match new_snapshots")
+            for avail in label_available_timestamps_utc:
+                if avail > training_window_end_utc:
+                    raise ModelBoundaryError(
+                        f"Online learning label leakage: label_available_ts_utc {avail.isoformat()} > training_window_end_utc {training_window_end_utc.isoformat()}"
+                    )
+                if evaluation_cutoff_utc is not None and avail <= evaluation_cutoff_utc:
+                    raise ModelBoundaryError(
+                        f"Online learning blocked: label {avail.isoformat()} precedes/equals evaluation_cutoff_utc {evaluation_cutoff_utc.isoformat()}"
+                    )
         dir_to_idx = {1: 0, -1: 1, 0: 2}
         # Clone weights so base_model is never mutated
         new_w = [list(row) for row in base_model.weights]
@@ -413,4 +454,25 @@ class ControlledOnlineLearner:
             proposed_at_utc=training_window_end_utc,
         )
         validate_online_update_guard(proposal)
-        return ControlledOnlineLearnerResult(candidate_model=cand, proposal=proposal, candidate_sha256=cand_sha)
+        res = ControlledOnlineLearnerResult(candidate_model=cand, proposal=proposal, candidate_sha256=cand_sha)
+        if ledger_path is not None:
+            import json as _json
+            from pathlib import Path as _Path
+
+            lp = _Path(ledger_path)
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "base_model_id": base_model_id,
+                "base_model_version": base_model_version,
+                "base_artifact_sha256": base_artifact_sha256,
+                "candidate_version": cand_ver,
+                "candidate_sha256": cand_sha,
+                "sample_count": len(new_snapshots),
+                "training_window_start_utc": training_window_start_utc.isoformat(),
+                "training_window_end_utc": training_window_end_utc.isoformat(),
+                "evaluation_cutoff_utc": evaluation_cutoff_utc.isoformat() if evaluation_cutoff_utc else None,
+                "target_lifecycle_state": proposal.target_lifecycle_state.value,
+            }
+            with lp.open("a", encoding="utf-8") as fh:
+                fh.write(_json.dumps(entry, sort_keys=True) + "\n")
+        return res

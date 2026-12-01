@@ -20,5 +20,54 @@ data/
 .venv/
 
 # Downloaded ML market data (raw archives, canonical/research parquet, checkpoints, charts)
-ml_data/datasets/*/
-!ml_data/datasets/reports/
+/ml_data/datasets/*/
+!/ml_data/datasets/reports/
+
+# Dedicated local historical-market-data & pilot SIP download roots (never upload to GitHub)
+/pilot_sip_*/
+/pilot_sip_desktop_v1/
+/pilot_sip_repairs_v1/
+/pilot_sip_corporate_actions_v1/
+/pilot_sip_calendar_provenance_v1/
+/pilot_sip_gap_recovery_v1/
+/historical_sip_*/
+/sip_downloads/
+/local_market_data/
+/market_data_local/
+
+# Scoped raw Alpaca & corporate-action API archives (do not use global *.json / *.gz)
+**/us_5m_sip/
+**/corporate_actions/
+**/corporate_actions_raw/
+**/*_5m_sip_*.json.gz
+**/*_5m_sip_*.pages.json.gz
+**/*_5m_sip_*.meta.json
+**/*corporate_actions*.json.gz
+**/*corporate_actions*.parquet
+
+# Scoped canonical & research Parquet datasets (do not use global *.parquet)
+**/canonical/feed=*/
+**/research/feed=*/
+**/canonical/manifests/
+**/research/manifests/
+**/feed=sip/
+**/adj=RAW/
+**/adj=SPLIT_ADJUSTED/
+**/adj=DIVIDEND_ADJUSTED/
+**/adj=FULLY_ADJUSTED/
+**/part-v*-*.parquet
+
+# Scoped generated chart snapshots, reports, checksums & checkpoints (do not use global *.png / *.json)
+**/charts/*/*.manifest.json
+**/charts/*/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.png
+**/manifests/pilot_*/
+**/pilot_sip_*_summary.json
+**/pilot_sip_*_coverage.json
+**/pilot_sip_*_coverage.md
+**/*.sha256
+**/sha256sums.txt
+**/checksums.txt
+**/checkpoints/
+**/ckpt_[0-9a-f]*.json
+**/*pagination_state*.json
+**/*.tmp

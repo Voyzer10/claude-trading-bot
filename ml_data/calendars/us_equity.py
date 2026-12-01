@@ -24,6 +24,7 @@ class USEquityCalendarAdapter(ExchangeCalendar):
         self._market_key = "nasdaq" if self.calendar_id == "XNAS" else "us_equity"
         self.inner = calendar if calendar is not None else build_verified_us_equity_calendar(calendar_id=self.calendar_id)
         self.options_late_close = options_late_close
+        self._effective_year = effective_year
         target_yr = effective_year if effective_year is not None else 2026
         spec = VERIFIED_CALENDAR_SPECS.get((self._market_key, target_yr))
         if effective_year is not None and spec is None:
@@ -49,7 +50,13 @@ class USEquityCalendarAdapter(ExchangeCalendar):
 
     @property
     def metadata(self) -> CalendarMetadata:
-        if self.inner.verified_years:
+        if self._effective_year is not None:
+            if self._effective_year in self.inner.verified_years:
+                status = "VERIFIED"
+            else:
+                sp = VERIFIED_CALENDAR_SPECS.get((self._market_key, self._effective_year))
+                status = "PARTIALLY_VERIFIED" if (sp is not None and sp.verification_status == "PARTIALLY_VERIFIED") else "UNVERIFIED"
+        elif self.inner.verified_years:
             status = "VERIFIED"
         elif any(
             (sp := VERIFIED_CALENDAR_SPECS.get((self._market_key, y))) is not None

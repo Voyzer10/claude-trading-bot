@@ -11,6 +11,7 @@ before the pool). No arbitrary 2R fallback: if no eligible pool exists or entry 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from collections import Counter
@@ -36,8 +37,15 @@ def tick_for(market: Optional[str], rows) -> Decimal:
     places = 0
     for r in rows[-200:]:
         for x in r[1:5]:
-            d = Decimal(repr(float(x))).normalize()
-            places = max(places, -d.as_tuple().exponent if d.as_tuple().exponent < 0 else 0)
+            fx = float(x)
+            if not math.isfinite(fx):
+                raise ValueError("non-finite OHLC price in tick_for: %r" % (x,))
+            d = Decimal(repr(fx)).normalize()
+            exp = d.as_tuple().exponent
+            if not isinstance(exp, int):
+                raise ValueError("non-finite Decimal exponent for price %r" % (x,))
+            if exp < 0:
+                places = max(places, -exp)
     return Decimal(1).scaleb(-min(places, 8))
 
 

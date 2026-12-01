@@ -147,13 +147,31 @@ def _causal_smc_features(
 def _mtf_context_arrays(
     candles_5m: Sequence[CanonicalCandle],
     ctx_candles: Sequence[CanonicalCandle],
+    *,
+    expected_instrument_id: Optional[str] = None,
 ) -> Tuple[List[float], List[float]]:
-    """Align closed higher-timeframe context bars (timestamp_end_utc <= 5m timestamp_end_utc) with zero look-ahead."""
+    """Align closed higher-timeframe context bars for a single instrument with zero look-ahead."""
     n = len(candles_5m)
-    if not ctx_candles:
+    if not candles_5m or not ctx_candles:
         return [0.0] * n, [0.0] * n
 
-    ordered_ctx = sorted(ctx_candles, key=lambda c: c.timestamp_end_utc)
+    inst_id = expected_instrument_id or candles_5m[0].instrument_id
+    scoped_ctx: List[CanonicalCandle] = []
+    seen_ctx_end = set()
+    for c in ctx_candles:
+        if c.instrument_id != inst_id:
+            continue
+        if c.trading_session == "CLOSED":
+            continue
+        if c.timestamp_end_utc in seen_ctx_end:
+            raise ValueError(f"Duplicate MTF context candle for {inst_id} ending at {c.timestamp_end_utc.isoformat()}")
+        seen_ctx_end.add(c.timestamp_end_utc)
+        scoped_ctx.append(c)
+
+    if not scoped_ctx:
+        return [0.0] * n, [0.0] * n
+
+    ordered_ctx = sorted(scoped_ctx, key=lambda c: c.timestamp_end_utc)
     ctx_closes = [float(c.close) for c in ordered_ctx]
     ema_fast = _ema_series(ctx_closes, 5)
     ema_slow = _ema_series(ctx_closes, 13)
@@ -162,6 +180,8 @@ def _mtf_context_arrays(
     spread_out = [0.0] * n
     j = -1
     for i, c5 in enumerate(candles_5m):
+        if c5.instrument_id != inst_id:
+            raise ValueError(f"Cross-instrument candle {c5.instrument_id!r} passed to _mtf_context_arrays for {inst_id!r}")
         while j + 1 < len(ordered_ctx) and ordered_ctx[j + 1].timestamp_end_utc <= c5.timestamp_end_utc:
             j += 1
         if j >= 0:
@@ -172,17 +192,23 @@ def _mtf_context_arrays(
     return ret_out, spread_out
 
 
-def compute_point_in_time_feature_matrix(
-    candles_5m: Sequence[CanonicalCandle],
+def _compute_single_instrument_features(
+    ordered: Sequence[CanonicalCandle],
     *,
-    candles_15m: Sequence[CanonicalCandle] = (),
-    candles_1h: Sequence[CanonicalCandle] = (),
+    candles_15m: Sequence[CanonicalCandle],
+    candles_1h: Sequence[CanonicalCandle],
 ) -> List[Dict[str, Decimal]]:
-    """Compute deterministic, strictly causal feature dicts for each bar in `candles_5m`."""
-    if not candles_5m:
-        return []
-    ordered = sorted(candles_5m, key=lambda c: c.timestamp_start_utc)
+    """Compute strictly isolated causal features for one instrument's chronologically sorted 5m bars."""
     n = len(ordered)
+    inst_id = ordered[0].instrument_id
+
+    seen_ts = set()
+    for c in ordered:
+        if c.instrument_id != inst_id:
+            raise ValueError(f"Mixed instrument_id {c.instrument_id!r} inside single-instrument batch {inst_id!r}")
+        if c.timestamp_start_utc in seen_ts:
+            raise ValueError(f"Duplicate 5m timestamp for {inst_id!r}: {c.timestamp_start_utc.isoformat()}")
+        seen_ts.add(c.timestamp_start_utc)
 
     opens = [float(c.open) for c in ordered]
     highs = [float(c.high) for c in ordered]
@@ -200,8 +226,8 @@ def compute_point_in_time_feature_matrix(
     rsi14 = _rsi_series(closes, 14)
 
     bos_choch, liq_sweep, fvg = _causal_smc_features(highs, lows, opens, closes)
-    mtf15_ret, mtf15_sp = _mtf_context_arrays(ordered, candles_15m)
-    mtf1h_ret, mtf1h_sp = _mtf_context_arrays(ordered, candles_1h)
+    mtf15_ret, mtf15_sp = _mtf_context_arrays(ordered, candles_15m, expected_instrument_id=inst_id)
+    mtf1h_ret, mtf1h_sp = _mtf_context_arrays(ordered, candles_1h, expected_instrument_id=inst_id)
 
     # True range for ATR(14)
     trs: List[float] = []
@@ -211,16 +237,17 @@ def compute_point_in_time_feature_matrix(
         else:
             trs.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
 
-    # Session VWAP
+    # Session VWAP strictly isolated by (instrument_id, trading_date, trading_session, session_id)
     vwap_arr: List[float] = []
     cum_pv = 0.0
     cum_v = 0.0
-    prev_sess: Optional[str] = None
+    prev_vwap_key: Optional[Tuple[object, object, str, str]] = None
     for i, c in enumerate(ordered):
-        if prev_sess is None or c.session_id != prev_sess:
+        vwap_key = (c.instrument_id, c.trading_date, c.trading_session, c.session_id)
+        if prev_vwap_key is None or vwap_key != prev_vwap_key:
             cum_pv = 0.0
             cum_v = 0.0
-            prev_sess = c.session_id
+            prev_vwap_key = vwap_key
         hlc3 = (highs[i] + lows[i] + closes[i]) / 3.0
         cum_pv += hlc3 * vols[i]
         cum_v += vols[i]
@@ -302,3 +329,40 @@ def compute_point_in_time_feature_matrix(
         }
         rows.append({k: Decimal(f"{v:.8f}") for k, v in raw_map.items()})
     return rows
+
+
+def compute_point_in_time_feature_matrix(
+    candles_5m: Sequence[CanonicalCandle],
+    *,
+    candles_15m: Sequence[CanonicalCandle] = (),
+    candles_1h: Sequence[CanonicalCandle] = (),
+) -> List[Dict[str, Decimal]]:
+    """Compute deterministic, instrument-isolated causal feature dicts ordered by `(timestamp_start_utc, instrument_id)`."""
+    if not candles_5m:
+        return []
+
+    by_inst_5m: Dict[str, List[CanonicalCandle]] = {}
+    for c in candles_5m:
+        by_inst_5m.setdefault(c.instrument_id, []).append(c)
+
+    by_inst_15m: Dict[str, List[CanonicalCandle]] = {}
+    for c in candles_15m:
+        by_inst_15m.setdefault(c.instrument_id, []).append(c)
+
+    by_inst_1h: Dict[str, List[CanonicalCandle]] = {}
+    for c in candles_1h:
+        by_inst_1h.setdefault(c.instrument_id, []).append(c)
+
+    row_by_key: Dict[Tuple[str, object], Dict[str, Decimal]] = {}
+    for iid in sorted(by_inst_5m.keys()):
+        inst_5m = sorted(by_inst_5m[iid], key=lambda c: c.timestamp_start_utc)
+        inst_rows = _compute_single_instrument_features(
+            inst_5m,
+            candles_15m=by_inst_15m.get(iid, ()),
+            candles_1h=by_inst_1h.get(iid, ()),
+        )
+        for c, row in zip(inst_5m, inst_rows):
+            row_by_key[(c.instrument_id, c.timestamp_start_utc)] = row
+
+    ordered_all = sorted(candles_5m, key=lambda c: (c.timestamp_start_utc, c.instrument_id))
+    return [row_by_key[(c.instrument_id, c.timestamp_start_utc)] for c in ordered_all]

@@ -36,7 +36,9 @@ _ALLOWED_TRADING_PATHS = (
 )
 
 _ALLOWED_DATA_PATHS = (
+    re.compile(r"^/v1/corporate-actions$"),
     re.compile(r"^/v2/stocks/bars$"),
+    re.compile(r"^/v2/stocks/trades$"),
     re.compile(r"^/v2/stocks/snapshots$"),
     re.compile(r"^/v1beta1/options/bars$"),
     re.compile(r"^/v1beta1/options/trades$"),

@@ -121,6 +121,7 @@ class Ticker:
     def resubscribe(self):
         want = wanted()
         with self.lock:
+            old_by_token = dict(self.by_token)
             self.by_token = want
         toks = set(want)
         new, gone = sorted(toks - self.sub), sorted(self.sub - toks)
@@ -132,10 +133,12 @@ class Ticker:
                 self.ws.send(json.dumps({"a": "mode", "v": ["full", new]}))
             if gone:
                 self.ws.send(json.dumps({"a": "unsubscribe", "v": gone}))
+                still_wanted = set(want.values())
                 with self.lock:
                     for t in gone:
-                        k = want.get(t)
-                        self.ticks.pop(k, None)
+                        k = old_by_token.get(t)
+                        if k is not None and k not in still_wanted:
+                            self.ticks.pop(k, None)
             if new or gone:
                 log("watching %d instruments (+%d, -%d)" % (len(toks), len(new), len(gone)))
             self.sub = toks

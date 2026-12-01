@@ -113,11 +113,15 @@ def test_p1a_default_adapters_are_verified_and_fail_closed() -> None:
     us_nasdaq = USEquityCalendarAdapter(calendar_id="XNAS")
     assert us_nyse.is_trading_day(date(2026, 7, 3), require_verified=True) is False  # Independence Day observed
     assert us_nyse.is_trading_day(date(2026, 7, 6), require_verified=True) is True
-    assert us_nyse.metadata.verified_years == frozenset({2026, 2027, 2028})
-    assert us_nasdaq.metadata.verified_years == frozenset()
-    assert us_nasdaq.metadata.verification_status == "PARTIALLY_VERIFIED"
+    assert us_nyse.metadata.verified_years == frozenset(range(2019, 2029))
+    assert us_nasdaq.metadata.verified_years == frozenset(range(2019, 2027))
+    assert us_nasdaq.metadata.verification_status == "VERIFIED"
+    us_nasdaq_2027 = USEquityCalendarAdapter(calendar_id="XNAS", effective_year=2027)
+    assert us_nasdaq_2027.metadata.verification_status == "PARTIALLY_VERIFIED"
     with pytest.raises(USCalendarError):
         us_nyse.is_trading_day(date(2029, 1, 5), require_verified=True)
+    with pytest.raises(USCalendarError):
+        us_nasdaq.is_trading_day(date(2027, 1, 4), require_verified=True)
 
     cme = USFuturesCalendarAdapter()
     assert cme.is_trading_day(date(2026, 12, 25), require_verified=True) is False

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -12,24 +13,64 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..instruments.identity import normalize_decimal_str
 from ..storage.canonical_schema import CanonicalCandle
 
-CORPORATE_ACTION_POLICY_VERSION = "2.0.0"
+CORPORATE_ACTION_POLICY_VERSION = "2.1.0"
 
 
 class AdjustmentMode(str, Enum):
     RAW = "RAW"
     SPLIT_ADJUSTED = "SPLIT_ADJUSTED"
     DIVIDEND_ADJUSTED = "DIVIDEND_ADJUSTED"
+    SPLIT_AND_DIVIDEND_ADJUSTED = "SPLIT_AND_DIVIDEND_ADJUSTED"
     FULLY_ADJUSTED = "FULLY_ADJUSTED"
 
 
 class CorporateActionType(str, Enum):
     SPLIT = "SPLIT"
+    FORWARD_SPLIT = "FORWARD_SPLIT"
     REVERSE_SPLIT = "REVERSE_SPLIT"
+    UNIT_SPLIT = "UNIT_SPLIT"
     CASH_DIVIDEND = "CASH_DIVIDEND"
+    STOCK_DIVIDEND = "STOCK_DIVIDEND"
+    SPIN_OFF = "SPIN_OFF"
     SYMBOL_CHANGE = "SYMBOL_CHANGE"
+    NAME_CHANGE = "NAME_CHANGE"
     EXCHANGE_TRANSFER = "EXCHANGE_TRANSFER"
     DELISTING = "DELISTING"
     MERGER = "MERGER"
+    CASH_MERGER = "CASH_MERGER"
+    STOCK_MERGER = "STOCK_MERGER"
+    STOCK_AND_CASH_MERGER = "STOCK_AND_CASH_MERGER"
+    REDEMPTION = "REDEMPTION"
+    WORTHLESS_REMOVAL = "WORTHLESS_REMOVAL"
+    RIGHTS_DISTRIBUTION = "RIGHTS_DISTRIBUTION"
+
+
+ALLOWED_EVENT_STATUSES = frozenset({
+    "PROCESSED",
+    "FINALIZED",
+    "CONFIRMED",
+    "UPDATED",
+    "ANNOUNCED",
+    "PRELIMINARY",
+    "CANCELLED",
+    "DELETED",
+    "UNSPECIFIED",
+})
+
+_CONFIRMED_EVENT_STATUSES = frozenset({"PROCESSED", "FINALIZED", "CONFIRMED", "UPDATED", "UNSPECIFIED"})
+_SPLIT_LIKE_TYPES = frozenset({CorporateActionType.SPLIT, CorporateActionType.FORWARD_SPLIT, CorporateActionType.REVERSE_SPLIT})
+_UNRESOLVED_VALUATION_TYPES = frozenset({
+    CorporateActionType.UNIT_SPLIT,
+    CorporateActionType.SPIN_OFF,
+    CorporateActionType.CASH_MERGER,
+    CorporateActionType.STOCK_MERGER,
+    CorporateActionType.STOCK_AND_CASH_MERGER,
+    CorporateActionType.REDEMPTION,
+    CorporateActionType.WORTHLESS_REMOVAL,
+    CorporateActionType.RIGHTS_DISTRIBUTION,
+    CorporateActionType.DELISTING,
+    CorporateActionType.MERGER,
+})
 
 
 @dataclass(frozen=True)
@@ -46,8 +87,27 @@ class CorporateActionEvent:
     old_exchange_mic: Optional[str] = None
     new_exchange_mic: Optional[str] = None
     source: str = "alpaca_corporate_actions"
-    verification_status: str = "VERIFIED"  # VERIFIED | UNVERIFIED
+    verification_status: str = "VERIFIED"  # VERIFIED | UNVERIFIED | AMBIGUOUS | UNMAPPED
     content_sha256: Optional[str] = None
+    symbol: Optional[str] = None
+    cusip: Optional[str] = None
+    isin: Optional[str] = None
+    declaration_date: Optional[str] = None
+    ex_date: Optional[str] = None
+    record_date: Optional[str] = None
+    payable_date: Optional[str] = None
+    process_date: Optional[str] = None
+    old_rate: Optional[Decimal] = None
+    new_rate: Optional[Decimal] = None
+    stock_dividend_rate: Optional[Decimal] = None
+    currency: str = "USD"
+    is_special: bool = False
+    is_foreign: bool = False
+    event_status: str = "PROCESSED"
+    provider_event_group: Optional[str] = None
+    raw_payload_sha256: Optional[str] = None
+    retrieval_execution_id: Optional[str] = None
+    extra_metadata: Tuple[Tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.action_id or not self.instrument_id:
@@ -57,9 +117,18 @@ class CorporateActionEvent:
         if self.announcement_date_utc is not None:
             if self.announcement_date_utc.tzinfo is None or self.announcement_date_utc.utcoffset() is None:
                 raise ValueError("announcement_date_utc must be timezone-aware UTC")
-        if self.action_type in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT):
+        if self.event_status not in ALLOWED_EVENT_STATUSES:
+            raise ValueError(f"Unsupported event_status: {self.event_status!r}")
+        if self.action_type in _SPLIT_LIKE_TYPES:
             if self.ratio is None or self.ratio <= 0:
                 raise ValueError("Split/reverse-split requires positive ratio")
+        if self.action_type is CorporateActionType.STOCK_DIVIDEND:
+            if self.stock_dividend_rate is None and self.ratio is None:
+                raise ValueError("Stock dividend requires stock_dividend_rate or ratio")
+            if self.stock_dividend_rate is not None and self.stock_dividend_rate <= 0:
+                raise ValueError("Stock dividend stock_dividend_rate must be positive")
+            if self.ratio is not None and self.ratio <= 1:
+                raise ValueError("Stock dividend ratio (1 + stock_dividend_rate) must be > 1")
         if self.action_type is CorporateActionType.CASH_DIVIDEND:
             if self.cash_amount is None or self.cash_amount < 0:
                 raise ValueError("Cash dividend requires non-negative cash_amount")
@@ -76,7 +145,7 @@ class CorporateActionEvent:
             raise ValueError("CorporateActionEvent.content_sha256 does not match canonical content")
 
     def compute_content_sha256(self) -> str:
-        payload = {
+        payload: Dict[str, Any] = {
             "action_id": self.action_id,
             "instrument_id": self.instrument_id,
             "action_type": self.action_type.value,
@@ -91,6 +160,29 @@ class CorporateActionEvent:
             "source": self.source,
             "verification_status": self.verification_status,
         }
+        for k, v in (
+            ("symbol", self.symbol),
+            ("cusip", self.cusip),
+            ("isin", self.isin),
+            ("declaration_date", self.declaration_date),
+            ("ex_date", self.ex_date),
+            ("record_date", self.record_date),
+            ("payable_date", self.payable_date),
+            ("process_date", self.process_date),
+            ("old_rate", normalize_decimal_str(self.old_rate) if self.old_rate is not None else None),
+            ("new_rate", normalize_decimal_str(self.new_rate) if self.new_rate is not None else None),
+            ("stock_dividend_rate", normalize_decimal_str(self.stock_dividend_rate) if self.stock_dividend_rate is not None else None),
+            ("currency", self.currency if self.currency != "USD" else None),
+            ("is_special", True if self.is_special else None),
+            ("is_foreign", True if self.is_foreign else None),
+            ("event_status", self.event_status if self.event_status != "PROCESSED" else None),
+            ("provider_event_group", self.provider_event_group),
+            ("raw_payload_sha256", self.raw_payload_sha256),
+            ("retrieval_execution_id", self.retrieval_execution_id),
+            ("extra_metadata", [list(x) for x in self.extra_metadata] if self.extra_metadata else None),
+        ):
+            if v is not None:
+                payload[k] = v
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
@@ -150,6 +242,9 @@ class CorporateActionResult:
     mapping_version: str
     adjustments: Tuple[CorporateActionAdjustmentRecord, ...] = ()
     result_sha256: str = ""
+    unresolved_action_ids: Tuple[str, ...] = ()
+    skipped_action_ids: Tuple[str, ...] = ()
+    pit_availability_mode: str = "RESEARCH"
 
 
 def apply_corporate_actions(
@@ -162,8 +257,12 @@ def apply_corporate_actions(
     dataset_version: str = "v1",
     has_complete_event_coverage: Optional[bool] = None,
     coverage_evidence: Optional[CorporateActionCoverageEvidence] = None,
+    pit_availability_mode: str = "RESEARCH",
 ) -> CorporateActionResult:
     """Apply split/dividend/symbol/transfer adjustments without mutating raw candles or double-adjusting."""
+    if pit_availability_mode not in ("RESEARCH", "POINT_IN_TIME"):
+        raise ValueError(f"Unsupported pit_availability_mode={pit_availability_mode!r}")
+
     for c in raw_candles:
         if any(f.startswith("ca_applied:") or f.startswith("ca_action:") for f in c.quality_flags) or c.adjustment_mode != "RAW":
             if adjustment_mode is not AdjustmentMode.RAW:
@@ -181,18 +280,21 @@ def apply_corporate_actions(
             mapping_version=mapping_version,
             adjustments=(),
             result_sha256=hashlib.sha256(b"RAW").hexdigest(),
+            unresolved_action_ids=(),
+            skipped_action_ids=(),
+            pit_availability_mode=pit_availability_mode,
         )
 
     if as_of_utc is None:
         raise ValueError("apply_corporate_actions requires explicit as_of_utc for point-in-time enforcement")
     if as_of_utc.tzinfo is None or as_of_utc.utcoffset() is None:
         raise ValueError("as_of_utc must be timezone-aware UTC")
+    candle_iids = {c.instrument_id for c in raw_candles}
     if coverage_evidence is not None:
         if not coverage_evidence.verified_complete:
             raise ValueError(f"CorporateActionCoverageEvidence {coverage_evidence.evidence_id} is not verified_complete")
         if coverage_evidence.as_of_utc < as_of_utc:
             raise ValueError("CorporateActionCoverageEvidence.as_of_utc precedes apply_corporate_actions as_of_utc")
-        candle_iids = {c.instrument_id for c in raw_candles}
         missing_iids = candle_iids - set(coverage_evidence.instrument_ids)
         if missing_iids:
             raise ValueError(f"CorporateActionCoverageEvidence missing instrument(s): {sorted(missing_iids)}")
@@ -204,166 +306,238 @@ def apply_corporate_actions(
             f"Refusing adjusted mode {adjustment_mode.value} without complete verified corporate-action event coverage"
         )
 
-    # Point-in-time & verification filter: never apply unverified or future corporate actions
+    # Point-in-time, lifecycle, and verification filter: never apply unverified, cancelled, or future actions.
     eligible: List[CorporateActionEvent] = []
+    skipped_ids: set[str] = set()
     for a in actions:
         if a.verification_status != "VERIFIED":
             raise ValueError(f"Refusing unverified corporate action {a.action_id} (status={a.verification_status!r})")
-        if as_of_utc is not None:
-            if a.effective_ts_utc > as_of_utc:
-                continue
-            if a.announcement_date_utc is not None and a.announcement_date_utc > as_of_utc:
+        ev_status = a.event_status.upper()
+        if ev_status not in ALLOWED_EVENT_STATUSES:
+            raise ValueError(f"Unsupported event_status={a.event_status!r} on corporate action {a.action_id}")
+        if ev_status not in _CONFIRMED_EVENT_STATUSES:
+            skipped_ids.add(a.action_id)
+            continue
+        if a.effective_ts_utc > as_of_utc:
+            skipped_ids.add(a.action_id)
+            continue
+        if a.announcement_date_utc is not None and a.announcement_date_utc > as_of_utc:
+            skipped_ids.add(a.action_id)
+            continue
+        if pit_availability_mode == "POINT_IN_TIME" and a.announcement_date_utc is None:
+            if a.process_date is not None and date.fromisoformat(a.process_date) > as_of_utc.date():
+                skipped_ids.add(a.action_id)
                 continue
         eligible.append(a)
-    eligible.sort(key=lambda a: a.effective_ts_utc)
+    eligible.sort(key=lambda a: (a.effective_ts_utc, a.action_type.value, a.action_id))
+
+    # Identify unresolved valuation events targeting instruments in raw_candles.
+    unresolved_ids: set[str] = set()
+    for a in eligible:
+        if a.instrument_id not in candle_iids:
+            continue
+        if a.action_type in _SPLIT_LIKE_TYPES:
+            has_ratio = (a.ratio is not None and a.ratio > 0) or (
+                a.old_rate is not None and a.new_rate is not None and a.old_rate > 0 and a.new_rate > 0
+            )
+            if not has_ratio:
+                unresolved_ids.add(a.action_id)
+        elif a.action_type is CorporateActionType.STOCK_DIVIDEND:
+            has_sd = (a.ratio is not None and a.ratio > 0) or (
+                a.stock_dividend_rate is not None and a.stock_dividend_rate > 0
+            )
+            if not has_sd:
+                unresolved_ids.add(a.action_id)
+        elif a.action_type in _UNRESOLVED_VALUATION_TYPES:
+            if a.action_type is CorporateActionType.SPIN_OFF and a.ratio is not None and a.ratio > 0:
+                continue
+            unresolved_ids.add(a.action_id)
+
+    if adjustment_mode is AdjustmentMode.FULLY_ADJUSTED and unresolved_ids:
+        raise ValueError(
+            "Refusing FULLY_ADJUSTED mode with unresolved valuation corporate actions: "
+            + ", ".join(sorted(unresolved_ids))
+        )
 
     ordered = sorted(raw_candles, key=lambda c: (c.instrument_id, c.timestamp_start_utc))
-
-    # Pre-compute deterministic ex-dividend reference factors from the last verified close before effective_ts_utc
-    dividend_factors: Dict[str, Decimal] = {}
+    inst_candles_map: Dict[str, List[CanonicalCandle]] = {}
+    for c in ordered:
+        inst_candles_map.setdefault(c.instrument_id, []).append(c)
+    inst_ts_map: Dict[str, List[datetime]] = {
+        iid: [c.timestamp_start_utc for c in cs] for iid, cs in inst_candles_map.items()
+    }
+    inst_eligible_map: Dict[str, List[CorporateActionEvent]] = {}
     for a in eligible:
-        if a.action_type is CorporateActionType.CASH_DIVIDEND and adjustment_mode in (
-            AdjustmentMode.DIVIDEND_ADJUSTED, AdjustmentMode.FULLY_ADJUSTED
-        ):
-            assert a.cash_amount is not None
-            prior = [c for c in ordered if c.instrument_id == a.instrument_id and c.timestamp_start_utc < a.effective_ts_utc]
-            if not prior:
-                raise ValueError(f"Missing verified reference price before cash dividend {a.action_id}")
-            ref_close = prior[-1].close
-            if ref_close <= 0 or a.cash_amount >= ref_close:
-                raise ValueError(f"Invalid cash dividend {a.cash_amount} vs reference close {ref_close} for {a.action_id}")
-            dividend_factors[a.action_id] = (ref_close - a.cash_amount) / ref_close
+        inst_eligible_map.setdefault(a.instrument_id, []).append(a)
+
+    # Pre-compute deterministic ex-dividend reference factors from the last verified REGULAR close before effective_ts_utc.
+    # Multiple cash dividends sharing (instrument_id, effective_ts_utc) telescope off the same pre-ex reference close.
+    dividend_factors: Dict[str, Decimal] = {}
+    if adjustment_mode in (
+        AdjustmentMode.DIVIDEND_ADJUSTED,
+        AdjustmentMode.SPLIT_AND_DIVIDEND_ADJUSTED,
+        AdjustmentMode.FULLY_ADJUSTED,
+    ):
+        grouped_divs: Dict[Tuple[str, datetime], List[CorporateActionEvent]] = {}
+        for a in eligible:
+            if a.action_type is CorporateActionType.CASH_DIVIDEND:
+                grouped_divs.setdefault((a.instrument_id, a.effective_ts_utc), []).append(a)
+        for (iid, eff_ts), group in grouped_divs.items():
+            inst_cs = inst_candles_map.get(iid, [])
+            cut = bisect_left(inst_ts_map.get(iid, []), eff_ts)
+            if cut == 0:
+                raise ValueError(f"Missing verified reference price before cash dividend {group[0].action_id}")
+            ref_candle = inst_cs[cut - 1]
+            for back_idx in range(cut - 1, -1, -1):
+                if inst_cs[back_idx].trading_session == "REGULAR":
+                    ref_candle = inst_cs[back_idx]
+                    break
+            ref_close = ref_candle.close
+            if ref_close <= 0:
+                raise ValueError(f"Invalid non-positive reference close {ref_close} for {group[0].action_id}")
+            running_ref = ref_close
+            for a in group:
+                assert a.cash_amount is not None
+                if a.cash_amount >= running_ref:
+                    raise ValueError(
+                        f"Invalid cash dividend {a.cash_amount} vs reference close {running_ref} for {a.action_id}"
+                    )
+                next_ref = running_ref - a.cash_amount
+                dividend_factors[a.action_id] = next_ref / running_ref
+                running_ref = next_ref
 
     adjusted: List[CanonicalCandle] = []
     applied_ids: set[str] = set()
     adjustment_records: Dict[str, CorporateActionAdjustmentRecord] = {}
     jump_flags: List[str] = []
 
-    for idx, c in enumerate(ordered):
-        price_factor = Decimal("1")
-        vol_factor = Decimal("1")
-        sym = c.provider_symbol
-        candle_action_flags: List[str] = []
-
-        for a in eligible:
-            if a.instrument_id != c.instrument_id:
-                continue
-            if c.timestamp_start_utc < a.effective_ts_utc:
-                if a.action_type in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT) and adjustment_mode in (
-                    AdjustmentMode.SPLIT_ADJUSTED, AdjustmentMode.FULLY_ADJUSTED
-                ):
-                    assert a.ratio is not None
-                    step_f = Decimal("1") / a.ratio
-                    price_factor *= step_f
-                    vol_factor *= a.ratio
-                    applied_ids.add(a.action_id)
-                    candle_action_flags.append(f"ca_action:{a.action_id}")
-                    adjustment_records.setdefault(
-                        a.action_id,
-                        CorporateActionAdjustmentRecord(
-                            action_id=a.action_id,
-                            instrument_id=a.instrument_id,
-                            action_type=a.action_type.value,
-                            announcement_date_utc=a.announcement_date_utc.isoformat() if a.announcement_date_utc else None,
-                            effective_ts_utc=a.effective_ts_utc.isoformat(),
-                            verification_status=a.verification_status,
-                            adjustment_factor=normalize_decimal_str(step_f),
-                            source_sha256=a.content_sha256 or a.compute_content_sha256(),
-                            dataset_version=dataset_version,
-                        ),
-                    )
-                elif a.action_type is CorporateActionType.CASH_DIVIDEND and adjustment_mode in (
-                    AdjustmentMode.DIVIDEND_ADJUSTED, AdjustmentMode.FULLY_ADJUSTED
-                ):
-                    step_f = dividend_factors[a.action_id]
-                    price_factor *= step_f
-                    applied_ids.add(a.action_id)
-                    candle_action_flags.append(f"ca_action:{a.action_id}")
-                    adjustment_records.setdefault(
-                        a.action_id,
-                        CorporateActionAdjustmentRecord(
-                            action_id=a.action_id,
-                            instrument_id=a.instrument_id,
-                            action_type=a.action_type.value,
-                            announcement_date_utc=a.announcement_date_utc.isoformat() if a.announcement_date_utc else None,
-                            effective_ts_utc=a.effective_ts_utc.isoformat(),
-                            verification_status=a.verification_status,
-                            adjustment_factor=normalize_decimal_str(step_f),
-                            source_sha256=a.content_sha256 or a.compute_content_sha256(),
-                            dataset_version=dataset_version,
-                        ),
-                    )
-                elif a.action_type is CorporateActionType.SYMBOL_CHANGE and a.old_symbol:
-                    sym = a.old_symbol
-                    applied_ids.add(a.action_id)
-                    candle_action_flags.append(f"ca_action:{a.action_id}")
-                    adjustment_records.setdefault(
-                        a.action_id,
-                        CorporateActionAdjustmentRecord(
-                            action_id=a.action_id,
-                            instrument_id=a.instrument_id,
-                            action_type=a.action_type.value,
-                            announcement_date_utc=a.announcement_date_utc.isoformat() if a.announcement_date_utc else None,
-                            effective_ts_utc=a.effective_ts_utc.isoformat(),
-                            verification_status=a.verification_status,
-                            adjustment_factor="1",
-                            source_sha256=a.content_sha256 or a.compute_content_sha256(),
-                            dataset_version=dataset_version,
-                        ),
-                    )
-                elif a.action_type in (CorporateActionType.EXCHANGE_TRANSFER, CorporateActionType.DELISTING, CorporateActionType.MERGER):
-                    applied_ids.add(a.action_id)
-                    candle_action_flags.append(f"ca_action:{a.action_id}")
-                    adjustment_records.setdefault(
-                        a.action_id,
-                        CorporateActionAdjustmentRecord(
-                            action_id=a.action_id,
-                            instrument_id=a.instrument_id,
-                            action_type=a.action_type.value,
-                            announcement_date_utc=a.announcement_date_utc.isoformat() if a.announcement_date_utc else None,
-                            effective_ts_utc=a.effective_ts_utc.isoformat(),
-                            verification_status=a.verification_status,
-                            adjustment_factor="1",
-                            source_sha256=a.content_sha256 or a.compute_content_sha256(),
-                            dataset_version=dataset_version,
-                        ),
-                    )
-
-        if idx > 0 and ordered[idx - 1].instrument_id == c.instrument_id:
-            prev_c = ordered[idx - 1].close
-            if prev_c > 0 and abs(c.open - prev_c) / prev_c > Decimal("0.40"):
-                has_split = any(
-                    a.instrument_id == c.instrument_id
-                    and a.action_type in (CorporateActionType.SPLIT, CorporateActionType.REVERSE_SPLIT)
-                    and ordered[idx - 1].timestamp_start_utc < a.effective_ts_utc <= c.timestamp_start_utc
-                    for a in eligible
-                )
-                if not has_split:
-                    jump_flags.append(f"UNEXPLAINED_PRICE_JUMP:{c.instrument_id}@{c.timestamp_start_utc.isoformat()}")
-
-        new_flags = tuple(dict.fromkeys(list(c.quality_flags) + [f"ca_applied:{adjustment_mode.value}"] + candle_action_flags))
-        adjusted.append(
-            replace(
-                c,
-                provider_symbol=sym,
-                open=c.open * price_factor,
-                high=c.high * price_factor,
-                low=c.low * price_factor,
-                close=c.close * price_factor,
-                volume=c.volume * vol_factor,
-                adjustment_mode=adjustment_mode.value,
-                quality_flags=new_flags,
-            )
+    def _record_adjustment(a: CorporateActionEvent, factor_str: str) -> None:
+        applied_ids.add(a.action_id)
+        adjustment_records.setdefault(
+            a.action_id,
+            CorporateActionAdjustmentRecord(
+                action_id=a.action_id,
+                instrument_id=a.instrument_id,
+                action_type=a.action_type.value,
+                announcement_date_utc=a.announcement_date_utc.isoformat() if a.announcement_date_utc else None,
+                effective_ts_utc=a.effective_ts_utc.isoformat(),
+                verification_status=a.verification_status,
+                adjustment_factor=factor_str,
+                source_sha256=a.content_sha256 or a.compute_content_sha256(),
+                dataset_version=dataset_version,
+            ),
         )
+
+    split_modes = (
+        AdjustmentMode.SPLIT_ADJUSTED,
+        AdjustmentMode.SPLIT_AND_DIVIDEND_ADJUSTED,
+        AdjustmentMode.FULLY_ADJUSTED,
+    )
+    dividend_modes = (
+        AdjustmentMode.DIVIDEND_ADJUSTED,
+        AdjustmentMode.SPLIT_AND_DIVIDEND_ADJUSTED,
+        AdjustmentMode.FULLY_ADJUSTED,
+    )
+
+    mode_flag = f"ca_applied:{adjustment_mode.value}"
+    for iid in sorted(inst_candles_map):
+        inst_cs = inst_candles_map[iid]
+        inst_ts = inst_ts_map[iid]
+        inst_elig = [a for a in inst_eligible_map.get(iid, ()) if a.action_id not in unresolved_ids]
+        split_eff_times = [
+            a.effective_ts_utc
+            for a in inst_eligible_map.get(iid, ())
+            if a.action_type in (_SPLIT_LIKE_TYPES | {CorporateActionType.STOCK_DIVIDEND})
+        ]
+
+        # Pre-compute constant-factor segments partitioned by effective_ts_utc boundaries.
+        action_steps: List[Tuple[datetime, Decimal, Decimal, Optional[str], CorporateActionEvent, str]] = []
+        for a in inst_elig:
+            if a.action_type in _SPLIT_LIKE_TYPES and adjustment_mode in split_modes:
+                eff_ratio = a.ratio if a.ratio is not None else (a.new_rate / a.old_rate)  # type: ignore[operator]
+                step_f = Decimal("1") / eff_ratio
+                action_steps.append((a.effective_ts_utc, step_f, eff_ratio, None, a, normalize_decimal_str(step_f)))
+            elif a.action_type is CorporateActionType.STOCK_DIVIDEND and adjustment_mode in split_modes:
+                eff_ratio = a.ratio if a.ratio is not None else (Decimal("1") + a.stock_dividend_rate)  # type: ignore[operator]
+                step_f = Decimal("1") / eff_ratio
+                action_steps.append((a.effective_ts_utc, step_f, eff_ratio, None, a, normalize_decimal_str(step_f)))
+            elif a.action_type is CorporateActionType.CASH_DIVIDEND and adjustment_mode in dividend_modes:
+                step_f = dividend_factors[a.action_id]
+                action_steps.append((a.effective_ts_utc, step_f, Decimal("1"), None, a, normalize_decimal_str(step_f)))
+            elif a.action_type is CorporateActionType.SPIN_OFF and a.ratio is not None and adjustment_mode in (
+                AdjustmentMode.SPLIT_AND_DIVIDEND_ADJUSTED,
+                AdjustmentMode.FULLY_ADJUSTED,
+            ):
+                step_f = Decimal("1") / a.ratio
+                action_steps.append((a.effective_ts_utc, step_f, Decimal("1"), None, a, normalize_decimal_str(step_f)))
+            elif a.action_type in (CorporateActionType.SYMBOL_CHANGE, CorporateActionType.NAME_CHANGE):
+                old_sym = a.old_symbol if (a.action_type is CorporateActionType.SYMBOL_CHANGE and a.old_symbol) else None
+                action_steps.append((a.effective_ts_utc, Decimal("1"), Decimal("1"), old_sym, a, "1"))
+            elif a.action_type in (CorporateActionType.EXCHANGE_TRANSFER, CorporateActionType.DELISTING, CorporateActionType.MERGER):
+                action_steps.append((a.effective_ts_utc, Decimal("1"), Decimal("1"), None, a, "1"))
+
+        boundaries = sorted({step[0] for step in action_steps})
+        cut_indices = [0]
+        for b_ts in boundaries:
+            idx_cut = bisect_left(inst_ts, b_ts)
+            if idx_cut > cut_indices[-1]:
+                cut_indices.append(idx_cut)
+        if cut_indices[-1] < len(inst_cs):
+            cut_indices.append(len(inst_cs))
+
+        for seg_pos in range(len(cut_indices) - 1):
+            lo = cut_indices[seg_pos]
+            hi = cut_indices[seg_pos + 1]
+            if lo >= hi:
+                continue
+            seg_ts = inst_ts[lo]
+            price_factor = Decimal("1")
+            vol_factor = Decimal("1")
+            sym_override: Optional[str] = None
+            candle_action_flags: List[str] = []
+            for eff_ts, p_step, v_step, old_sym, act, f_str in action_steps:
+                if seg_ts < eff_ts:
+                    price_factor *= p_step
+                    vol_factor *= v_step
+                    if old_sym is not None:
+                        sym_override = old_sym
+                    candle_action_flags.append(f"ca_action:{act.action_id}")
+                    _record_adjustment(act, f_str)
+
+            extra_flags = [mode_flag] + candle_action_flags
+            identity_scale = price_factor == Decimal("1") and vol_factor == Decimal("1")
+            for k in range(lo, hi):
+                c = inst_cs[k]
+                if k > 0:
+                    prev_c_bar = inst_cs[k - 1]
+                    if prev_c_bar.close > 0 and abs(c.open - prev_c_bar.close) / prev_c_bar.close > Decimal("0.40"):
+                        if not any(prev_c_bar.timestamp_start_utc < s_ts <= c.timestamp_start_utc for s_ts in split_eff_times):
+                            jump_flags.append(f"UNEXPLAINED_PRICE_JUMP:{c.instrument_id}@{c.timestamp_start_utc.isoformat()}")
+                new_flags = tuple(dict.fromkeys(list(c.quality_flags) + extra_flags))
+                adjusted.append(
+                    replace(
+                        c,
+                        provider_symbol=sym_override if sym_override is not None else c.provider_symbol,
+                        open=c.open if identity_scale else c.open * price_factor,
+                        high=c.high if identity_scale else c.high * price_factor,
+                        low=c.low if identity_scale else c.low * price_factor,
+                        close=c.close if identity_scale else c.close * price_factor,
+                        volume=c.volume if identity_scale else c.volume * vol_factor,
+                        adjustment_mode=adjustment_mode.value,
+                        quality_flags=new_flags,
+                    )
+                )
 
     adj_tuple = tuple(adjustment_records[k] for k in sorted(adjustment_records))
     res_sha = hashlib.sha256(
         json.dumps(
             {
                 "mode": adjustment_mode.value,
+                "pit_availability_mode": pit_availability_mode,
                 "policy_version": CORPORATE_ACTION_POLICY_VERSION,
                 "mapping_version": mapping_version,
                 "applied_action_ids": sorted(applied_ids),
+                "unresolved_action_ids": sorted(unresolved_ids),
                 "adjustments": [
                     {
                         "action_id": r.action_id,
@@ -387,4 +561,7 @@ def apply_corporate_actions(
         mapping_version=mapping_version,
         adjustments=adj_tuple,
         result_sha256=res_sha,
+        unresolved_action_ids=tuple(sorted(unresolved_ids)),
+        skipped_action_ids=tuple(sorted(skipped_ids)),
+        pit_availability_mode=pit_availability_mode,
     )

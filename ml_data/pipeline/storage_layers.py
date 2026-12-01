@@ -391,6 +391,8 @@ def persist_three_layer_datasets(
     corporate_action_coverage_complete: Optional[bool] = None,
     require_verified_calendar: bool = True,
     partition_granularity: str = "day",
+    download_tracker: Optional[Any] = None,
+    chunk_ids: Sequence[str] = (),
 ) -> Tuple[RawArchiveRecord, QualityReport, DatasetManifest, Dict[str, DatasetManifest]]:
     """Persist RAW -> CANONICAL (5m) -> RESEARCH (5m/15m/1h) partitioned by exchange/feed/adjustment/version."""
     if feed != "sip":
@@ -407,7 +409,7 @@ def persist_three_layer_datasets(
         request_metadata=request_metadata,
         raw_pages=raw_pages,
     )
-    q_report, norm_5m, _ = measure_and_normalize_raw_bars(
+    q_report, norm_5m, rej_5m = measure_and_normalize_raw_bars(
         raw_bars,
         instrument_id=instrument_id,
         symbol=symbol,
@@ -458,6 +460,28 @@ def persist_three_layer_datasets(
         quality_summary=q_summary,
         partition_granularity=partition_granularity,
     )
+
+    if download_tracker is not None and chunk_ids:
+        from .download_tracker import ChunkState, complete_chunk_lifecycle
+
+        can_man_path = os.path.join(canonical_root, "manifests", can_man.dataset_id, f"{can_man.dataset_version}.json")
+        if len(chunk_ids) == 1:
+            complete_chunk_lifecycle(
+                download_tracker,
+                chunk_id=chunk_ids[0],
+                raw_record=raw_rec,
+                quality_report=q_report,
+                rejected_records=rej_5m,
+                normalized_candles=norm_5m,
+                canonical_manifest_path=can_man_path,
+            )
+        else:
+            for cid in chunk_ids:
+                download_tracker.transition_chunk(cid, ChunkState.RAW_ARCHIVED, reason=f"raw_sha256={raw_rec.raw_sha256}")
+                download_tracker.transition_chunk(cid, ChunkState.NORMALIZED, reason=f"normalized={len(norm_5m)}")
+                download_tracker.transition_chunk(cid, ChunkState.RECONCILED, reason=f"manifest={can_man.dataset_id}")
+                download_tracker.transition_chunk(cid, ChunkState.VALIDATED, reason=f"quality={q_report.report_sha256}")
+                download_tracker.transition_chunk(cid, ChunkState.COMPLETE, reason="multi_mapping_verified")
 
     ca_res = apply_corporate_actions(
         norm_5m,

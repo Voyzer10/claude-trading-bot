@@ -35,9 +35,10 @@ class LabelRecord:
     bars_to_exit: Optional[int]
     completion_status: str            # COMPLETE | INCOMPLETE_HORIZON | INCOMPLETE_SESSION_BOUNDARY | MISSING_BAR_GAP | AMBIGUOUS_BARRIER
 
-    # Provenance
+    # Provenance & explicit barrier event outcome (TARGET_FIRST | STOP_FIRST | HORIZON_EXIT | AMBIGUOUS_BARRIER)
     dataset_id: Optional[str] = None
     dataset_version: Optional[str] = None
     manifest_sha256: Optional[str] = None
     spec_version_id: Optional[int] = None
     quality_flags: Tuple[str, ...] = ()
+    event_outcome: Optional[str] = None

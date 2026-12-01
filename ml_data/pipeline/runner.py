@@ -24,12 +24,15 @@ from ..universes.security_master import (
     PointInTimeSecurityMaster,
     filter_authoritative_alpaca_assets,
     load_security_master_artifacts,
+    require_security_master_ready,
+    validate_security_master_coverage,
 )
 from ..universes.us_universe import build_us_candidate_universe_v1
 from ..us.client import AlpacaDataClient
 from ..us.config import resolve_alpaca_credential
 from ..us.exceptions import AlpacaAuthError
 from .corporate_actions import AdjustmentMode, CorporateActionEvent
+from .download_tracker import DownloadIntegrityTracker
 from .ingestion import (
     DEFAULT_COVERAGE_JSON_PATH,
     DEFAULT_COVERAGE_MD_PATH,
@@ -127,11 +130,14 @@ def run_phase1_pit_sip_pipeline(
         raise ValueError(f"partial_policy must be 'REJECT' or 'MARK' (got {partial_policy!r})")
     if not master.securities:
         raise ValueError("Security master is empty; refusing pipeline execution")
-    if not dry_run and not master.has_verified_historical_listings and not allow_incomplete_universe:
-        raise ValueError(
-            "Security master lacks verified historical membership; "
-            "refusing live ingestion without allow_incomplete_universe=True"
-        )
+    sm_gate_report = validate_security_master_coverage(
+        master,
+        start_utc=start_utc,
+        end_utc=end_utc,
+        declared_scope_symbols=([s.current_ticker for s in master.securities.values()] if allow_incomplete_universe else None),
+    )
+    if not dry_run:
+        require_security_master_ready(sm_gate_report, allow_declared_scope=allow_incomplete_universe)
 
     if client is None and use_default_client_if_none:
         client = build_default_alpaca_client()
@@ -177,7 +183,15 @@ def run_phase1_pit_sip_pipeline(
             )
     else:
         assert client is not None
-        ingestor = AlpacaHistoricalIngestor(client=client, checkpoint_store=ckpt_store, feed=feed, adjustment="raw")
+        tracker = DownloadIntegrityTracker(os.path.join(data_root, "download_tracker"))
+        ingestor = AlpacaHistoricalIngestor(
+            client=client,
+            checkpoint_store=ckpt_store,
+            download_tracker=tracker,
+            execution_id=f"runner_{dataset_version}_{start_utc.strftime('%Y%m%d')}",
+            feed=feed,
+            adjustment="raw",
+        )
         calendars = {
             "XNAS": USEquityCalendarAdapter(calendar_id="XNAS"),
             "XNYS": USEquityCalendarAdapter(calendar_id="XNYS"),
@@ -245,6 +259,8 @@ def run_phase1_pit_sip_pipeline(
                     raw_pages=ret.raw_pages,
                     corporate_action_coverage_complete=corporate_action_coverage_complete,
                     require_verified_calendar=require_verified_calendar,
+                    download_tracker=tracker,
+                    chunk_ids=ret.chunk_ids,
                 )
                 can_man_path = os.path.join(canonical_root, "manifests", can_man.dataset_id, f"{can_man.dataset_version}.json")
                 if os.path.isfile(can_man_path):
@@ -343,6 +359,7 @@ def run_phase1_pit_sip_pipeline(
                         "chart_parity_ok": chart_ok,
                     }
                 )
+        tracker.close()
 
     generate_us_5m_coverage_reports(
         universe_id="us_pit_common_adr",
@@ -405,6 +422,11 @@ def main(
     parser.add_argument("--max-concurrency", type=int, default=4)
     parser.add_argument("--data-root", default=os.path.join("ml_data", "datasets"))
     parser.add_argument("--no-charts", action="store_true")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow non-failed exit code when partial instruments succeed (still reports PARTIAL execution_status)",
+    )
     args = parser.parse_args(argv)
 
     if args.feed != "sip":
@@ -491,9 +513,27 @@ def main(
         partial_policy=args.partial_policy,
         render_charts=not args.no_charts,
         allow_incomplete_universe=bool(args.allow_incomplete_universe or args.smoke_test),
+        coverage_json_path=os.path.join(args.data_root, "reports", "us_5m_coverage.json"),
+        coverage_md_path=os.path.join(args.data_root, "reports", "us_5m_coverage.md"),
     )
-    print(json.dumps(asdict(summary), indent=2, sort_keys=True))
-    return 0
+    out_doc = asdict(summary)
+    if args.dry_run:
+        exec_status = "DRY_RUN"
+        exit_code = 0
+    elif summary.instruments_failed_or_unavailable == 0 and summary.instruments_retrieved == summary.instruments_total and not summary.failed_retry_queue:
+        exec_status = "COMPLETE"
+        exit_code = 0
+    elif summary.instruments_retrieved > 0:
+        exec_status = "PARTIAL"
+        exit_code = 0 if args.allow_partial else 1
+    else:
+        exec_status = "FAILED"
+        exit_code = 1
+    out_doc["execution_status"] = exec_status
+    out_doc["allow_partial"] = bool(args.allow_partial)
+    out_doc["exit_code"] = exit_code
+    print(json.dumps(out_doc, indent=2, sort_keys=True))
+    return exit_code
 
 
 if __name__ == "__main__":

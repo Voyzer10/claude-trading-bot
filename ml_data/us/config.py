@@ -16,7 +16,7 @@ UTC_TZ = timezone.utc
 
 STOCK_FEEDS = ("iex", "sip", "delayed_sip")
 OPTION_FEEDS = ("indicative", "opra")
-STOCK_ADJUSTMENTS = ("raw", "split", "dividend", "all")
+STOCK_ADJUSTMENTS = ("raw", "split", "dividend", "spin-off", "all", "split,dividend", "split,spin-off", "dividend,spin-off", "split,dividend,spin-off")
 SUPPORTED_TIMEFRAMES = ("1Min", "5Min", "15Min", "1Hour")
 
 OPTION_HISTORY_EARLIEST = date(2024, 2, 1)
@@ -122,6 +122,7 @@ class USCalendar:
     options_late_close_time: dt_time = dt_time(16, 15)
     premarket_open: dt_time = dt_time(4, 0)
     postmarket_close: dt_time = dt_time(20, 0)
+    postmarket_close_early: dt_time = dt_time(17, 0)
 
     def is_year_verified(self, year: int) -> bool:
         return int(year) in self.verified_years
@@ -160,6 +161,23 @@ class USCalendar:
             datetime.combine(day, close_t, tzinfo=NY_TZ),
         )
 
+    def extended_hours_bounds(
+        self,
+        day: date,
+        *,
+        options_late_close: bool = False,
+        require_verified: bool = False,
+    ) -> Optional[Tuple[datetime, datetime, datetime, datetime]]:
+        """Return (pre_open, reg_open, reg_close, post_close) honoring early-close days cleanly."""
+        bounds = self.session_bounds(day, options_late_close=options_late_close, require_verified=require_verified)
+        if bounds is None:
+            return None
+        reg_open, reg_close = bounds
+        pre_open = datetime.combine(day, self.premarket_open, tzinfo=NY_TZ)
+        post_t = self.postmarket_close_early if day in self.early_closes else self.postmarket_close
+        post_close = datetime.combine(day, post_t, tzinfo=NY_TZ)
+        return (pre_open, reg_open, reg_close, post_close)
+
     def classify_session(
         self,
         ts: datetime,
@@ -169,13 +187,10 @@ class USCalendar:
     ) -> str:
         ny_dt = ts.astimezone(NY_TZ) if ts.tzinfo else ts.replace(tzinfo=NY_TZ)
         day = ny_dt.date()
-        if not self.is_trading_day(day, require_verified=require_verified):
+        ext = self.extended_hours_bounds(day, options_late_close=options_late_close, require_verified=require_verified)
+        if ext is None:
             return "CLOSED"
-        bounds = self.session_bounds(day, options_late_close=options_late_close, require_verified=require_verified)
-        assert bounds is not None
-        reg_open, reg_close = bounds
-        pre_open = datetime.combine(day, self.premarket_open, tzinfo=NY_TZ)
-        post_close = datetime.combine(day, self.postmarket_close, tzinfo=NY_TZ)
+        pre_open, reg_open, reg_close, post_close = ext
         if pre_open <= ny_dt < reg_open:
             return "PRE_MARKET"
         if reg_open <= ny_dt < reg_close:
