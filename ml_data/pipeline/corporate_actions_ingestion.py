@@ -781,16 +781,25 @@ def _process_symbol_adjusted(
     modes: Sequence[AdjustmentMode],
     as_of_utc: datetime,
     pit_availability_mode: str,
+    source_manifests: Optional[Sequence[str]] = None,
+    dataset_prefix: str = "pilot",
 ) -> Dict[str, Any]:
-    """Build and verify adjusted 5m/15m/1h datasets for a single canonical instrument."""
+    """Build and verify adjusted 5m/15m/1h datasets for a single canonical instrument.
+
+    ``source_manifests``: explicit canonical 5m manifest paths (canonical-v2 lifecycle segments); default: the seven
+    v1 pilot year manifests under ``source_pilot_dir``. ``dataset_prefix`` names the adjusted datasets."""
     calendar = USEquityCalendarAdapter(calendar_id="XNYS")
     year_labels = ("2020", "2021", "2022", "2023", "2024", "2025", "2026")
     by_ts: Dict[datetime, CanonicalCandle] = {}
     raw_manifest_hashes: Dict[str, str] = {}
     cross_year_dups = 0
+    if source_manifests is None:
+        man_items = [(yr, source_pilot_dir / "canonical" / "manifests" / f"pilot_{sym_u.lower()}_{yr}_can_5m" / "v1.json")
+                     for yr in year_labels]
+    else:
+        man_items = [(Path(m).parent.name.removesuffix("_can_5m"), Path(m)) for m in source_manifests]
 
-    for yr in year_labels:
-        man_path = source_pilot_dir / "canonical" / "manifests" / f"pilot_{sym_u.lower()}_{yr}_can_5m" / "v1.json"
+    for yr, man_path in man_items:
         man = verify_manifest(str(man_path))
         raw_manifest_hashes[yr] = compute_file_sha256(str(man_path))
         for fp in man.file_paths:
@@ -869,7 +878,7 @@ def _process_symbol_adjusted(
             ("15m", adj_15m, {"aggregation": asdict(agg_15m)}),
             ("1h", adj_1h, {"aggregation": asdict(agg_1h), "mixed_session_1h_bars": mixed_1h}),
         ):
-            ds_id = f"pilot_{sym_u.lower()}_{mode.value.lower()}_res_{tf}"
+            ds_id = f"{dataset_prefix}_{sym_u.lower()}_{mode.value.lower()}_res_{tf}"
             man = store.write_partitioned(
                 tf_candles,
                 dataset_id=ds_id,
@@ -939,8 +948,13 @@ def build_adjusted_pilot_datasets(
     pit_availability_mode: str = "RESEARCH",
     max_workers: int = 6,
     verbose: bool = True,
+    source_manifests_by_symbol: Optional[Mapping[str, Sequence[str]]] = None,
+    dataset_prefix: str = "pilot",
 ) -> Dict[str, Any]:
-    """Load verified RAW 5m canonical candles, apply corporate actions, and write adjusted 5m/15m/1h datasets."""
+    """Load verified RAW 5m canonical candles, apply corporate actions, and write adjusted 5m/15m/1h datasets.
+
+    ``source_manifests_by_symbol`` (canonical-v2 cohorts): explicit 5m segment manifests per symbol instead of the v1
+    pilot layout; ``dataset_prefix`` names the adjusted datasets (``v2`` for the canonical-v2 rebuild)."""
     _ = calendar  # Calendar verified by caller; workers construct local XNYS verified instances cleanly.
     sec_by_sym = {s.current_ticker.upper(): s for s in security_master.securities.values()}
     events_by_iid: Dict[str, List[CorporateActionEvent]] = defaultdict(list)
@@ -964,6 +978,8 @@ def build_adjusted_pilot_datasets(
                     modes=modes,
                     as_of_utc=as_of_utc,
                     pit_availability_mode=pit_availability_mode,
+                    source_manifests=(source_manifests_by_symbol or {}).get(sym_u) if source_manifests_by_symbol else None,
+                    dataset_prefix=dataset_prefix,
                 ): sym_u
                 for sym_u in sym_list
             }
@@ -996,6 +1012,8 @@ def build_adjusted_pilot_datasets(
                 modes=modes,
                 as_of_utc=as_of_utc,
                 pit_availability_mode=pit_availability_mode,
+                source_manifests=(source_manifests_by_symbol or {}).get(sym_u) if source_manifests_by_symbol else None,
+                dataset_prefix=dataset_prefix,
             )
             results_by_sym[sym_u] = res
             if verbose:
@@ -1312,8 +1330,14 @@ def run_pilot_corporate_actions(
     skip_live_benchmark: bool = False,
     finalize_only: bool = False,
     verbose: bool = True,
+    symbols: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Execute the complete Phase 1 Priority 2 Corporate Actions ingestion, validation & build pipeline."""
+    """Execute the complete Phase 1 Priority 2 Corporate Actions ingestion, validation & build pipeline.
+
+    ``symbols``: the cohort (default: the first pilot cohort, unchanged behaviour). Any other cohort is refused until
+    every one of its securities has a source-verified identity: mapping, normalization, adjustment and PIT outputs
+    depend on it (approved decision 4). Its raw events are collected by ``corporate_actions_raw``."""
+    cohort = [s.strip().upper() for s in (symbols if symbols is not None else PILOT_SYMBOLS_20)]
     _load_dotenv(dotenv_path)
     src_pilot = Path(source_pilot_dir)
     src_repairs = Path(source_repairs_dir)
@@ -1323,6 +1347,12 @@ def run_pilot_corporate_actions(
     src_repairs_before = _dir_size_bytes(src_repairs)
 
     security_master = load_security_master_artifacts(str(security_master_dir), verify_hashes=True)
+    if list(cohort) != list(PILOT_SYMBOLS_20):
+        by_t = {sec.current_ticker.upper(): sec for sec in security_master.securities.values()}
+        unverified = [t for t in cohort if t not in by_t or not by_t[t].source_verified]
+        if unverified:
+            raise PermissionError(f"corporate-action mapping refused: {len(unverified)} securities without verified "
+                                  f"identity ({unverified[:10]}); collect raw events with corporate_actions_raw")
     calendar = USEquityCalendarAdapter(calendar_id="XNYS")
     for y in range(2020, 2027):
         calendar.version_for_year(y, require_verified=True)
@@ -1336,7 +1366,7 @@ def run_pilot_corporate_actions(
         raw_meta = json.loads(meta_file.read_text(encoding="utf-8"))
     else:
         ingestor = AlpacaCorporateActionsIngestor(client=client, output_dir=out_dir)
-        raw_meta = ingestor.fetch_and_archive(symbols=PILOT_SYMBOLS_20, start_date="2019-11-01", end_date="2026-12-31")
+        raw_meta = ingestor.fetch_and_archive(symbols=cohort, start_date="2019-11-01", end_date="2026-12-31")
     with gzip.open(win_long_path(raw_meta["raw_bundle_gz_path"]), "rb") as gz:
         raw_bundle = json.loads(gz.read().decode("utf-8"))
 
@@ -1346,7 +1376,7 @@ def run_pilot_corporate_actions(
         raw_payload_sha256=raw_meta["raw_bundle_sha256"],
         execution_id=raw_meta["execution_id"],
         security_master=security_master,
-        pilot_symbols=PILOT_SYMBOLS_20,
+        pilot_symbols=cohort,
     )
     norm_paths = _persist_normalized_artifacts(norm, out_dir)
 
@@ -1405,7 +1435,7 @@ def run_pilot_corporate_actions(
             events=norm["events"],
             security_master=security_master,
             calendar=calendar,
-            symbols=PILOT_SYMBOLS_20,
+            symbols=cohort,
             verbose=verbose,
         )
         unres_rep["blocked_fully_adjusted_symbols"] = build_rep["blocked_fully_adjusted"]
@@ -1413,7 +1443,7 @@ def run_pilot_corporate_actions(
 
         _atomic_write_json(val_rep_path, build_rep)
         val_lines = ["# Adjustment Validation Report", "", "| Symbol | Raw 5m | Split Acts | Split+Div Acts | 1h Mixed Bars | Post-Adj Jumps (>40%) | Fully Adj Status |", "|---|---:|---:|---:|---:|---:|---|"]
-        for sym in PILOT_SYMBOLS_20:
+        for sym in cohort:
             sr = build_rep["per_symbol"][sym]
             ms = sr["modes"].get("SPLIT_ADJUSTED", {})
             mb = sr["modes"].get("SPLIT_AND_DIVIDEND_ADJUSTED", {})
@@ -1452,7 +1482,7 @@ def run_pilot_corporate_actions(
     summary = {
         "execution_id": raw_meta["execution_id"],
         "output_dir": str(out_dir),
-        "symbols_count": len(PILOT_SYMBOLS_20),
+        "symbols_count": len(cohort),
         "raw_events_fetched": raw_meta["total_raw_events"],
         "normalized_events_in_window": len(norm["events"]),
         "external_or_non_adjusting_events": len(norm["external_or_unresolved"]),
@@ -1507,8 +1537,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--skip-fetch", action="store_true")
     parser.add_argument("--skip-benchmark", action="store_true")
     parser.add_argument("--finalize-only", action="store_true")
+    parser.add_argument("--cohort-manifest", default=None, help="explicit cohort manifest (default: first pilot cohort)")
     args = parser.parse_args(argv)
+    cohort_symbols = None
+    if args.cohort_manifest:
+        from .corporate_actions_raw import load_cohort_manifest
+
+        cohort_symbols = load_cohort_manifest(Path(args.cohort_manifest))["symbols"]
     summary = run_pilot_corporate_actions(
+        symbols=cohort_symbols,
         source_pilot_dir=args.source_pilot_dir,
         source_repairs_dir=args.source_repairs_dir,
         output_dir=args.output_dir,

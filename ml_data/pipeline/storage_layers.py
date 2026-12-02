@@ -21,7 +21,7 @@ from .corporate_actions import (
     CorporateActionEvent,
     apply_corporate_actions,
 )
-from .quality import QualityReport, measure_and_normalize_raw_bars
+from .quality import NORMALIZATION_SEMANTICS_V1_LEGACY, QualityReport, measure_and_normalize_raw_bars
 
 RAW_ARCHIVE_SCHEMA_VERSION = "2.0.0"
 _FORBIDDEN_SECRET_KEYS = frozenset({"authorization", "apca-api-key-id", "apca-api-secret-key", "api_key", "api_secret", "secret", "password"})
@@ -193,6 +193,62 @@ class RawProviderArchive:
         os.replace(tmp_meta, w_meta)
         return rec
 
+    def load_record(
+        self,
+        *,
+        symbol: str,
+        instrument_id: str,
+        requested_start_utc: datetime,
+        requested_end_utc: datetime,
+        feed: str = "sip",
+        timeframe: str = "5m",
+    ) -> Optional[RawArchiveRecord]:
+        """The archived record for one request window (read-only), or None when it was never archived. Paths
+        recorded at write time are rebased onto this archive's root when the dataset has since been moved."""
+        key_payload = {
+            "instrument_id": instrument_id,
+            "symbol": symbol,
+            "feed": feed,
+            "timeframe": timeframe,
+            "start": requested_start_utc.astimezone(timezone.utc).isoformat(),
+            "end": requested_end_utc.astimezone(timezone.utc).isoformat(),
+        }
+        key_hash = hashlib.sha256(json.dumps(key_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+        meta_path = os.path.join(self.raw_root, f"{symbol}_{timeframe}_{feed}_{key_hash}.meta.json")
+        if not os.path.isfile(win_long_path(meta_path)):
+            return None
+        with open(win_long_path(meta_path), encoding="utf-8") as fh:
+            m = json.load(fh)
+
+        def _rebase(p: Optional[str]) -> Optional[str]:
+            if not p or os.path.isfile(win_long_path(p)):
+                return p
+            return os.path.join(self.raw_root, os.path.basename(p.replace("\\", "/")))
+
+        return RawArchiveRecord(
+            symbol=m["symbol"],
+            instrument_id=m["instrument_id"],
+            feed=m["feed"],
+            timeframe=m["timeframe"],
+            requested_start_utc=m["requested_start_utc"],
+            requested_end_utc=m["requested_end_utc"],
+            raw_gz_path=str(_rebase(m["raw_gz_path"])),
+            meta_path=meta_path,
+            raw_sha256=m["raw_sha256"],
+            row_count=int(m["row_count"]),
+            provider=m.get("provider", "alpaca"),
+            endpoint=m.get("endpoint", "/v2/stocks/bars"),
+            schema_version=m.get("schema_version", RAW_ARCHIVE_SCHEMA_VERSION),
+            retrieval_timestamp_utc=m.get("retrieval_timestamp_utc", ""),
+            pagination_complete=bool(m.get("pagination_complete", True)),
+            pages_fetched=int(m.get("pages_fetched", 1)),
+            response_status=int(m.get("response_status", 200)),
+            request_ids=tuple(m.get("request_ids", ())),
+            page_tokens=tuple(m.get("page_tokens", ())),
+            raw_pages_gz_path=_rebase(m.get("raw_pages_gz_path")),
+            raw_pages_sha256=m.get("raw_pages_sha256"),
+        )
+
     def read_raw_bars(self, gz_path: str, expected_sha256: str) -> Tuple[Dict[str, Any], ...]:
         with gzip.open(win_long_path(gz_path), "rb") as gfh:
             raw_bytes = gfh.read()
@@ -344,6 +400,120 @@ def compact_parquet_partitions_detailed(
     )
 
 
+def rejected_counts_by_reason(rejected: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    """Rejected raw records counted by reason (sorted, deterministic)."""
+    out: Dict[str, int] = {}
+    for r in rejected:
+        k = str(r.get("reason") or "UNKNOWN")
+        out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items()))
+
+
+class ChunkBoundaryConflictError(ValueError):
+    """Two chunks hold different records for the same canonical key. Carries every conflict for investigation."""
+
+    def __init__(self, conflicts: Sequence[Mapping[str, Any]]) -> None:
+        self.conflicts = tuple(dict(c) for c in conflicts)
+        first = self.conflicts[0] if self.conflicts else {}
+        super().__init__(
+            f"{len(self.conflicts)} conflicting duplicate key(s) across chunks; first: {json.dumps(first, sort_keys=True, default=str)}"
+        )
+
+
+@dataclass(frozen=True)
+class ChunkMergeReport:
+    """What merging per-chunk candles into one series did: nothing is dropped without being counted here."""
+    input_rows: int
+    output_rows: int
+    identical_duplicates_removed: int
+    conflicting_keys: int
+    quarantined_records: int
+    duplicate_keys: Tuple[Dict[str, Any], ...]
+    conflicts: Tuple[Dict[str, Any], ...]
+    conflict_policy: str
+    content_hash: str
+
+
+def canonical_candle_key(c: CanonicalCandle) -> Tuple[str, str, datetime, str, str]:
+    """Canonical uniqueness key: permanent instrument identity, timeframe, UTC bar start (+ adjustment and feed, which
+    are never mixed in one dataset but keep keys distinct if they ever were)."""
+    return (c.instrument_id, c.timeframe, c.timestamp_start_utc, c.adjustment_mode, c.provider_feed)
+
+
+def _candle_record_signature(c: CanonicalCandle) -> Tuple[Any, ...]:
+    """Everything that makes two records for one key the same observation (provenance ids excluded: the same bar
+    retrieved in two chunks carries two different source snapshot ids)."""
+    return (c.timestamp_end_utc, c.trading_date, c.trading_session, c.session_id, c.provider_symbol, c.open, c.high,
+            c.low, c.close, c.volume, c.trade_count, c.quote_volume, c.quality_status)
+
+
+def merge_chunk_candles(
+    chunks: Sequence[Tuple[str, Sequence[CanonicalCandle]]],
+    *,
+    conflict_policy: str = "FAIL",
+) -> Tuple[Tuple[CanonicalCandle, ...], ChunkMergeReport]:
+    """Merge per-chunk candle series (``(chunk_label, candles)``) into one series unique by ``canonical_candle_key``.
+
+    Identical records for one key (the same bar returned at the boundary of two adjacent chunks) are kept once, from
+    the earliest chunk label, and counted. Records that differ are never resolved silently: ``FAIL`` raises
+    ChunkBoundaryConflictError listing every conflict; ``QUARANTINE`` drops EVERY record of a conflicting key (no
+    winner is picked) and reports them. Output order and content do not depend on input order."""
+    if conflict_policy not in ("FAIL", "QUARANTINE"):
+        raise ValueError(f"conflict_policy must be 'FAIL' or 'QUARANTINE' (got {conflict_policy!r})")
+    by_key: Dict[Tuple[str, str, datetime, str, str], List[Tuple[str, CanonicalCandle]]] = {}
+    n_in = 0
+    for label, cands in sorted(chunks, key=lambda kv: kv[0]):
+        for c in cands:
+            n_in += 1
+            by_key.setdefault(canonical_candle_key(c), []).append((label, c))
+
+    out: List[CanonicalCandle] = []
+    dup_keys: List[Dict[str, Any]] = []
+    conflicts: List[Dict[str, Any]] = []
+    identical_removed = 0
+    quarantined = 0
+    for key in sorted(by_key):
+        recs = by_key[key]
+        if len(recs) == 1:
+            out.append(recs[0][1])
+            continue
+        sigs = {_candle_record_signature(c) for _, c in recs}
+        info = {
+            "instrument_id": key[0], "timeframe": key[1], "timestamp_start_utc": key[2].isoformat(),
+            "chunks": [lbl for lbl, _ in recs],
+        }
+        if len(sigs) == 1:
+            identical_removed += len(recs) - 1
+            dup_keys.append({**info, "resolution": "IDENTICAL_KEPT_ONCE", "kept_from": recs[0][0]})
+            out.append(recs[0][1])
+        else:
+            conflicts.append({
+                **info,
+                "resolution": "QUARANTINED" if conflict_policy == "QUARANTINE" else "FAILED",
+                "records": [
+                    {"chunk": lbl, "open": str(c.open), "high": str(c.high), "low": str(c.low), "close": str(c.close),
+                     "volume": str(c.volume), "trading_session": c.trading_session,
+                     "timestamp_end_utc": c.timestamp_end_utc.isoformat(), "source_record_id": c.source_record_id}
+                    for lbl, c in recs
+                ],
+            })
+            quarantined += len(recs)
+    if conflicts and conflict_policy == "FAIL":
+        raise ChunkBoundaryConflictError(conflicts)
+    merged = tuple(out)
+    return merged, ChunkMergeReport(
+        input_rows=n_in,
+        output_rows=len(merged),
+        identical_duplicates_removed=identical_removed,
+        conflicting_keys=len(conflicts),
+        quarantined_records=quarantined,
+        duplicate_keys=tuple(dup_keys),
+        conflicts=tuple(conflicts),
+        conflict_policy=conflict_policy,
+        content_hash=_partition_content_hash(merged),
+    )
+
+
 def compact_parquet_partitions(partition_paths: Sequence[str], output_path: str) -> Tuple[str, str, int]:
     """Compact multiple immutable Parquet partitions into one sorted, deduplicated Zstd Parquet file."""
     rep = compact_parquet_partitions_detailed(partition_paths, output_path, conflict_policy="FAIL")
@@ -393,8 +563,12 @@ def persist_three_layer_datasets(
     partition_granularity: str = "day",
     download_tracker: Optional[Any] = None,
     chunk_ids: Sequence[str] = (),
+    normalization_semantics: str = NORMALIZATION_SEMANTICS_V1_LEGACY,
 ) -> Tuple[RawArchiveRecord, QualityReport, DatasetManifest, Dict[str, DatasetManifest]]:
-    """Persist RAW -> CANONICAL (5m) -> RESEARCH (5m/15m/1h) partitioned by exchange/feed/adjustment/version."""
+    """Persist RAW -> CANONICAL (5m) -> RESEARCH (5m/15m/1h) partitioned by exchange/feed/adjustment/version.
+
+    The raw payload is archived exactly as returned (bars outside the requested window included); only the
+    canonical/research layers apply ``normalization_semantics``."""
     if feed != "sip":
         raise ValueError(f"Canonical/research partitions require feed='sip' (got {feed!r}); never mix IEX and SIP")
 
@@ -426,6 +600,7 @@ def persist_three_layer_datasets(
         adjustment_mode="RAW",
         source_snapshot_id=raw_rec.raw_sha256[:16],
         require_verified_calendar=require_verified_calendar,
+        normalization_semantics=normalization_semantics,
     )
 
     can_store = CanonicalCandleStore(
@@ -447,6 +622,21 @@ def persist_three_layer_datasets(
         "historical_symbol_mismatch_count": q_report.historical_symbol_mismatch_count,
         "content_digest": _partition_content_hash(norm_5m),
     }
+    if normalization_semantics != NORMALIZATION_SEMANTICS_V1_LEGACY:
+        # provenance of the rules this chunk was normalized under, and every rejection by reason
+        q_summary.update(
+            {
+                "normalization_semantics": q_report.normalization_semantics,
+                "session_rules_version": q_report.session_rules_version,
+                "session_rules_fingerprint": q_report.session_rules_fingerprint,
+                "calendar_version": q_report.calendar_version,
+                "rejected_by_reason": rejected_counts_by_reason(rej_5m),
+                "out_of_window_count": q_report.out_of_window_count,
+                "session_violation_count": q_report.session_violation_count,
+                "original_row_count": q_report.original_row_count,
+                "valid_unique_row_count": q_report.valid_unique_row_count,
+            }
+        )
     can_man = can_store.write_partitioned(
         norm_5m,
         dataset_id=f"{dataset_id}_can_5m",
@@ -598,6 +788,9 @@ def replay_dataset(
 
     req_start = datetime.fromisoformat(raw_record.requested_start_utc)
     req_end = datetime.fromisoformat(raw_record.requested_end_utc)
+    # replay under the normalization semantics the dataset recorded (absent => written before v2 existed)
+    semantics = str((expected_manifest.quality_summary or {}).get("normalization_semantics") or NORMALIZATION_SEMANTICS_V1_LEGACY)
+    checks.append(f"SEMANTICS:{semantics}")
     q_rep, norm_5m, _ = measure_and_normalize_raw_bars(
         raw_bars,
         instrument_id=raw_record.instrument_id,
@@ -615,6 +808,7 @@ def replay_dataset(
         adjustment_mode="RAW",
         source_snapshot_id=raw_record.raw_sha256[:16],
         require_verified_calendar=require_verified_calendar,
+        normalization_semantics=semantics,
     )
 
     if expected_quality_report is not None and q_rep.report_sha256 != expected_quality_report.report_sha256:

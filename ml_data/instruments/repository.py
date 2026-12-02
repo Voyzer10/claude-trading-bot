@@ -5,11 +5,16 @@ import json
 import sqlite3
 import threading
 from datetime import datetime, timezone
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .enums import AssetClass, Market
 from .identity import IDENTITY_VERSION, build_instrument_id, compute_spec_hash
 from .schemas import Instrument, InstrumentSpecVersion, ProviderInstrumentMapping
+
+
+def _utc_now() -> datetime:
+    """Wall-clock UTC time: the default clock of the repository."""
+    return datetime.now(timezone.utc)
 
 _MIGRATIONS = {
     1: """
@@ -137,8 +142,11 @@ def _intervals_overlap(
 class SQLiteInstrumentRepository:
     """Thread-safe, transactional SQLite repository with schema migrations and spec history."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
+    def __init__(self, db_path: str = ":memory:", *, clock: Optional[Callable[[], datetime]] = None) -> None:
+        """``clock``: returns the timezone-aware time recorded as ``recorded_at`` / ``applied_at`` and used as the
+        default ``as_of``; defaults to the wall clock."""
         self.db_path = db_path
+        self._clock = clock
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -155,7 +163,7 @@ class SQLiteInstrumentRepository:
         )
         cur = self._conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations")
         current = int(cur.fetchone()[0])
-        now = datetime.now(timezone.utc).isoformat()
+        now = self._now().isoformat()
         for ver in sorted(_MIGRATIONS):
             if ver > current:
                 self._conn.executescript(_MIGRATIONS[ver])
@@ -163,6 +171,12 @@ class SQLiteInstrumentRepository:
                     "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)", (ver, now)
                 )
         self._conn.commit()
+
+    def _now(self) -> datetime:
+        ts = (self._clock or _utc_now)()
+        if ts.tzinfo is None or ts.utcoffset() is None:
+            raise RegistryError("repository clock must return a timezone-aware datetime")
+        return ts.astimezone(timezone.utc)
 
     def schema_version(self) -> int:
         with self._lock:
@@ -296,7 +310,7 @@ class SQLiteInstrumentRepository:
         spec_payload = instrument.spec_dict()
         spec_hash = compute_spec_hash(spec_payload)
         spec_json = json.dumps(spec_payload, sort_keys=True, separators=(",", ":"))
-        recorded_dt = datetime.now(timezone.utc)
+        recorded_dt = self._now()
         recorded_iso = recorded_dt.isoformat()
         eff_dt = instrument.effective_from.astimezone(timezone.utc) if instrument.effective_from else None
 
@@ -579,7 +593,7 @@ class SQLiteInstrumentRepository:
         as_of: Optional[datetime],
         err_ctx: str,
     ) -> Optional[Instrument]:
-        check_ts = (as_of or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        check_ts = (as_of or self._now()).astimezone(timezone.utc)
         with self._lock:
             rows = self._conn.execute(
                 f"""

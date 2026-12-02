@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .enums import AssetClass, InstrumentStatus, Market, Segment
 from .repository import RegistryConflictError, RegistryError, SQLiteInstrumentRepository
@@ -13,8 +13,9 @@ from .schemas import Instrument, InstrumentSpecVersion, ProviderInstrumentMappin
 class InstrumentRegistry:
     """Provider-independent persistent registry for canonical multi-market instruments."""
 
-    def __init__(self, db_path: str = ":memory:") -> None:
-        self._repo = SQLiteInstrumentRepository(db_path=db_path)
+    def __init__(self, db_path: str = ":memory:", *, clock: Optional[Callable[[], datetime]] = None) -> None:
+        """``clock``: injectable time source for ``recorded_at`` (default: wall clock)."""
+        self._repo = SQLiteInstrumentRepository(db_path=db_path, clock=clock)
 
     def close(self) -> None:
         self._repo.close()

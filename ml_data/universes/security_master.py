@@ -1008,6 +1008,9 @@ def persist_security_master_artifacts(
             "corporate_action_refs": list(s.corporate_action_refs),
             "source_provenance": s.source_provenance,
             "source_verified": s.source_verified,
+            "identity_status": s.identity_status,
+            "alias_instrument_ids": list(s.alias_instrument_ids),
+            "successor_instrument_id": s.successor_instrument_id or "",
         }
         for s in sorted(master.securities.values(), key=lambda x: x.instrument_id)
     ]
@@ -1019,6 +1022,9 @@ def persist_security_master_artifacts(
         ("listing_effective_utc", pa.string()), ("delisting_effective_utc", pa.string()),
         ("lifecycle_state", pa.string()), ("corporate_action_refs", pa.list_(pa.string())),
         ("source_provenance", pa.string()), ("source_verified", pa.bool_()),
+        # persisted since Phase 1 closure: without them a reload re-derived identity_status from issuer_id alone
+        ("identity_status", pa.string()), ("alias_instrument_ids", pa.list_(pa.string())),
+        ("successor_instrument_id", pa.string()),
     ])
     sec_path = os.path.join(output_dir, "security_master_current.parquet")
     pq.write_table(pa.Table.from_pylist(sec_rows, schema=sec_schema), sec_path, compression="zstd")
@@ -1162,6 +1168,9 @@ def load_security_master_artifacts(
             source_verified=bool(r["source_verified"]),
             share_class=r.get("share_class") or None,
             security_id=r.get("security_id") or None,
+            **({"identity_status": r["identity_status"]} if r.get("identity_status") else {}),
+            alias_instrument_ids=tuple(r.get("alias_instrument_ids") or ()),
+            successor_instrument_id=r.get("successor_instrument_id") or None,
         )
         for r in sec_rows
     ]

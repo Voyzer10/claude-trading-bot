@@ -15,6 +15,18 @@ from ..us.historical import expected_us_session_timestamps
 
 QUALITY_REPORT_SCHEMA_VERSION = "2.0.0"
 
+# Normalization semantics, recorded in every quality report / canonical manifest written in the current mode, so a
+# dataset is always replayed under the rules that produced it.
+#   v1 (legacy; pilot cohorts 1 and 2): every returned bar is kept, even one at or beyond the requested end. Alpaca's
+#       `end` is inclusive, so a bar starting exactly on a chunk boundary was stored in BOTH adjacent chunks.
+#   v2 (current): requested windows are half-open [start, end); a bar starting outside is rejected as
+#       OUT_OF_REQUESTED_WINDOW (counted, never stored), so adjacent chunks cannot overlap. The report also names the
+#       session-classification rules it used.
+NORMALIZATION_SEMANTICS_V1_LEGACY = "norm-v1-inclusive-window"
+NORMALIZATION_SEMANTICS_V2 = "norm-v2-half-open-window"
+CURRENT_NORMALIZATION_SEMANTICS = NORMALIZATION_SEMANTICS_V2
+_NORMALIZATION_SEMANTICS = (NORMALIZATION_SEMANTICS_V1_LEGACY, NORMALIZATION_SEMANTICS_V2)
+
 
 @dataclass(frozen=True)
 class QualityReport:
@@ -48,6 +60,11 @@ class QualityReport:
     early_close_count: int
     incomplete_bucket_count: int
     report_sha256: str
+    # v2-only fields (defaults describe a legacy v1 report, whose hash payload never contained them)
+    out_of_window_count: int = 0
+    normalization_semantics: str = NORMALIZATION_SEMANTICS_V1_LEGACY
+    session_rules_version: str = ""
+    session_rules_fingerprint: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -123,10 +140,20 @@ def measure_and_normalize_raw_bars(
     retrieval_run_id: str = "run-1",
     source_snapshot_id: str = "raw-snap-1",
     require_verified_calendar: bool = True,
+    normalization_semantics: str = NORMALIZATION_SEMANTICS_V1_LEGACY,
 ) -> Tuple[QualityReport, Tuple[CanonicalCandle, ...], Tuple[Dict[str, Any], ...]]:
-    """Measure quality on raw provider bars BEFORE sorting/deduplication, then normalize valid bars."""
+    """Measure quality on raw provider bars BEFORE sorting/deduplication, then normalize valid bars.
+
+    ``normalization_semantics`` (see NORMALIZATION_SEMANTICS_*): v2 rejects bars outside the half-open requested
+    window; v1 reproduces datasets written before v2 existed, byte for byte."""
     if not isinstance(calendar, USEquityCalendarAdapter):
         raise ValueError("calendar must be a USEquityCalendarAdapter")
+    if normalization_semantics not in _NORMALIZATION_SEMANTICS:
+        raise ValueError(f"Unknown normalization_semantics {normalization_semantics!r}")
+    strict_window = normalization_semantics == NORMALIZATION_SEMANTICS_V2
+    win_start = requested_start_utc.astimezone(UTC_TZ)
+    win_end = requested_end_utc.astimezone(UTC_TZ)
+    out_of_window = 0
     cal_meta = calendar.metadata
     if require_verified_calendar:
         verify_calendar_coverage(
@@ -183,6 +210,11 @@ def measure_and_normalize_raw_bars(
         if ts_start is None:
             invalid_ts += 1
             rejected.append({"index": idx, "reason": "INVALID_TIMESTAMP"})
+            continue
+        if strict_window and not (win_start <= ts_start < win_end):
+            # belongs to the adjacent chunk (Alpaca's `end` is inclusive): never stored here
+            out_of_window += 1
+            rejected.append({"index": idx, "reason": "OUT_OF_REQUESTED_WINDOW", "t": ts_start.isoformat()})
             continue
 
         # Measure original order BEFORE sorting
@@ -323,6 +355,20 @@ def measure_and_normalize_raw_bars(
         "early_close_count": early_close_cnt,
         "incomplete_bucket_count": 0,
     }
+    rules_ver = rules_fp = ""
+    if strict_window:
+        from ..us.config import session_rules_fingerprint, session_rules_version
+
+        rules_ver = session_rules_version(calendar.inner)
+        rules_fp = session_rules_fingerprint(calendar.inner)
+        report_payload.update(
+            {
+                "normalization_semantics": normalization_semantics,
+                "out_of_window_count": out_of_window,
+                "session_rules_version": rules_ver,
+                "session_rules_fingerprint": rules_fp,
+            }
+        )
     sha = hashlib.sha256(json.dumps(report_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     report = QualityReport(
         report_id=f"qr_{symbol}_{sha[:16]}",
@@ -355,5 +401,9 @@ def measure_and_normalize_raw_bars(
         early_close_count=early_close_cnt,
         incomplete_bucket_count=0,
         report_sha256=sha,
+        out_of_window_count=out_of_window,
+        normalization_semantics=normalization_semantics,
+        session_rules_version=rules_ver,
+        session_rules_fingerprint=rules_fp,
     )
     return report, tuple(normalized), tuple(rejected)

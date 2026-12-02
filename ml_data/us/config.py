@@ -209,6 +209,70 @@ class USCalendar:
         return self.classify_session(ts, options_late_close=options_late_close, require_verified=require_verified) == "REGULAR"
 
 
+# ---------------------------------------------------------------- session-classification rules (versioned)
+# The calendar *source* version (holidays / early closes, e.g. "2020.1") says which days trade and when they close.
+# The session *rules* say how a bar start time on such a day is classified. They are versioned separately, so a
+# change of rules can never hide behind an unchanged calendar version.
+#
+#   v1 (legacy, until commit 1b6ba89): post-market ends 20:00 ET on every trading day, early-close days included.
+#   v2 (current): post-market ends 17:00 ET on early-close days (Nasdaq ETA 2024-84: extended session closes 17:00
+#       on early-close days), 20:00 ET otherwise.
+# Both: windows are half-open in America/New_York local time: PRE [04:00, open), REGULAR [open, close),
+# POST [close, post_close). A bar is classified by its START time, so a bar starting exactly at post_close (20:00, or
+# 17:00 on an early-close day) is CLOSED and rejected as SESSION_VIOLATION_CLOSED.
+SESSION_RULES_V1_LEGACY = "us-equity-sessions-v1-post20-always"
+SESSION_RULES_V2 = "us-equity-sessions-v2-early-close-post17"
+CURRENT_SESSION_RULES_VERSION = SESSION_RULES_V2
+
+
+def session_rules_version(cal: USCalendar) -> str:
+    """The rules version this calendar object implements (from its fields, never from a label)."""
+    if cal.premarket_open != dt_time(4, 0) or cal.regular_open != dt_time(9, 30) or cal.postmarket_close != dt_time(20, 0):
+        return "us-equity-sessions-custom"
+    if cal.postmarket_close_early == cal.postmarket_close:
+        return SESSION_RULES_V1_LEGACY
+    if cal.postmarket_close_early == dt_time(17, 0):
+        return SESSION_RULES_V2
+    return "us-equity-sessions-custom"
+
+
+def session_rules_fingerprint(cal: USCalendar) -> str:
+    """SHA-256 over everything that decides a bar's session: times, holidays, early closes, closures."""
+    import hashlib
+    import json
+
+    doc = {
+        "rules_version": session_rules_version(cal),
+        "premarket_open": cal.premarket_open.isoformat(),
+        "regular_open": cal.regular_open.isoformat(),
+        "regular_close": cal.regular_close.isoformat(),
+        "postmarket_close": cal.postmarket_close.isoformat(),
+        "postmarket_close_early": cal.postmarket_close_early.isoformat(),
+        "options_late_close_time": cal.options_late_close_time.isoformat(),
+        "holidays": sorted(d.isoformat() for d in cal.holidays),
+        "early_closes": {d.isoformat(): t.isoformat() for d, t in sorted(cal.early_closes.items())},
+        "unexpected_closures": sorted(d.isoformat() for d in cal.unexpected_closures),
+        "boundaries": "half_open_start_inclusive_classified_by_bar_start",
+    }
+    return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def with_session_rules(cal: USCalendar, rules_version: str) -> USCalendar:
+    """A copy of ``cal`` implementing ``rules_version`` (same holidays / early closes), for replaying data that was
+    classified under older rules. Never changes the caller's calendar."""
+    from dataclasses import replace
+
+    if rules_version == SESSION_RULES_V2:
+        out = replace(cal, postmarket_close_early=dt_time(17, 0))
+    elif rules_version == SESSION_RULES_V1_LEGACY:
+        out = replace(cal, postmarket_close_early=cal.postmarket_close)
+    else:
+        raise USCalendarError(f"Unknown session rules version {rules_version!r}")
+    if session_rules_version(out) != rules_version:
+        raise USCalendarError(f"Calendar cannot implement session rules {rules_version!r}")
+    return out
+
+
 class AlpacaRateLimiter:
     """Thread-safe rate limiter tracking Alpaca X-RateLimit headers."""
 

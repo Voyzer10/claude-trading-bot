@@ -25,6 +25,7 @@ from ..us.client import AlpacaDataClient
 from ..us.config import NY_TZ
 from ..us.historical import expected_us_session_timestamps
 from .corporate_actions import AdjustmentMode, apply_corporate_actions
+from .gap_reports import render_gap_recovery_markdown, residual_policy
 from .pilot_sip import PILOT_END_UTC, PILOT_START_UTC, PILOT_SYMBOLS_20, YEAR_CHUNKS, _load_dotenv
 from .quality import measure_and_normalize_raw_bars, verify_calendar_coverage
 from .runner import build_default_alpaca_client
@@ -298,27 +299,45 @@ def _interval_probe_windows(interval: Dict[str, Any]) -> List[Tuple[datetime, da
     return [(t, t + timedelta(minutes=5)) for t in selected]
 
 
-def _analyze_sip_trades(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Summarize SIP trade conditions and detect whether ALL trades carry non-OHLC-updating conditions."""
+# Trade update statuses (Alpaca trade field ``u``) that withdraw a print from the tape: excluded from OHLC eligibility
+# under the cancel-aware semantics. ``corrected`` marks the valid corrected record and stays eligible.
+WITHDRAWN_TRADE_UPDATE_STATUSES = frozenset({"canceled", "incorrect"})
+
+
+def _analyze_sip_trades(trades: Sequence[Dict[str, Any]], *, cancel_aware: bool = False) -> Dict[str, Any]:
+    """Summarize SIP trade conditions and detect whether ALL trades carry non-OHLC-updating conditions.
+
+    ``cancel_aware`` (eligibility semantics v2): prints whose update status is canceled / incorrect are not
+    OHLC-eligible; they still count as raw prints and appear in the update-status histogram."""
     cond_counts: Counter[str] = Counter()
+    status_counts: Counter[str] = Counter()
     size_ge_100 = 0
     ohlc_eligible_count = 0
+    withdrawn = 0
     for tr in trades:
         conds = [str(c).strip() for c in (tr.get("c") or []) if str(c).strip()]
         cond_key = ",".join(conds) if conds else "<NONE>"
         cond_counts[cond_key] += 1
+        upd = tr.get("u")
+        status_counts[str(upd) if upd else "<NONE>"] += 1
         size = int(tr.get("s") or 0)
         if size >= 100:
             size_ge_100 += 1
-        if not any(c in NON_OHLC_UPDATE_TRADE_CONDITIONS for c in conds):
+        is_withdrawn = cancel_aware and str(upd or "") in WITHDRAWN_TRADE_UPDATE_STATUSES
+        withdrawn += is_withdrawn
+        if not any(c in NON_OHLC_UPDATE_TRADE_CONDITIONS for c in conds) and not is_withdrawn:
             ohlc_eligible_count += 1
-    return {
+    out = {
         "total_trades": len(trades),
         "size_ge_100_count": size_ge_100,
         "ohlc_eligible_count": ohlc_eligible_count,
         "all_trades_bar_ineligible": len(trades) > 0 and ohlc_eligible_count == 0,
         "top_conditions": [{"conditions": k, "count": v} for k, v in cond_counts.most_common(10)],
     }
+    if cancel_aware:
+        out["update_status_counts"] = dict(sorted(status_counts.items()))
+        out["withdrawn_prints_excluded"] = withdrawn
+    return out
 
 
 def match_official_halt_event(
@@ -381,6 +400,13 @@ def classify_missing_timestamp(
     total_trades = int(trade_summary.get("total_trades") or 0)
     ohlc_eligible = int(trade_summary.get("ohlc_eligible_count") or 0)
     probe_windows = list(trade_summary.get("probe_windows") or [])
+    # Absent or incomplete trade evidence is not "zero trades": without at least one retrieved probe window, and
+    # with any window whose pagination is known to be incomplete, no halt / no-trade / provider-gap class can be
+    # evidenced, so the bar stays UNRESOLVED (the counts above default to 0 when evidence is missing).
+    if not probe_windows:
+        return GapClassification.UNRESOLVED, {"reason": "No SIP trade evidence retrieved for this window"}
+    if any(pw.get("pagination_complete") is False for pw in probe_windows):
+        return GapClassification.UNRESOLVED, {"reason": "SIP trade evidence incomplete (pagination not exhausted)"}
     zero_trade_probes = sum(1 for pw in probe_windows if int(pw.get("trades_count") or 0) == 0)
 
     if matched_halt is not None and ohlc_eligible == 0:
@@ -402,8 +428,16 @@ def classify_missing_timestamp(
         }
 
     if bool(trade_summary.get("all_trades_bar_ineligible")) and zero_trade_probes == 0:
+        if trade_summary.get("eligibility_rules_validated") is False:
+            # v2 evidence could not confirm that these condition rules reproduce the provider's own bars
+            return GapClassification.UNRESOLVED, {
+                "reason": "All trades OHLC-ineligible, but the eligibility rules were not validated against the "
+                          f"provider's present bars ({trade_summary.get('eligibility_rules_status')})",
+                "total_sip_trades": total_trades,
+            }
         return GapClassification.VERIFIED_NO_TRADE, {
-            "reason": "Zero SIP OHLC-eligible round-lot trades in window; 100% of SIP prints carry OHLC-excluding conditions (odd-lot I / avg-price W)",
+            "reason": f"Zero OHLC-eligible SIP prints in the window; all {total_trades} raw prints carry OHLC-excluding "
+                      "conditions (see top_conditions)",
             "total_sip_trades": total_trades,
             "ohlc_eligible_trades": ohlc_eligible,
             "top_conditions": trade_summary.get("top_conditions") or [],
@@ -412,7 +446,8 @@ def classify_missing_timestamp(
 
     if matched_halt is None and (total_trades == 0 or zero_trade_probes > 0) and ohlc_eligible == 0:
         return GapClassification.PROVIDER_DATA_GAP, {
-            "reason": "Alpaca /v2/stocks/bars returned 0 bars and intraday continuous SIP trade probes returned 0 OHLC-eligible trades with no regulatory halt",
+            "reason": "Alpaca /v2/stocks/bars returned 0 bars and the SIP trade evidence holds 0 OHLC-eligible prints; "
+                      "no halt event in the registry matched (a registry miss is not evidence that no halt occurred)",
             "total_sip_trades_probed": total_trades,
             "ohlc_eligible_trades_probed": ohlc_eligible,
             "zero_trade_probe_windows": zero_trade_probes,
@@ -711,6 +746,17 @@ def _load_existing_canonical_by_symbol(
     return candles_by_sym, manifests
 
 
+def check_gap_recovery_output_dir(source_pilot_dir: str, output_dir: str) -> None:
+    """Refuse an output dir inside any pilot dataset, and refuse the first cohort's evidence dir for any other
+    source: one cohort's evidence must never be written into, or mixed with, another cohort's."""
+    out = Path(output_dir).resolve()
+    src = Path(source_pilot_dir).resolve()
+    if out == src or src in out.parents:
+        raise ValueError(f"output_dir {out} is inside the source pilot dataset {src}")
+    if out == Path(DEFAULT_OUTPUT_DIR).resolve() and src != Path(DEFAULT_SOURCE_PILOT_DIR).resolve():
+        raise ValueError(f"{DEFAULT_OUTPUT_DIR} holds the first cohort's evidence; use a new --output-dir for {src.name}")
+
+
 def run_recovery_and_audit(
     *,
     source_pilot_dir: str = DEFAULT_SOURCE_PILOT_DIR,
@@ -722,10 +768,24 @@ def run_recovery_and_audit(
     dotenv_path: str = ".env",
     client: Optional[AlpacaDataClient] = None,
     halt_events: Sequence[OfficialHaltEvent] = DEFAULT_OFFICIAL_HALT_EVENTS,
+    symbols: Optional[Sequence[str]] = None,
+    log: Optional[Callable[[str], None]] = None,
+    full_window_max_bars: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Stages 2-4: Selective Alpaca bars+trades verification, halt matching, reconciliation, and all reports."""
+    """Stages 2-4: Selective Alpaca bars+trades verification, halt matching, reconciliation, and all reports.
+
+    ``symbols``: the cohort whose source_pilot_dir is audited (default: the first pilot cohort). ``log``: receives one
+    progress line per interval (the CLI prints them)."""
+    check_gap_recovery_output_dir(source_pilot_dir, output_dir)
     out_root = Path(output_dir)
     src_root = Path(source_pilot_dir)
+    cohort_symbols = list(symbols) if symbols is not None else list(PILOT_SYMBOLS_20)
+    if full_window_max_bars is None and Path(source_pilot_dir).resolve() != Path(DEFAULT_SOURCE_PILOT_DIR).resolve():
+        from .trade_evidence import D1_FULL_WINDOW_MAX_BARS
+
+        full_window_max_bars = D1_FULL_WINDOW_MAX_BARS     # approved D1: only cohort 1 keeps the legacy probes
+    trade_requests_total = 0
+    rejected_evidence: List[Dict[str, Any]] = []
     inv_dir = out_root / "inventory"
     raw_bars_dir = out_root / "raw" / "bars_recovery"
     trade_ev_dir = out_root / "trade_evidence"
@@ -744,6 +804,7 @@ def run_recovery_and_audit(
             source_pilot_dir=source_pilot_dir,
             output_dir=output_dir,
             security_master_dir=security_master_dir,
+            symbols=cohort_symbols,
             baseline_dirs=[source_pilot_dir, repairs_dir, ca_dir, cal_prov_dir],
         )
 
@@ -776,7 +837,12 @@ def run_recovery_and_audit(
     ckpt_store = IngestionCheckpointStore(str(ckpt_dir))
 
     # Load existing baseline 5m canonical bars for overlap verification & potential reconciliation
-    symbols_present = sorted({r.symbol for r in records}) or list(PILOT_SYMBOLS_20)
+    symbols_present = sorted({r.symbol for r in records}) or cohort_symbols
+    if not {r.symbol for r in records} <= set(cohort_symbols):
+        raise ValueError(f"Inventory in {inv_dir} holds symbols outside the requested cohort: "
+                         f"{sorted({r.symbol for r in records} - set(cohort_symbols))[:5]}")
+    n_itv = len(intervals)
+    _t0 = datetime.now(tz=UTC)
     existing_5m_by_sym, existing_5m_manifests = _load_existing_canonical_by_symbol(src_root, symbols_present)
 
     recovery_requests_log: List[Dict[str, Any]] = []
@@ -899,62 +965,90 @@ def run_recovery_and_audit(
             }
         )
 
-        # B. Checkpointed selective /v2/stocks/trades verification
-        tr_ckpt_key = {"stage": "trades_evidence", "interval_id": itv_id}
-        tr_ckpt = ckpt_store.load(tr_ckpt_key)
-        tr_gz_path = trade_ev_dir / f"{itv_id}.json.gz"
-        tr_meta_path = trade_ev_dir / f"{itv_id}.meta.json"
+        # B. SIP trade evidence. Legacy (cohort 1, full_window_max_bars=None): the original probes below, unchanged.
+        #    v2 (D1): one full-window query per interval <= full_window_max_bars bars, per-bar summaries, rules
+        #    validated on present context bars, fingerprinted resumable archive (ml_data/pipeline/trade_evidence.py).
+        if full_window_max_bars is None:
+            # B. Checkpointed selective /v2/stocks/trades verification
+            tr_ckpt_key = {"stage": "trades_evidence", "interval_id": itv_id}
+            tr_ckpt = ckpt_store.load(tr_ckpt_key)
+            tr_gz_path = trade_ev_dir / f"{itv_id}.json.gz"
+            tr_meta_path = trade_ev_dir / f"{itv_id}.meta.json"
 
-        if tr_ckpt is not None and tr_gz_path.is_file() and tr_meta_path.is_file():
-            tr_summary = json.loads(tr_meta_path.read_text(encoding="utf-8"))
-            cached_raw = json.loads(gzip.decompress(tr_gz_path.read_bytes()).decode("utf-8"))
-            tr_summary.update(_analyze_sip_trades(cached_raw.get("trades", [])))
-            _write_json(tr_meta_path, tr_summary)
+            if tr_ckpt is not None and tr_gz_path.is_file() and tr_meta_path.is_file():
+                tr_summary = json.loads(tr_meta_path.read_text(encoding="utf-8"))
+                cached_raw = json.loads(gzip.decompress(tr_gz_path.read_bytes()).decode("utf-8"))
+                tr_summary.update(_analyze_sip_trades(cached_raw.get("trades", [])))
+                _write_json(tr_meta_path, tr_summary)
+            else:
+                probe_windows = _interval_probe_windows(itv)
+                all_probe_trades: List[Dict[str, Any]] = []
+                window_details: List[Dict[str, Any]] = []
+                for ws, we in probe_windows:
+                    trs, pages_f, pg_done, _toks = _fetch_paginated_alpaca_window(
+                        client,
+                        path="/v2/stocks/trades",
+                        payload_key="trades",
+                        symbol=sym,
+                        start_utc=ws,
+                        end_utc=we,
+                    )
+                    all_probe_trades.extend(trs)
+                    window_details.append(
+                        {
+                            "probe_start_utc": ws.isoformat(),
+                            "probe_end_utc": we.isoformat(),
+                            "pages_fetched": pages_f,
+                            "pagination_complete": pg_done,
+                            "trades_count": len(trs),
+                        }
+                    )
+                analysis = _analyze_sip_trades(all_probe_trades)
+                gz_sha, raw_sha = _write_gzip_json(
+                    tr_gz_path,
+                    {"interval_id": itv_id, "symbol": sym, "probe_windows": window_details, "trades": all_probe_trades},
+                )
+                tr_summary = {
+                    "interval_id": itv_id,
+                    "symbol": sym,
+                    "trading_date": itv["trading_date"],
+                    "bar_count": itv["bar_count"],
+                    "full_window_covered": len(itv["timestamps_utc"]) <= 3,
+                    "probe_windows": window_details,
+                    **analysis,
+                    "raw_gz_path": str(tr_gz_path).replace("\\", "/"),
+                    "raw_gz_sha256": gz_sha,
+                    "raw_payload_sha256": raw_sha,
+                    "retrieved_at_utc": datetime.now(tz=UTC).isoformat(),
+                }
+                _write_json(tr_meta_path, tr_summary)
+                ckpt_store.save(tr_ckpt_key, {"completed": True, "interval_id": itv_id, "meta_sha256": compute_file_sha256(str(tr_meta_path))})
+
         else:
-            probe_windows = _interval_probe_windows(itv)
-            all_probe_trades: List[Dict[str, Any]] = []
-            window_details: List[Dict[str, Any]] = []
-            for ws, we in probe_windows:
-                trs, pages_f, pg_done, _toks = _fetch_paginated_alpaca_window(
-                    client,
-                    path="/v2/stocks/trades",
-                    payload_key="trades",
-                    symbol=sym,
-                    start_utc=ws,
-                    end_utc=we,
-                )
-                all_probe_trades.extend(trs)
-                window_details.append(
-                    {
-                        "probe_start_utc": ws.isoformat(),
-                        "probe_end_utc": we.isoformat(),
-                        "pages_fetched": pages_f,
-                        "pagination_complete": pg_done,
-                        "trades_count": len(trs),
-                    }
-                )
-            analysis = _analyze_sip_trades(all_probe_trades)
-            gz_sha, raw_sha = _write_gzip_json(
-                tr_gz_path,
-                {"interval_id": itv_id, "symbol": sym, "probe_windows": window_details, "trades": all_probe_trades},
+            from .trade_evidence import collect_trade_evidence
+
+            sym_bars = existing_5m_by_sym.get(sym, {})
+            ctx = {ts.isoformat(): {"high": c.high, "low": c.low} for ts, c in sym_bars.items()
+                   if pad_start - timedelta(minutes=5) <= ts < pad_end + timedelta(minutes=5)}
+            sess_cal = USEquityCalendarAdapter(calendar_id=str(itv["exchange"]))
+            tr_summary = collect_trade_evidence(
+                client=client, interval=itv, out_dir=str(trade_ev_dir), context_bars=ctx,
+                full_window_max_bars=int(full_window_max_bars), provider_host=str(getattr(client, "data_base_url", "")),
+                session_of=sess_cal.classify_session,          # D3: regular-session context only
             )
-            tr_summary = {
-                "interval_id": itv_id,
-                "symbol": sym,
-                "trading_date": itv["trading_date"],
-                "bar_count": itv["bar_count"],
-                "full_window_covered": len(itv["timestamps_utc"]) <= 3,
-                "probe_windows": window_details,
-                **analysis,
-                "raw_gz_path": str(tr_gz_path).replace("\\", "/"),
-                "raw_gz_sha256": gz_sha,
-                "raw_payload_sha256": raw_sha,
-                "retrieved_at_utc": datetime.now(tz=UTC).isoformat(),
-            }
-            _write_json(tr_meta_path, tr_summary)
-            ckpt_store.save(tr_ckpt_key, {"completed": True, "interval_id": itv_id, "meta_sha256": compute_file_sha256(str(tr_meta_path))})
+            tr_ckpt = {"reused": tr_summary["reused"]} if tr_summary["reused"] else None
+            trade_requests_total += int(tr_summary["requests_made"])
+            if tr_summary.get("rejected_previous_evidence"):
+                rejected_evidence.append({"interval_id": itv_id, "reason": tr_summary["rejected_previous_evidence"]})
 
         trade_evidence_by_interval[itv_id] = tr_summary
+        if log is not None:
+            done = len(trade_evidence_by_interval)
+            log(f"[gap-recovery] {done}/{n_itv} {itv_id} bars_returned={target_found}/{len(target_ts_set)} "
+                f"trades={tr_summary.get('total_trades')} ohlc_eligible={tr_summary.get('ohlc_eligible_count')} "
+                f"cached={'yes' if bar_ckpt is not None and tr_ckpt is not None else 'no'} "
+                f"trade_requests_total={trade_requests_total} "
+                f"elapsed={(datetime.now(tz=UTC) - _t0).total_seconds():.0f}s")
 
     # Also store one 2022-01-26 control symbol (PG 20:05-20:10Z) proving Tape A worked for B..P while UNH/V/WMT/XOM dropped
     ctrl_meta_path = trade_ev_dir / "CONTROL_PG_2022-01-26_1505.meta.json"
@@ -1066,6 +1160,10 @@ def run_recovery_and_audit(
     for rec in records:
         itv_id = ts_to_interval_id[(rec.symbol, rec.timestamp_start_utc)]
         tr_sum = trade_evidence_by_interval[itv_id]
+        if "per_bar" in tr_sum:                    # v2 evidence: each bar classified from its own window
+            from .trade_evidence import trade_summary_for_bar
+
+            tr_sum = trade_summary_for_bar(tr_sum, rec.timestamp_start_utc)
         enum_cls, details = classify_missing_timestamp(
             rec,
             recovered_bars_by_ts=recovered_bars_by_sym_ts.get(rec.symbol, {}),
@@ -1264,6 +1362,7 @@ def run_recovery_and_audit(
         replay_checks=replay_checks,
         baseline_intact=baseline_intact,
         baseline_after=baseline_after,
+        source_pilot_dir=source_pilot_dir,
     )
 
     return {
@@ -1274,6 +1373,9 @@ def run_recovery_and_audit(
         "overlap_mismatches": len(overlap_checks),
         "baseline_directories_intact": baseline_intact,
         "dataset_update_status": "VERSIONED_V2_BUILT" if total_recovered_valid > 0 else "AUDIT_ONLY_NO_RECOVERABLE_BARS",
+        "trade_evidence_policy": ("legacy-3-slice" if full_window_max_bars is None else f"v2-full-window<={full_window_max_bars}"),
+        "trade_requests_made_this_run": trade_requests_total,
+        "rejected_previous_evidence": rejected_evidence,
     }
 
 
@@ -1300,6 +1402,7 @@ def _write_all_reports(
     replay_checks: Sequence[Dict[str, Any]],
     baseline_intact: bool,
     baseline_after: Dict[str, Any],
+    source_pilot_dir: str = DEFAULT_SOURCE_PILOT_DIR,
 ) -> None:
     total = len(records)
     _write_json(
@@ -1389,7 +1492,7 @@ def _write_all_reports(
         {
             "dataset_update_status": "VERSIONED_V2_BUILT" if total_recovered_valid > 0 else "AUDIT_ONLY_NO_RECOVERABLE_BARS",
             "new_canonical_version_created": total_recovered_valid > 0,
-            "immutable_baseline_canonical_dir": DEFAULT_SOURCE_PILOT_DIR,
+            "immutable_baseline_canonical_dir": source_pilot_dir,
             "immutable_repaired_1h_dir": DEFAULT_REPAIRS_DIR,
             "reconciled_manifests": list(reconciled_manifests),
         },
@@ -1403,12 +1506,7 @@ def _write_all_reports(
         {
             "total_residual_bars": len(residual_rows),
             "counts_by_classification": {e.value: class_counts.get(e.value, 0) for e in GapClassification if e != GapClassification.RECOVERED_FROM_ALPACA},
-            "downstream_handling_policy": {
-                GapClassification.VERIFIED_MARKET_WIDE_HALT.value: "Valid exchange-wide halt window; DO NOT forward-fill; keep masked out of return/volume denominators.",
-                GapClassification.VERIFIED_SYMBOL_SPECIFIC_HALT.value: "Valid single-stock LULD halt window; DO NOT forward-fill; exclude from execution inside halted bar.",
-                GapClassification.VERIFIED_NO_TRADE.value: "Zero SIP OHLC-eligible round-lot trades occurred (100% odd-lot 'I' / avg-price 'W' prints); DO NOT fabricate OHLC; carry forward flat exposure or treat as zero bar-eligible volume per strategy.",
-                GapClassification.PROVIDER_DATA_GAP.value: "True Alpaca SIP historical Tape A archive omission during open trading; DO NOT forward-fill; flag affected XNYS intraday dates (2021-10-25, 2022-01-26 15:00-16:00 U..X, 2022-03-08) in research masks.",
-            },
+            "downstream_handling_policy": residual_policy(classified_rows),
             "residual_intervals": [
                 {
                     **itv,
@@ -1446,33 +1544,15 @@ def _write_all_reports(
         },
     )
 
-    # Human-readable executive Markdown report
-    md_lines = [
-        "# Phase 1 Priority 4 — Historical 5-Minute Missing Candle Investigation & Recovery",
-        "",
-        f"- **Baseline source dataset:** `{DEFAULT_SOURCE_PILOT_DIR}` (immutable, intact: `{baseline_intact}`)",
-        f"- **Total missing expected regular-session 5m bars audited:** `{total}` across `{len(intervals)}` contiguous intervals (reconciled 100% to `pilot_sip_2020_2026_coverage.json`)",
-        f"- **Recovered from Alpaca re-query (`RECOVERED_FROM_ALPACA`):** `{class_counts.get(GapClassification.RECOVERED_FROM_ALPACA.value, 0)}`",
-        f"- **Conflicts detected (`CONFLICTING_SOURCE_DATA`):** `{class_counts.get(GapClassification.CONFLICTING_SOURCE_DATA.value, 0)}`",
-        "",
-        "## Classification Summary",
-        "",
-        "| Classification | Bars | Share (%) | Primary Cause / Evidence |",
-        "|---|---:|---:|---|",
-        f"| `{GapClassification.VERIFIED_MARKET_WIDE_HALT.value}` | {class_counts.get(GapClassification.VERIFIED_MARKET_WIDE_HALT.value, 0)} | {class_counts.get(GapClassification.VERIFIED_MARKET_WIDE_HALT.value, 0)/total*100:.2f}% | March 9, 12, 16, 18, 2020 Level 1 MWCB halts (SEC / MWCB Working Group report + 0 SIP trades) |",
-        f"| `{GapClassification.VERIFIED_SYMBOL_SPECIFIC_HALT.value}` | {class_counts.get(GapClassification.VERIFIED_SYMBOL_SPECIFIC_HALT.value, 0)} | {class_counts.get(GapClassification.VERIFIED_SYMBOL_SPECIFIC_HALT.value, 0)/total*100:.2f}% | WMT 2023-01-24 09:35-09:40 ET NYSE Pillar DR opening-auction LULD pause (SEC Release 34-104934 + 0 SIP trades) |",
-        f"| `{GapClassification.VERIFIED_NO_TRADE.value}` | {class_counts.get(GapClassification.VERIFIED_NO_TRADE.value, 0)} | {class_counts.get(GapClassification.VERIFIED_NO_TRADE.value, 0)/total*100:.2f}% | XNAS single-bar gaps (GOOGL 2021-06-03, COST 2024-08-23, COST 2025-09-12): 0 OHLC-eligible round-lot trades; 100% odd-lot (`I`) / avg-price (`W`) SIP prints |",
-        f"| `{GapClassification.PROVIDER_DATA_GAP.value}` | {class_counts.get(GapClassification.PROVIDER_DATA_GAP.value, 0)} | {class_counts.get(GapClassification.PROVIDER_DATA_GAP.value, 0)/total*100:.2f}% | Alpaca SIP Tape A historical gaps on XNYS (2021-10-25, 2022-01-26 15:00-16:00 UNH/V/WMT/XOM, 2022-03-08); auctions present, 0 intraday bars/trades |",
-        f"| `{GapClassification.RECOVERED_FROM_ALPACA.value}` | {class_counts.get(GapClassification.RECOVERED_FROM_ALPACA.value, 0)} | {class_counts.get(GapClassification.RECOVERED_FROM_ALPACA.value, 0)/total*100:.2f}% | Returned on selective SIP re-query |",
-        "",
-        "## Baseline Dataset Integrity (Before vs After)",
-        "",
-        "| Directory | File Count | Total Bytes | Intact |",
-        "|---|---:|---:|---|",
-    ]
-    for dname, st in baseline_after.items():
-        md_lines.append(f"| `{dname}` | {st['file_count']} | {st['total_bytes']} | {baseline_intact} |")
-    (rep_dir / "phase1_priority4_gap_recovery_report.md").write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    # Human-readable executive Markdown report: every sentence and table from this cohort's own rows
+    (rep_dir / "phase1_priority4_gap_recovery_report.md").write_text(
+        render_gap_recovery_markdown(
+            title="Phase 1 Priority 4: Historical 5-Minute Missing Candle Investigation & Recovery",
+            cohort_label=Path(source_pilot_dir).name, source_pilot_dir=source_pilot_dir, rows=classified_rows,
+            interval_count=len(intervals), baseline_after=baseline_after, baseline_intact=baseline_intact,
+            notes=[f"Recovered from Alpaca re-query: {class_counts.get(GapClassification.RECOVERED_FROM_ALPACA.value, 0)}; "
+                   f"conflicting source data: {class_counts.get(GapClassification.CONFLICTING_SOURCE_DATA.value, 0)}."]),
+        encoding="utf-8")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1480,16 +1560,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--stage", choices=("inventory", "all"), default="all")
     parser.add_argument("--source-pilot-dir", default=DEFAULT_SOURCE_PILOT_DIR)
     parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--cohort", default=None, help="pilot cohort id (cohort1 / cohort2): sets its symbols")
+    parser.add_argument("--symbols", nargs="*", default=None, help="explicit symbols (overrides --cohort)")
+    parser.add_argument("--full-window-max-bars", type=int, default=None,
+                        help="v2 trade evidence: one full-window query for intervals up to N bars (default: 15 for any "
+                             "source other than the first cohort, whose legacy probes are kept)")
     args = parser.parse_args(argv)
+    symbols: Optional[List[str]] = None
+    if args.cohort is not None:
+        from .pilot_sip import PILOT_COHORTS
+
+        if args.cohort not in PILOT_COHORTS:
+            parser.error(f"unknown --cohort {args.cohort!r} (known: {sorted(PILOT_COHORTS)})")
+        symbols = list(PILOT_COHORTS[args.cohort].symbols)
+    if args.symbols:
+        symbols = [s.upper() for s in args.symbols]
+    check_gap_recovery_output_dir(args.source_pilot_dir, args.output_dir)
     if args.stage == "inventory":
         res = build_missing_candle_inventory(
             source_pilot_dir=args.source_pilot_dir,
             output_dir=args.output_dir,
+            symbols=symbols if symbols is not None else PILOT_SYMBOLS_20,
         )
     else:
         res = run_recovery_and_audit(
             source_pilot_dir=args.source_pilot_dir,
             output_dir=args.output_dir,
+            symbols=symbols,
+            log=lambda m: print(m, flush=True),
+            full_window_max_bars=args.full_window_max_bars,
         )
     print(json.dumps(res, indent=2))
     return 0

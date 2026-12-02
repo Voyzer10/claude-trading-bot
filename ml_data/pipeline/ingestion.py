@@ -465,6 +465,8 @@ class AlpacaHistoricalIngestor:
                             "page_rows": len(sym_bars),
                             "window_cumulative_rows": len(all_bars),
                             "status_code": last_status_code,
+                            "retries": retries_used,            # ingestor-level retries this page needed
+                            "next_page": bool(next_tok),        # pagination: another page follows
                         }
                     )
 
@@ -997,15 +999,38 @@ def generate_us_5m_coverage_reports(
         f"- **Credentials**: `{json.dumps(creds, sort_keys=True)}`",
         f"- **Instruments Reported**: {len(rows)}",
         "",
-        "| Symbol | Instrument ID | Status | 5m Bars | Missing | Dup | Out-of-Order | Invalid | Earliest | Latest |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|---|",
+        "| Symbol | Instrument ID | Status | 5m Bars | Missing | Dup | Out-of-Order | Invalid | Rejected | Manifest chunks | Replay chunks | Earliest | Latest |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|---|",
     ]
+
+    def _rej(r: Dict[str, Any]) -> str:
+        if "rejected_bars_by_reason" not in r:
+            return "n/a"
+        rb = r.get("rejected_bars_by_reason")
+        if rb is None:
+            return "unknown (legacy chunk)"
+        return f"{sum(rb.values())}" + (f" ({', '.join(f'{k}={v}' for k, v in sorted(rb.items()))})" if rb else "")
+
+    def _chunks(r: Dict[str, Any], kind: str) -> str:
+        if f"{kind}_verified_chunks" not in r:
+            return "n/a"
+        return f"{r[f'{kind}_verified_chunks']}/{r.get('expected_chunks')} {r.get(f'{kind}_status', '')}".strip()
+
     for r in rows:
         lines.append(
             f"| {r['symbol']} | `{r['instrument_id']}` | {r['provider_access_status']} | "
             f"{r['bar_count_5m']} | {r['missing_expected_bars']} | {r['duplicate_bars']} | "
-            f"{r['out_of_order_records']} | {r['invalid_bars']} | {r.get('earliest_ts_utc') or 'N/A'} | {r.get('latest_ts_utc') or 'N/A'} |"
+            f"{r['out_of_order_records']} | {r['invalid_bars']} | {_rej(r)} | {_chunks(r, 'manifest')} | "
+            f"{_chunks(r, 'replay')} | {r.get('earliest_ts_utc') or 'N/A'} | {r.get('latest_ts_utc') or 'N/A'} |"
         )
+    lines += [
+        "",
+        "Rejected = raw bars returned by the provider but not stored, by reason: SESSION_VIOLATION_CLOSED (bar starts "
+        "outside 04:00-20:00 ET, or 04:00-17:00 ET on early-close days; a bar starting exactly at the session end is "
+        "outside), OUT_OF_REQUESTED_WINDOW (bar belongs to the adjacent chunk), invalid OHLCV / timestamps. Manifest / "
+        "Replay chunks = chunks with verified manifests / reproduced replay out of expected; a symbol is COMPLETE only "
+        "when all of its chunks are.",
+    ]
     os.makedirs(os.path.dirname(os.path.abspath(md_path)), exist_ok=True)
     with open(md_path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")

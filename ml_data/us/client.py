@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -95,6 +96,13 @@ class AlpacaDataClient:
         self.timeout_s = float(timeout_s)
         self._sleeper = sleeper
         self._session: Optional[requests.Session] = None
+        # retries taken inside request() (timeouts / connection errors, HTTP 429 and 5xx), for progress reporting
+        self._retry_lock = threading.Lock()
+        self.retry_count = 0
+
+    def _note_retry(self) -> None:
+        with self._retry_lock:
+            self.retry_count += 1
 
     @staticmethod
     def validate_base_url(
@@ -205,6 +213,7 @@ class AlpacaDataClient:
                 ):
                     raise AlpacaAdapterError(self._sanitize(f"Alpaca request error on {path}: {e}")) from e
                 delay = self.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.25 * self.base_backoff_s)
+                self._note_retry()
                 self._sleeper(delay)
                 continue
 
@@ -238,6 +247,7 @@ class AlpacaDataClient:
                         self._sanitize(f"Alpaca HTTP {resp.status_code} failed on {path} (req={req_id}): {msg}")
                     )
                 delay = self.base_backoff_s * (2 ** attempt) + random.uniform(0.0, 0.25 * self.base_backoff_s)
+                self._note_retry()
                 self._sleeper(delay)
                 continue
 

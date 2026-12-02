@@ -137,6 +137,9 @@ CT = ZoneInfo("America/Chicago")
 V, DQ, R = ValidationFailureCode, DataQualityCode, RiskRejectionCode
 T10 = DEC + timedelta(seconds=10)
 FONT_FP = compute_font_fingerprint({"DejaVuSans.ttf": "b" * 64})
+# Live-registry fixture: instruments are registered at a fixed instant (injected clock), strictly before DEC_LIVE, so the
+# tests never depend on the wall clock (a registry stamped with now() fails once the real time passes DEC_LIVE).
+LIVE_REGISTERED_AT = datetime(2026, 12, 1, 15, 0, 0, tzinfo=UTC)
 DEC_LIVE = datetime(2026, 12, 1, 15, 0, 2, tzinfo=UTC)  # after live InstrumentRegistry registration timestamp
 
 
@@ -160,7 +163,7 @@ def _png_bytes(width: int = 1280, height: int = 720) -> bytes:
 
 def _live_registry_with_aapl_and_spy_option():
     """Real Step 1 SQLite InstrumentRegistry populated with AAPL, SPY, and a late-close SPY option."""
-    reg = InstrumentRegistry(":memory:")
+    reg = InstrumentRegistry(":memory:", clock=lambda: LIVE_REGISTERED_AT)
     aapl = FIXTURES["aapl"]
     reg.register(aapl)
 
@@ -1606,3 +1609,37 @@ def test_final_5_risk_evidence_instrument_scope() -> None:
         ))
     rej_rest_other = assess(p, st, checks=base_checks, evidence_resolver=rest_other_inst)
     assert rej_rest_other.status is RiskStatus.REJECTED and R.LIMIT_EVIDENCE_UNVERIFIED in rej_rest_other.rejection_reasons
+
+
+# Regression: the p1_2 results must not depend on the actual wall-clock date / time.
+@pytest.mark.parametrize("wall_clock", [
+    datetime(2020, 1, 2, 0, 0, tzinfo=UTC),                 # long before every fixture timestamp
+    datetime(2026, 12, 1, 15, 0, 1, tzinfo=UTC),            # between registration and DEC_LIVE
+    datetime(2026, 12, 1, 15, 0, 3, tzinfo=UTC),            # just after DEC_LIVE (the original failure mode)
+    datetime(2035, 6, 30, 23, 59, 59, tzinfo=UTC),          # far future
+])
+def test_p1_2_results_independent_of_wall_clock(monkeypatch: pytest.MonkeyPatch, wall_clock: datetime) -> None:
+    from ml_data.instruments import repository as repo_mod
+
+    monkeypatch.setattr(repo_mod, "_utc_now", lambda: wall_clock)
+    reg, aapl, _spy, _opt = _live_registry_with_aapl_and_spy_option()
+    try:
+        assert reg.get_spec_history(aapl.instrument_id)[-1].recorded_at == LIVE_REGISTERED_AT
+    finally:
+        reg.close()
+    test_p1_2_authoritative_instrument_registry_binding()
+    test_p1_2_forged_and_mismatched_instrument_specifications_fail_closed()
+
+
+def test_registry_default_clock_is_the_wall_clock_and_injected_clock_must_be_aware(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ml_data.instruments import repository as repo_mod
+
+    wall = datetime(2031, 3, 4, 5, 6, 7, tzinfo=UTC)
+    monkeypatch.setattr(repo_mod, "_utc_now", lambda: wall)
+    reg = InstrumentRegistry(":memory:")
+    reg.register(FIXTURES["aapl"])
+    assert reg.get_spec_history(FIXTURES["aapl"].instrument_id)[-1].recorded_at == wall
+    reg.close()
+    naive = InstrumentRegistry.__new__(InstrumentRegistry)
+    with pytest.raises(Exception, match="timezone-aware"):
+        naive.__init__(":memory:", clock=lambda: datetime(2026, 1, 1))
