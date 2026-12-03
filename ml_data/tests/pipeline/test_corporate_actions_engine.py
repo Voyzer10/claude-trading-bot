@@ -471,3 +471,42 @@ def test_ingestor_pagination_and_checkpoint_resume(tmp_path: Path, monkeypatch: 
     assert calls["n"] == 2
     assert meta2["resumed_from_checkpoint"] is True
     assert "test_secret_never_logged" not in Path(meta2["meta_path"]).read_text(encoding="utf-8")
+
+
+def test_cash_dividend_at_or_before_first_bar_adjusts_nothing_and_is_reported() -> None:
+    """Final55 AXP: ex-date 2020-01-02 == first session in range. No bar precedes it, so it must be reported as
+    no-prior-bar (never given a fabricated factor) and leave every bar unchanged; a later dividend still applies."""
+    iid = "US:EQUITY:XNYS:AXP"
+    b1 = _candle(iid, "AXP", datetime(2020, 1, 2, 14, 30, tzinfo=UTC), "100", exchange="XNYS")
+    b2 = _candle(iid, "AXP", datetime(2020, 1, 3, 14, 30, tzinfo=UTC), "100", exchange="XNYS")
+    b3 = _candle(iid, "AXP", datetime(2020, 1, 6, 14, 30, tzinfo=UTC), "99", exchange="XNYS")
+    first = CorporateActionEvent(
+        "div-first", iid, CorporateActionType.CASH_DIVIDEND,
+        datetime(2020, 1, 2, 9, 0, tzinfo=UTC), verification_status="VERIFIED", source="alpaca",
+        cash_amount=Decimal("0.43"), ex_date="2020-01-02", process_date="2020-01-02",
+    )
+    later = CorporateActionEvent(
+        "div-later", iid, CorporateActionType.CASH_DIVIDEND,
+        datetime(2020, 1, 6, 9, 0, tzinfo=UTC), verification_status="VERIFIED", source="alpaca",
+        cash_amount=Decimal("1"), ex_date="2020-01-06", process_date="2020-01-06",
+    )
+    res = apply_corporate_actions(
+        [b1, b2, b3], [first, later], adjustment_mode=AdjustmentMode.DIVIDEND_ADJUSTED,
+        as_of_utc=datetime(2020, 1, 10, tzinfo=UTC), has_complete_event_coverage=True,
+    )
+    assert res.no_prior_bar_action_ids == ("div-first",)
+    assert "div-first" not in res.applied_action_ids and "div-later" in res.applied_action_ids
+    assert [a.action_id for a in res.adjustments] == ["div-later"]
+    assert res.candles[0].close == Decimal("99") and res.candles[1].close == Decimal("99")  # 100 * (1 - 1/100)
+    assert res.candles[2].close == Decimal("99")
+    # an instrument with no bars at all still fails loudly
+    other = CorporateActionEvent(
+        "div-orphan", "US:EQUITY:XNYS:NONE", CorporateActionType.CASH_DIVIDEND,
+        datetime(2020, 1, 6, 9, 0, tzinfo=UTC), verification_status="VERIFIED", source="alpaca",
+        cash_amount=Decimal("1"), ex_date="2020-01-06", process_date="2020-01-06",
+    )
+    with pytest.raises(ValueError, match="Missing verified reference price"):
+        apply_corporate_actions(
+            [b1], [other], adjustment_mode=AdjustmentMode.DIVIDEND_ADJUSTED,
+            as_of_utc=datetime(2020, 1, 10, tzinfo=UTC), has_complete_event_coverage=True,
+        )

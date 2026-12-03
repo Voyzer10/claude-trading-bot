@@ -245,6 +245,9 @@ class CorporateActionResult:
     unresolved_action_ids: Tuple[str, ...] = ()
     skipped_action_ids: Tuple[str, ...] = ()
     pit_availability_mode: str = "RESEARCH"
+    # Cash dividends whose effective_ts_utc is at or before the instrument's first bar: no bar precedes them, so they
+    # adjust nothing; they are reported here (never given a fabricated factor) instead of being silently dropped.
+    no_prior_bar_action_ids: Tuple[str, ...] = ()
 
 
 def apply_corporate_actions(
@@ -373,6 +376,7 @@ def apply_corporate_actions(
     # Pre-compute deterministic ex-dividend reference factors from the last verified REGULAR close before effective_ts_utc.
     # Multiple cash dividends sharing (instrument_id, effective_ts_utc) telescope off the same pre-ex reference close.
     dividend_factors: Dict[str, Decimal] = {}
+    no_prior_bar_ids: set[str] = set()
     if adjustment_mode in (
         AdjustmentMode.DIVIDEND_ADJUSTED,
         AdjustmentMode.SPLIT_AND_DIVIDEND_ADJUSTED,
@@ -386,7 +390,11 @@ def apply_corporate_actions(
             inst_cs = inst_candles_map.get(iid, [])
             cut = bisect_left(inst_ts_map.get(iid, []), eff_ts)
             if cut == 0:
-                raise ValueError(f"Missing verified reference price before cash dividend {group[0].action_id}")
+                if not inst_cs:
+                    raise ValueError(f"Missing verified reference price before cash dividend {group[0].action_id}")
+                # Every bar of this instrument is at/after the ex-date: the dividend cannot adjust any bar.
+                no_prior_bar_ids.update(a.action_id for a in group)
+                continue
             ref_candle = inst_cs[cut - 1]
             for back_idx in range(cut - 1, -1, -1):
                 if inst_cs[back_idx].trading_session == "REGULAR":
@@ -443,7 +451,8 @@ def apply_corporate_actions(
     for iid in sorted(inst_candles_map):
         inst_cs = inst_candles_map[iid]
         inst_ts = inst_ts_map[iid]
-        inst_elig = [a for a in inst_eligible_map.get(iid, ()) if a.action_id not in unresolved_ids]
+        inst_elig = [a for a in inst_eligible_map.get(iid, ()) if a.action_id not in unresolved_ids
+                     and a.action_id not in no_prior_bar_ids]
         split_eff_times = [
             a.effective_ts_utc
             for a in inst_eligible_map.get(iid, ())
@@ -564,4 +573,5 @@ def apply_corporate_actions(
         unresolved_action_ids=tuple(sorted(unresolved_ids)),
         skipped_action_ids=tuple(sorted(skipped_ids)),
         pit_availability_mode=pit_availability_mode,
+        no_prior_bar_action_ids=tuple(sorted(no_prior_bar_ids)),
     )

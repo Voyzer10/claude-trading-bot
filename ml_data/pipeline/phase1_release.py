@@ -88,7 +88,7 @@ def build(cfg: Mapping[str, Any], output_dir: Path) -> Dict[str, Any]:
             pin(ca / "reports" / "cohort_corporate_actions_summary.json")
             pin(ca / "adjustments" / "adjustment_factor_ledger.json")
             pin(ca / "normalized" / "corporate_actions_normalized.json")
-        ca_sym = ca_build.get("per_symbol_summary") or {}
+        ca_sym = ca_build["per_symbol"] if ca else {}
         for sym, segs in sorted(_segments(root).items()):
             if sym not in states:
                 continue

@@ -892,6 +892,8 @@ def _process_symbol_adjusted(
                     "applied_action_ids": list(ca_res.applied_action_ids),
                     "unresolved_action_ids": list(ca_res.unresolved_action_ids),
                     "corporate_actions_result_sha256": ca_res.result_sha256,
+                    **({"no_prior_bar_action_ids": list(ca_res.no_prior_bar_action_ids)}
+                       if ca_res.no_prior_bar_action_ids else {}),
                     **extra,
                 },
                 partition_granularity="month",
@@ -913,6 +915,7 @@ def _process_symbol_adjusted(
             "status": "BUILT_AND_VERIFIED",
             "applied_actions_count": len(ca_res.applied_action_ids),
             "unresolved_actions_count": len(ca_res.unresolved_action_ids),
+            "no_prior_bar_action_ids": list(ca_res.no_prior_bar_action_ids),
             "unexplained_jump_flags_count": len(ca_res.unexplained_jump_flags),
             "post_adjustment_over_40pct_jumps": len(adj_jumps),
             "post_adjustment_ohlc_violations": adj_ohlc_bad,

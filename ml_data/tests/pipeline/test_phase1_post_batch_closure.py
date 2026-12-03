@@ -127,3 +127,68 @@ def test_cohort1_wmt_correction_cannot_assert_a_halt() -> None:
     c = C1.WMT_CORRECTION
     assert c["new_classification"] == "UNRESOLVED" and c["forbidden_outcome"] == "VERIFIED_SYMBOL_SPECIFIC_HALT"
     assert c["timestamp_start_utc"] == "2023-01-24T14:35:00+00:00" and c["missing_authoritative_evidence"]
+
+
+def test_phase1_release_pins_datasets_and_counts(tmp_path) -> None:
+    import hashlib
+    import json as _j
+
+    from ml_data.pipeline import phase1_release as R
+
+    def w(p, o):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_j.dumps(o), encoding="utf-8")
+        return p
+
+    root = tmp_path / "c1"
+    w(root / "reports/regeneration_summary.json",
+      {"chunk_records": [{"symbol": "AAA", "segments": [{"dataset_base": "v2_aaa_2020", "exchange_mic": "XNAS"}]}]})
+    for kind, n in (("canonical/manifests/v2_aaa_2020_can_5m", 10), ("research/manifests/v2_aaa_2020_res_15m", 4),
+                    ("research/manifests/v2_aaa_2020_res_1h", 1)):
+        w(root / kind / "v2.json", {"row_count": n, "file_paths": ["x"], "actual_start_utc": "2020-01-02T14:30:00+00:00",
+                                    "actual_end_utc": "2020-01-02T21:00:00+00:00"})
+    ca = tmp_path / "ca"
+    w(ca / "reports/adjustment_build_report.json", {"per_symbol": {"AAA": {"modes": {
+        "SPLIT_ADJUSTED": {"status": "BUILT_AND_VERIFIED"}, "FULLY_ADJUSTED": {"status": "BLOCKED"}}}}})
+    for f in ("reports/cohort_corporate_actions_summary.json", "adjustments/adjustment_factor_ledger.json",
+              "normalized/corporate_actions_normalized.json"):
+        w(ca / f, {})
+    for tf in ("5m", "15m", "1h"):
+        w(ca / f"research/manifests/v2_aaa_split_adjusted_res_{tf}/v1.json", {"row_count": 3, "file_paths": ["y"]})
+    master = tmp_path / "m"
+    for f in ("security_master_v4_manifest.json", "identity_adjudication_v4.json", "etf_benchmark_registry.json"):
+        w(master / f, {})
+    w(tmp_path / "cal/a.json", {})
+    base = {"asset_type": "EQUITY", "data_state": "VERIFIED", "adjustment_state": "RESTRICTED",
+            "raw_series_training_eligible": True, "adjusted_series_training_eligible": False, "listing": {},
+            "reasons_not_eligible": []}
+    elig = w(tmp_path / "elig.json", {"instruments": [
+        {**base, "symbol": "AAA", "instrument_id": "I:AAA", "identity_state": "VERIFIED", "training_state": "TRAINING_ELIGIBLE"},
+        {**base, "symbol": "ZZZ", "instrument_id": "I:ZZZ", "identity_state": "PENDING_EVIDENCE",
+         "training_state": "NOT_TRAINING_ELIGIBLE", "reasons_not_eligible": ["identity"]}]})
+    cls = w(tmp_path / "cls.json", {"records": [{"symbol": "AAA", "classification": "PROVIDER_DATA_GAP"}]})
+    dcg = w(tmp_path / "dcg.json", {"per_symbol": {"AAA": {"samples": {"eligible": 7}}}})
+    rep = w(tmp_path / "rep.json", {"symbol_verification": {"AAA": {"replay_status": "VERIFIED", "expected_chunks": 1,
+                                                                     "replay_verified_chunks": 1}}})
+    cfg = {"release_id": "t", "master_dir": str(master), "eligibility": str(elig), "calendar_provenance_dir": str(tmp_path / "cal"),
+           "groups": [{"name": "c1", "root": str(root), "classification": str(cls), "ca_dir": str(ca), "dcg": str(dcg),
+                       "replay": str(rep)}]}
+    out = tmp_path / "rel"
+    r = R.build(cfg, out)
+    c = r["counts"]
+    assert c["training_eligible"] == 1 and c["not_training_eligible"] == ["ZZZ"]
+    assert c["datasets"] == 6  # 3 raw-derived + SPLIT_ADJUSTED x 3 timeframes; BLOCKED mode not pinned
+    assert c["rows_eligible"] == {"canonical_5m": 10, "research_15m": 4, "research_1h": 1}
+    assert c["dcg_eligible_samples_training_universe"] == 7
+    assert c["missing_regular_bars_by_class"] == {"PROVIDER_DATA_GAP": 1}
+    man = _j.loads((out / "release_manifest.json").read_text(encoding="utf-8"))
+    for n, h in man["files_sha256"].items():
+        assert hashlib.sha256((out / n).read_bytes()).hexdigest() == h
+    ds = _j.loads((out / "datasets.json").read_text(encoding="utf-8"))["datasets"]
+    assert all(d["manifest_sha256"] == R._sha_file(Path(d["manifest_path"])) for d in ds)
+    inst = {i["symbol"]: i for i in _j.loads((out / "instruments.json").read_text(encoding="utf-8"))["instruments"]}
+    assert inst["AAA"]["adjusted_modes"] == {"SPLIT_ADJUSTED": "BUILT_AND_VERIFIED", "FULLY_ADJUSTED": "BLOCKED",
+                                             "DIVIDEND_ADJUSTED": "NOT_BUILT", "SPLIT_AND_DIVIDEND_ADJUSTED": "NOT_BUILT"}
+    assert inst["ZZZ"]["released_datasets"].startswith("NONE")
+    with pytest.raises(FileExistsError):
+        R.build(cfg, out)

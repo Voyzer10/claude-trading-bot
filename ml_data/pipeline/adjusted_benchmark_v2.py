@@ -58,7 +58,7 @@ def plan(*, ca_dirs: Sequence[Path], master_dir: Path) -> Dict[str, Any]:
     for d in ca_dirs:
         evs = json.loads((d / "normalized" / "corporate_actions_normalized.json").read_text(encoding="utf-8"))
         built = json.loads((d / "reports" / "adjustment_build_report.json").read_text(encoding="utf-8"))
-        syms = set((built.get("per_symbol_summary") or built.get("symbols") or {}).keys()) or {tick[e["instrument_id"]] for e in evs}
+        syms = set(built["per_symbol"].keys())
         last_div: Dict[str, Dict[str, Any]] = {}
         for e in evs:
             sym = tick.get(e["instrument_id"])
