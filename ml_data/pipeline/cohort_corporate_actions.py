@@ -101,6 +101,15 @@ def v2_manifests_by_symbol(roots: Sequence[Path]) -> Dict[str, List[str]]:
     return out
 
 
+def cohort_manifests(manifests: Mapping[str, Sequence[str]], symbols: Sequence[str]) -> Dict[str, List[str]]:
+    """The cohort's own segment manifests. A canonical root can hold more instruments than the cohort (final55 holds
+    META and QQQ, which are not in its CA config); the build and the summary must list only the cohort's sources."""
+    absent = [s for s in symbols if s not in manifests]
+    if absent:
+        raise ValueError(f"no canonical-v2 segments for {absent}")
+    return {s: list(manifests[s]) for s in symbols}
+
+
 def _candles(source_pilot_dir: Path, sym: str, d0: date, d1: date,
              manifests: Optional[Mapping[str, Sequence[str]]] = None) -> List[Any]:
     from ..storage.parquet import read_candles_parquet
@@ -180,11 +189,7 @@ def run(*, raw_dir: Path, source_pilot_dir: Path, security_master_dir: Path, coh
     if unverified:
         raise PermissionError(f"identity not verified for {unverified}")
     raw = load_any_raw(raw_dir)
-    manifests = v2_manifests_by_symbol(canonical_roots) if canonical_roots else None
-    if manifests is not None:
-        absent = [s for s in man["symbols"] if s not in manifests]
-        if absent:
-            raise ValueError(f"no canonical-v2 segments for {absent}")
+    manifests = cohort_manifests(v2_manifests_by_symbol(canonical_roots), man["symbols"]) if canonical_roots else None
     norm = normalize_alpaca_corporate_actions(raw_bundle=raw["bundle"], raw_payload_sha256=raw["payload_sha256"],
                                               execution_id=raw["execution_id"], security_master=master, pilot_symbols=man["symbols"])
     output_dir.mkdir(parents=True)

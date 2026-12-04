@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import math
 import socket
@@ -13,10 +14,13 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-pytest.importorskip("mlflow")
-
 from ml_data.experiments import lineage as L  # noqa: E402
 from ml_data.experiments import mlflow_tracking as T  # noqa: E402
+
+# Contract tests (settings, validation, redaction rules, lineage, disabled/required semantics) run WITHOUT MLflow.
+# Tests that drive the active-run code path need MLflow's entity classes (optional extra ml_data/requirements-mlflow.txt).
+HAS_MLFLOW = importlib.util.find_spec("mlflow") is not None
+needs_mlflow = pytest.mark.skipif(not HAS_MLFLOW, reason="optional MLflow extra not installed (ml_data/requirements-mlflow.txt)")
 
 SHA = "a" * 64
 HEAD = "b" * 40
@@ -129,7 +133,8 @@ def settings(**kw) -> T.TrackingSettings:
 
 
 def tracker(client: Optional[FakeClient] = None, **kw) -> FakeTracker:
-    return FakeTracker(settings(**kw), client=client or FakeClient(), health=_ok_health)
+    required = kw.pop("required", False)
+    return FakeTracker(settings(**kw), required=required, client=client or FakeClient(), health=_ok_health)
 
 
 TAGS = {"project": "V6", "phase": "Phase3_Baseline", "experiment_type": "MetaLabeling", "model_type": "LogisticRegression",
@@ -184,7 +189,8 @@ def test_disabled_tracking_is_a_no_op_and_never_touches_the_client() -> None:
         def __getattr__(self, name):
             raise AssertionError(f"client used while disabled: {name}")
 
-    t = T.ExperimentTracker(settings(enabled=False), client=Boom(), health=lambda *a, **k: pytest.fail("health called"))
+    t = T.ExperimentTracker(settings(enabled=False), required=False, client=Boom(),
+                            health=lambda *a, **k: pytest.fail("health called"))
     with t.parent_run("x", TAGS) as run:
         assert not run.active
         run.log_params({"a": 1})
@@ -248,6 +254,7 @@ def test_experiment_created_once_and_deleted_experiment_refused() -> None:
         t.experiment_id("V6_Regime_Model")
 
 
+@needs_mlflow
 def test_parent_and_nested_runs_complete_and_verified() -> None:
     c = FakeClient()
     t = tracker(c)
@@ -272,6 +279,7 @@ def test_parent_and_nested_runs_complete_and_verified() -> None:
     assert t.incomplete_runs() == []
 
 
+@needs_mlflow
 def test_params_are_immutable() -> None:
     c = FakeClient()
     t = tracker(c)
@@ -297,7 +305,7 @@ def test_metric_validation_rejects(name, value, step) -> None:
 
 
 def test_metric_validation_accepts_reals_including_numpy() -> None:
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     assert T.validate_metric("profit_factor", np.float64(1.5)) == 1.5
     assert T.validate_metric("trade_count", np.int64(3), step=2) == 3.0
@@ -306,18 +314,20 @@ def test_metric_validation_accepts_reals_including_numpy() -> None:
     assert set(T.ML_QUALITY_METRICS) >= {"log_loss", "brier_score", "precision", "recall", "f1", "ece"}
 
 
+@needs_mlflow
 def test_failure_inside_run_is_recorded_and_propagates() -> None:
     c = FakeClient()
     t = tracker(c)
     with pytest.raises(ZeroDivisionError):
         with t.parent_run("x", TAGS) as run:
             run.log_metric("net_r", 1.0)
-            1 / 0
+            raise ZeroDivisionError("simulated failure inside the run")
     r = c.runs[run.run_id]
     assert r["status"] == "FAILED" and r["tags"][T.TAG_STATUS] == "FAILED"
     assert [x["run_id"] for x in t.incomplete_runs()] == [run.run_id]
 
 
+@needs_mlflow
 def test_missing_required_artifact_fails_completeness() -> None:
     c = FakeClient()
     t = tracker(c)
@@ -327,6 +337,7 @@ def test_missing_required_artifact_fails_completeness() -> None:
     assert c.runs[run.run_id]["tags"][T.TAG_STATUS] == "FAILED"
 
 
+@needs_mlflow
 def test_server_failure_during_logging_never_yields_complete_run() -> None:
     c = FakeClient()
     t = tracker(c)
@@ -353,6 +364,7 @@ def test_server_failure_during_logging_never_yields_complete_run() -> None:
     assert c3.runs[run3.run_id]["tags"][T.TAG_STATUS] == "FAILED"
 
 
+@needs_mlflow
 def test_tampered_artifact_detected_by_verification() -> None:
     c = FakeClient()
     t = tracker(c)
@@ -368,6 +380,7 @@ def test_tampered_artifact_detected_by_verification() -> None:
 
 
 # ------------------------------------------------------------------------------------------------ tags / smoke rules
+@needs_mlflow
 def test_parent_tag_contract_and_smoke_labelling() -> None:
     for drop in T.REQUIRED_PARENT_TAGS:
         with pytest.raises(T.TrackingConfigError):
@@ -378,6 +391,17 @@ def test_parent_tag_contract_and_smoke_labelling() -> None:
         T.validate_parent_tags({**TAGS, "dataset_type": "synthetic_smoke_only"})  # research on smoke data
     with pytest.raises(T.TrackingConfigError):
         T.validate_parent_tags({**TAGS, "run_purpose": "benchmark"})
+    sim = {**TAGS, "run_purpose": "cohort1_execution_simulation", "experiment_type": "HistoricalScannerSimulation",
+           "model_training": "false", "result_validity": "SIMULATION_RESULT_NOT_MODEL_RESULT",
+           "dataset_type": "historical_cohort1"}
+    T.validate_parent_tags(sim)
+    for k, bad in (("model_training", "true"), ("result_validity", "MODEL_RESULT"), ("experiment_type", "MetaLabeling"),
+                   ("dataset_type", "synthetic_smoke_only"), ("run_purpose", "Cohort1_execution_simulation"),
+                   ("run_purpose", "_execution_simulation")):
+        with pytest.raises(T.TrackingConfigError):
+            T.validate_parent_tags({**sim, k: bad})
+    with pytest.raises(T.TrackingConfigError):
+        T.validate_parent_tags({k: v for k, v in sim.items() if k != "model_training"})
     c = FakeClient()
     t = tracker(c)
     with t.parent_run("s", {**TAGS, "run_purpose": "integration_smoke_test", "dataset_type": "synthetic_smoke_only"}) as run:
@@ -392,6 +416,7 @@ def test_parent_tag_contract_and_smoke_labelling() -> None:
 
 
 # ------------------------------------------------------------------------------------------------ secrets
+@needs_mlflow
 def test_secret_redaction(tmp_path: Path) -> None:
     c = FakeClient()
     t = tracker(c)
@@ -437,6 +462,7 @@ def test_lineage_validation_and_params(tmp_path: Path) -> None:
         L.CodeEnvironment(HEAD, False, SHA, "3.11", "3.18.0", None, None, SHA, True).validate()
 
 
+@needs_mlflow
 def test_log_lineage_records_reference_not_data(tmp_path: Path) -> None:
     man = tmp_path / "release_manifest.json"
     man.write_text("{}", encoding="utf-8")
@@ -476,6 +502,7 @@ def test_dataset_identity_from_release_verifies_hashes(tmp_path: Path) -> None:
                                         corporate_action_mode="RAW", calendar_eligibility_version="e3")
 
 
+@needs_mlflow
 def test_capture_code_environment_is_real_and_deterministic() -> None:
     e = L.capture_code_environment(random_seed=1)
     e.validate()
@@ -487,7 +514,8 @@ def test_capture_code_environment_is_real_and_deterministic() -> None:
 # ------------------------------------------------------------------------------------------------ autolog / isolation
 def test_autolog_prepared_but_off() -> None:
     r = T.autolog_compatibility("sklearn")
-    assert r["enabled"] is False and r["status"].startswith("NOT_ENABLED") and r["installed_version"]
+    assert r["enabled"] is False and r["status"].startswith("NOT_ENABLED")
+    assert bool(r["installed_version"]) is (importlib.util.find_spec("sklearn") is not None)
     lg = T.autolog_compatibility("lightgbm")
     assert lg["enabled"] is False and "installed_version" in lg  # LightGBM is not installed yet: reported, not required
     with pytest.raises(T.TrackingConfigError, match="compatibility test"):
@@ -523,3 +551,58 @@ def test_start_server_refuses_occupied_port_and_never_kills(tmp_path: Path) -> N
         with pytest.raises(T.TrackingConfigError, match="already in use"):
             T.start_server_process(tmp_path, port, tmp_path / "x.log")
         assert T.port_in_use(port)  # the foreign listener is untouched
+
+
+# ------------------------------------------------------------------------------------------------ fail-closed (1D)
+def test_tracking_requirement_must_be_explicit() -> None:
+    with pytest.raises(TypeError):
+        T.ExperimentTracker(settings())  # no implicit default: callers must state required=True/False
+    with pytest.raises(T.TrackingConfigError):
+        T.ExperimentTracker(settings(), required="yes")
+    with pytest.raises(TypeError):
+        T.ExperimentTracker.from_env()
+    assert T.ExperimentTracker.official(settings()).required is True
+    with pytest.raises(T.TrackingConfigError, match="MLFLOW_ENABLED"):
+        T.ExperimentTracker.official(settings(enabled=False))
+
+
+@needs_mlflow
+def test_official_run_without_lineage_is_incomplete() -> None:
+    c = FakeClient()
+    t = tracker(c, required=True)
+    with pytest.raises(T.TrackingIncompleteError, match="lineage"):
+        with t.parent_run("x", TAGS) as run:
+            run.log_metric("net_r", 1.0)
+    assert c.runs[run.run_id]["tags"][T.TAG_STATUS] == "FAILED"
+    with t.parent_run("y", TAGS) as run2:  # the same run WITH lineage completes
+        run2.log_lineage(lineage())
+    assert c.runs[run2.run_id]["tags"][T.TAG_STATUS] == "COMPLETE"
+
+
+@needs_mlflow
+def test_caught_child_failure_still_fails_the_parent() -> None:
+    c = FakeClient()
+    t = tracker(c)
+    with pytest.raises(T.TrackingIncompleteError, match="child"):
+        with t.parent_run("x", TAGS) as run:
+            try:
+                with t.child_run(run, "f0") as ch:
+                    raise RuntimeError("fold crashed")
+            except RuntimeError:
+                pass  # a caller that swallows the fold error cannot produce a COMPLETE parent
+            run.log_metric("net_r", 1.0)
+    assert c.runs[ch.run_id]["tags"][T.TAG_STATUS] == "FAILED"
+    assert c.runs[run.run_id]["tags"][T.TAG_STATUS] == "FAILED" and c.runs[run.run_id]["status"] == "FAILED"
+
+
+@needs_mlflow
+def test_artifact_upload_failure_fails_the_run(tmp_path: Path) -> None:
+    c = FakeClient()
+    t = tracker(c)
+    f = tmp_path / "ok.json"
+    f.write_text("{}", encoding="utf-8")
+    with pytest.raises(T.TrackingIncompleteError, match="log_artifact"):
+        with t.parent_run("x", TAGS) as run:
+            c.fail.add("log_artifact")
+            run.log_artifact(f)
+    assert c.runs[run.run_id]["tags"][T.TAG_STATUS] == "FAILED"

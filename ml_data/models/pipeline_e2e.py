@@ -334,7 +334,7 @@ def _diagnostic_rejected_decision(decision: AcceptanceDecision) -> AcceptanceDec
     )
 
 
-def run_end_to_end_ml_research_pipeline(
+def _run_end_to_end_ml_research_pipeline_core(
     *,
     candles_5m: Sequence[CanonicalCandle],
     candles_15m: Sequence[CanonicalCandle] = (),
@@ -360,8 +360,11 @@ def run_end_to_end_ml_research_pipeline(
     post_evaluation_stream: Sequence[LabelRecord] = (),
     post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),
     calibrate_on_validation: bool = True,
+    _wf_hooks: Optional[Any] = None,
 ) -> EndToEndMLReport:
-    """Execute Features -> Labels -> Walk-Forward Training (6 Components) -> Benchmarks -> Artifacts & Reports."""
+    """Execute Features -> Labels -> Walk-Forward Training (6 Components) -> Benchmarks -> Artifacts & Reports.
+
+    ``_wf_hooks`` (internal): walk-forward tracking hooks supplied by the public entry point; observation only."""
     if target_horizon_bars is not None and target_horizon_bars not in label_config.horizons_bars:
         raise ValidationProtocolError(
             f"target_horizon_bars={target_horizon_bars} is not in label_config.horizons_bars={label_config.horizons_bars}"
@@ -465,6 +468,8 @@ def run_end_to_end_ml_research_pipeline(
 
     valid_labels.sort(key=lambda r: (r.decision_ts_utc, r.instrument_id, r.horizon_bars))
     plan = build_walk_forward_folds(valid_labels, protocol_config)
+    if _wf_hooks is not None:
+        _wf_hooks.on_plan(plan, protocol_config)
     horizons_present = tuple(sorted({r.horizon_bars for r in valid_labels}))
 
     fusion_oos_samples: List[PredictionOutcomeSample] = []
@@ -484,6 +489,9 @@ def run_end_to_end_ml_research_pipeline(
     oof_provenance_by_fold_h: List[Dict[str, Any]] = []
 
     for fold in plan.folds:
+        _wf_fus0, _wf_num0 = len(fusion_oos_samples), len(num_oos_samples)  # this fold's OOS samples start here
+        if _wf_hooks is not None:
+            _wf_hooks.fold_start(fold, protocol_config)
         all_fold_recs = fold.train_records + fold.val_records + fold.test_records
         feat_ts_by_fold[fold.fold_index] = [snap_by_key[_sample_snap_key(r)].as_of_utc for r in all_fold_recs]
         fitted_until_by_fold[fold.fold_index] = fold.train_end_utc
@@ -570,6 +578,13 @@ def run_end_to_end_ml_research_pipeline(
         prep_hash_by_fold[fold.fold_index] = hashlib.sha256(
             "|".join(fold_prep_hashes).encode("utf-8")
         ).hexdigest()
+        if _wf_hooks is not None:
+            _wf_hooks.fold_end(
+                fold,
+                fusion_samples=fusion_oos_samples[_wf_fus0:],
+                numerical_samples=num_oos_samples[_wf_num0:],
+                oof_provenance=oof_provenance_by_fold_h,
+            )
 
     audit = run_leakage_audit(
         dataset_id=dataset_id,
@@ -1080,3 +1095,72 @@ def run_end_to_end_ml_research_pipeline(
         vision_model_status=VisionModel.INTEGRATION_STATUS,
         regime_labeling_method=RegimeModel.LABELING_KIND,
     )
+
+
+def run_end_to_end_ml_research_pipeline(
+    *,
+    candles_5m: Sequence[CanonicalCandle],
+    candles_15m: Sequence[CanonicalCandle] = (),
+    candles_1h: Sequence[CanonicalCandle] = (),
+    label_config: LabelConfig,
+    execution_contract: ExecutionAssumptionContract,
+    protocol_config: ValidationProtocolConfig,
+    thresholds: ModelAcceptanceThresholds,
+    policy_artifact: DecisionPolicyArtifact,
+    dataset_id: str,
+    run_id: str,
+    output_dir: str,
+    model_version: str = "1.0.0",
+    base_model_version: str = "0.9.0",
+    risk_unit: Decimal = Decimal("0.01"),
+    validation_artifact: Optional[DatasetValidationArtifact | str] = None,
+    readiness_report: Optional[TrainingReadinessReport] = None,
+    readiness_reports_by_instrument: Optional[Mapping[str, TrainingReadinessReport]] = None,
+    unsafe_diagnostic_mode: bool = False,
+    target_horizon_bars: Optional[int] = None,
+    evaluate_final_holdout: bool = True,
+    holdout_ledger_path: Optional[str] = None,
+    post_evaluation_stream: Sequence[LabelRecord] = (),
+    post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),
+    calibrate_on_validation: bool = True,
+    tracking: Optional[Any] = None,
+    official_evaluation: bool = False,
+) -> EndToEndMLReport:
+    """Execute Features -> Labels -> Walk-Forward Training (6 Components) -> Benchmarks -> Artifacts & Reports.
+
+    Experiment tracking (``ml_data.experiments.walk_forward_tracking.WalkForwardTracking``):
+
+    * ``official_evaluation=True`` is an official research evaluation. It FAILS CLOSED before any computation unless
+      ``tracking`` is a WalkForwardTracking built on ``ExperimentTracker(required=True)`` with MLflow enabled and
+      reachable and a verified RunLineage; diagnostic mode is refused. One parent run + one child run per fold are
+      recorded; any fold/tracking failure marks the runs FAILED and the error propagates (never a successful
+      untracked result).
+    * ``tracking`` without ``official_evaluation`` is optional tracking (a disabled ``required=False`` tracker is a
+      no-op).
+    * ``tracking=None`` (default) runs the pipeline exactly as before; it is not an official evaluation.
+
+    Tracking only observes: it never changes features, labels, splits, purge/embargo, models, metrics or the holdout
+    ledger.
+    """
+    kwargs = dict(locals())
+    kwargs.pop("tracking")
+    kwargs.pop("official_evaluation")
+    if official_evaluation:
+        if tracking is None:
+            raise ValidationProtocolError("official evaluation refused: tracking is required (WalkForwardTracking)")
+        if unsafe_diagnostic_mode:
+            raise ValidationProtocolError("official evaluation refused: unsafe_diagnostic_mode is not an official run")
+        if not getattr(tracking, "official", False):
+            raise ValidationProtocolError("official evaluation refused: tracker must be ExperimentTracker(required=True)")
+    if tracking is None:
+        return _run_end_to_end_ml_research_pipeline_core(**kwargs)
+    from ..experiments.walk_forward_tracking import evaluation_context
+
+    tracking.start(evaluation_context(kwargs))
+    try:
+        rep = _run_end_to_end_ml_research_pipeline_core(**kwargs, _wf_hooks=tracking)
+    except BaseException as exc:
+        tracking.fail(exc)
+        raise
+    tracking.finish(rep)
+    return rep

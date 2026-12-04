@@ -61,6 +61,20 @@ from ml_data.universes.security_master import (
     require_security_master_ready,
     validate_security_master_coverage,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+# Directory roots use the trailing-slash form: .gitignore holds directory-only rules (e.g. `/local_market_data/`).
+LOCAL_DATA_IGNORE_TARGETS = (
+    "local_market_data/",
+    "local_market_data/dcg_pilot_audit_v1/reports/dcg_completeness_dashboard.json",
+    "local_market_data/mlflow_tracking/mlflow.db",
+    "local_market_data/mlflow_tracking/artifacts/1/run/artifacts/x.json",
+    "pilot_sip_desktop_v1/",
+    "pilot_sip_repairs_v1/",
+    "pilot_sip_corporate_actions_v1/",
+    "pilot_sip_calendar_provenance_v1/",
+    "pilot_sip_gap_recovery_v1/",
+)
 from ml_data.us.client import AlpacaCredential, AlpacaDataClient, AlpacaHTTPResponse
 from ml_data.us.exceptions import AlpacaAdapterError, AlpacaRateLimitError
 
@@ -892,15 +906,46 @@ def test_29_30_security_master_fail_closed_pilot_dashboard_fresh_reload_and_giti
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         assert "OK" in proc.stdout
 
-    # #30 Git-ignore verification across all local data roots
-    for target in (
-        "local_market_data",
-        "local_market_data/dcg_pilot_audit_v1/reports/dcg_completeness_dashboard.json",
-        "pilot_sip_desktop_v1",
-        "pilot_sip_repairs_v1",
-        "pilot_sip_corporate_actions_v1",
-        "pilot_sip_calendar_provenance_v1",
-        "pilot_sip_gap_recovery_v1",
-    ):
-        ig = subprocess.run(["git", "check-ignore", "-v", target], capture_output=True, text=True)
+    # #30 Git-ignore verification across all local data roots. The rules are directory-only patterns
+    # (`/local_market_data/`), so directory targets are checked in their trailing-slash form: git cannot know that a
+    # path which does not exist (clean checkout) is a directory, and `local_market_data` without the slash would not
+    # match. See test_gitignore_local_data_roots_clean_and_populated_fixture for both scenarios.
+    for target in LOCAL_DATA_IGNORE_TARGETS:
+        ig = subprocess.run(["git", "check-ignore", "-v", target], capture_output=True, text=True, cwd=str(REPO_ROOT))
         assert ig.returncode == 0, f"{target} is not git-ignored: {ig.stderr}"
+
+
+def _git(args, cwd):
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["clean_checkout", "populated_workspace"])
+def test_gitignore_local_data_roots_clean_and_populated_fixture(tmp_path: Path, populated: bool) -> None:
+    """Regression for #30: the repository's real .gitignore must ignore every local data root (including the MLflow
+    store) whether or not the directories exist, and `git add -A` must never stage data files from them."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    assert _git(["init", "-q"], repo).returncode == 0
+    (repo / ".gitignore").write_bytes((REPO_ROOT / ".gitignore").read_bytes())
+    data_files = [t.rstrip("/") + "/probe.json" if t.endswith("/") else t for t in LOCAL_DATA_IGNORE_TARGETS]
+    if populated:
+        for rel in data_files:
+            f = repo / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("{}", encoding="utf-8")
+    for target in LOCAL_DATA_IGNORE_TARGETS + tuple(data_files):
+        assert _git(["check-ignore", "-q", target], repo).returncode == 0, f"{target} not ignored (populated={populated})"
+    if populated:
+        for t in LOCAL_DATA_IGNORE_TARGETS:  # once the directory exists, the bare name is ignored as well
+            assert _git(["check-ignore", "-q", t.rstrip("/")], repo).returncode == 0
+        (repo / "keep.txt").write_text("x", encoding="utf-8")
+        assert _git(["add", "-A"], repo).returncode == 0
+        staged = _git(["diff", "--cached", "--name-only"], repo).stdout.split()
+        assert sorted(staged) == [".gitignore", "keep.txt"], staged
+
+
+def test_no_local_data_or_mlflow_store_is_tracked() -> None:
+    """The real repository tracks nothing under the local data roots (datasets, MLflow db/artifacts)."""
+    roots = [t for t in LOCAL_DATA_IGNORE_TARGETS if t.endswith("/")]
+    out = _git(["ls-files", "--", *roots], REPO_ROOT)
+    assert out.returncode == 0 and out.stdout.strip() == "", out.stdout[:500]

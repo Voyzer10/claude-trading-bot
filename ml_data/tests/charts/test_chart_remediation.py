@@ -538,7 +538,7 @@ def test_p2b_valid_png_still_accepted() -> None:
     ("iccp-profile", make_png(extra=(_chunk(b"iCCP", b"p\x00\x00" + zlib.compress(b"icc")),))),
     ("non-consecutive-idat", make_png(split_idat=True)),
     ("iend-with-data", make_png(iend=b"x")),
-])
+], ids=lambda v: v if isinstance(v, str) else "png")  # short ids: raw PNG bytes made 44k-char ids (Windows env limit)
 def test_p2b_invalid_png_rejected(label, png) -> None:
     with pytest.raises(ImageValidationError):
         validate_chart_png(png, width_px=1280, height_px=720)

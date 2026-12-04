@@ -30,23 +30,63 @@ research code ──► ml_data.experiments.mlflow_tracking (adapter, lazy MLflo
 | `scripts/mlflow/check_mlflow.ps1` | Read-only health and binding diagnostic |
 | `scripts/mlflow/mlflow_env.example.ps1` | Environment variables to dot-source |
 
-## Installation and version pin
+## Installation: MLflow is an optional extra
 
-- `mlflow==3.18.0` is pinned in `ml_data/requirements.txt`.
-- The full resolved set of 73 packages is in `ml_data/requirements-mlflow.lock.txt`. Use it as a constraints file.
-- Compatibility was checked with `pip install --dry-run --report` before installing:
-  - no package already in `.venv` changed version;
-  - pyarrow 26.0.1 satisfies `pyarrow<27`;
-  - fastapi, starlette, pydantic, requests and packaging stay within MLflow's ranges.
-- MLflow brings in numpy 2.4.6, pandas 3.1.2, scipy 1.17.1 and scikit-learn 1.9.1.
-- LightGBM is **not** installed. Pin it when the LightGBM phase starts, after its own compatibility check.
+MLflow is **not** part of the core `ml_data` dependencies.
+
+| File | Contents |
+|---|---|
+| `ml_data/requirements.txt` | Core only (pyarrow, pytest, requests, msgpack, tzdata). Phase 1 ingestion, safety and the pipeline need nothing else. |
+| `ml_data/requirements-mlflow.txt` | The optional extra: `mlflow==3.18.0` |
+| `ml_data/requirements-mlflow.lock.txt` | Constraints for **Windows / CPython 3.11** (the local `.venv`): 73 packages, unchanged |
+| `ml_data/requirements-mlflow.lock.linux-py312.txt` | Constraints for **Linux x86_64 / CPython 3.12** (CI): 95 pins, resolved with `uv pip compile --python-platform x86_64-manylinux_2_28 --python-version 3.12 --only-binary :all:`. Every pin has a binary wheel. No pywin32. |
 
 ```powershell
+# Windows (local .venv)
 cd E:\trading-bot\claude-trading-bot
-.venv\Scripts\python.exe -m pip install -r ml_data\requirements.txt -c ml_data\requirements-mlflow.lock.txt
+.venv\Scripts\python.exe -m pip install -r ml_data\requirements.txt -r ml_data\requirements-mlflow.txt -c ml_data\requirements-mlflow.lock.txt
+```
+```bash
+# Linux / Python 3.12 (what the ml_data_mlflow CI job runs)
+pip install -r ml_data/requirements.txt -r ml_data/requirements-mlflow.txt -c ml_data/requirements-mlflow.lock.linux-py312.txt
 ```
 
-Only the project `.venv` is used. Never install MLflow globally.
+- Do not cross-resolve the Linux lock with `pip --platform`. It evaluates environment markers for the host, so it pulls
+  in pywin32 and fails. Use uv's `--python-platform`.
+- MLflow brings in numpy, pandas, scipy and scikit-learn. LightGBM is **not** installed; pin it in its own phase, after a
+  compatibility check.
+- Only the project `.venv` is used. Never install MLflow globally.
+
+**Without the extra:**
+- core imports work, and nothing outside `ml_data/experiments` imports MLflow (enforced by
+  `ml_data/tests/test_repo_hygiene.py`);
+- `ml_data/experiments/*` itself imports MLflow lazily;
+- MLflow tests skip.
+
+## Required vs optional tracking
+
+`ExperimentTracker(settings, required=...)` has **no default**. Every caller states which kind of tracker it is.
+
+| | `required=False` (optional) | `required=True` (official: `ExperimentTracker.official()`) |
+|---|---|---|
+| `MLFLOW_ENABLED` off | Every call does nothing; nothing touches the network | `TrackingConfigError` at construction |
+| Server down | Raises when a run is opened | Raises before the body runs; there is no fallback store |
+| Lineage | Optional | Required: `lineage.contract_version` and `lineage/run_lineage.json` must be logged, or the run is incomplete |
+
+Official walk-forward evaluations go through
+`run_end_to_end_ml_research_pipeline(..., tracking=WalkForwardTracking(...), official_evaluation=True)`. See
+`docs/MLFLOW_WALK_FORWARD_INTEGRATION.md`.
+
+## Tests and CI
+
+| Job | Install | MLflow tests |
+|---|---|---|
+| `ml_data_phase1` (core) | `requirements.txt` only, and asserts MLflow is absent | Skip cleanly |
+| `ml_data_mlflow` | Core plus extra, with the Linux lock | All run, including real-server tests (`V6_MLFLOW_SERVER_TESTS=1`) |
+
+- Real-server tests carry the marker `mlflow_server`. They start their own server on a free port with a temporary store.
+- Locally:
+  `$env:V6_MLFLOW_SERVER_TESTS="1"; .venv\Scripts\python.exe -m pytest -p no:cacheprovider ml_data/tests/experiments`.
 
 ## Environment variables
 
@@ -59,6 +99,7 @@ Only the project `.venv` is used. Never install MLflow globally.
 | `MLFLOW_HEALTH_RETRIES` / `MLFLOW_HEALTH_TIMEOUT_S` | `3` / `5` | Health check retries (0.5 s, 1 s, 2 s backoff) |
 | `MLFLOW_DISABLE_TELEMETRY`, `DO_NOT_TRACK` | set to `true` by the adapter and scripts | No usage telemetry leaves the machine |
 | `MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT` | set to `true` by the adapter | Stops a crash (see Troubleshooting) |
+| `V6_MLFLOW_SERVER_TESTS` | unset | `1` lets the `mlflow_server` tests start real local servers |
 
 ```powershell
 . .\scripts\mlflow\mlflow_env.example.ps1
@@ -96,7 +137,8 @@ To use another port, add `-Port 5002` and set `$env:MLFLOW_TRACKING_URI = "http:
 
 ## Experiment naming
 
-`V6_MetaLabel_Cohort1` exists; it holds the integration smoke run. The reserved names below are **not** created until a
+`V6_MetaLabel_Cohort1` exists. It holds the integration smoke runs (tagged `result_validity=NOT_A_MODEL_RESULT`) and is
+the experiment of official walk-forward evaluations. The reserved names below are **not** created until a
 real run needs them:
 
 - `V6_MetaLabel_Cohort2`
@@ -216,6 +258,10 @@ Manual logging always stays available.
 | `PORT CONFLICT` | Another program holds the port. Nothing was stopped. Use `-Port` and `MLFLOW_TRACKING_URI`. |
 | `TrackingUnavailableError` | The server is not running. Start it with `start_mlflow.ps1`, then run `check_mlflow.ps1`. |
 | `TrackingConfigError: ... MLFLOW_ENABLED` | An official run needs `MLFLOW_ENABLED=true`. |
+| `TrackingConfigError: required must be an explicit bool` | Construct the tracker with `required=` (or use `ExperimentTracker.official()`). |
+| `ModuleNotFoundError: mlflow` | The optional extra is not installed. Core code never needs it; install `requirements-mlflow.txt` for tracking. |
+| MLflow tests "skipped" | Expected without the extra. `mlflow_server` tests also need `V6_MLFLOW_SERVER_TESTS=1`. |
+| `port ... still in use after stopping the server tree` | A server process outlived the stop. It is the server's own process tree (Windows) or process group (POSIX). Check the port's owner; nothing else is ever killed. |
 | `UnicodeEncodeError ... '\U0001f3c3'` | MLflow prints emoji run URLs, which a cp1252 console cannot encode. The adapter sets `MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT=true`; set it yourself if you call MLflow directly. |
 | Warning "MLflow job execution requirements not met" | Expected on Windows. Job execution (GenAI jobs) is unsupported there; tracking is unaffected. |
 | A stray `mlruns/` or `mlflow.db` in some folder | Something called MLflow without the tracking URI. The adapter always passes the URI explicitly. Inspect the folder before removing it. |

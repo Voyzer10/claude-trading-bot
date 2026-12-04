@@ -29,7 +29,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-REPLAY_TOOL_VERSION = "phase1-replay-all-v1"
+# v1.1: each dataset is replayed with the asset class it was written with (v1 always used EQUITY, so every ETF chunk
+# failed with CANONICAL_HASH_MISMATCH although its data was intact); failed evidence is never reused
+REPLAY_TOOL_VERSION = "phase1-replay-all-v1.1"
 SESSION_RULE_CHOICES = {"current": "us-equity-sessions-v2-early-close-post17",
                         "legacy-v1": "us-equity-sessions-v1-post20-always"}
 
@@ -57,6 +59,25 @@ def _expected_grid(data_root: str) -> Tuple[List[str], List[Tuple[str, datetime,
         with open(cov, encoding="utf-8") as fh:
             syms = [r["symbol"] for r in json.load(fh)["instruments"]]
     return sorted(syms), list(YEAR_CHUNKS)
+
+
+def manifest_asset_class(instrument_ids: Sequence[str], file_paths: Sequence[str]) -> str:
+    """Asset class a canonical dataset was written with. Two independent records must agree: the instrument id prefix
+    (``{market}:{exchange}:{asset_class}:{symbol}#...``) and the ``asset_class=`` segment of every partition path.
+    Raises on a malformed id, an unknown value, a missing partition segment or any disagreement (never a default)."""
+    from ..instruments.enums import AssetClass
+
+    if len(instrument_ids) != 1:
+        raise ValueError(f"expected exactly one instrument id, got {list(instrument_ids)!r}")
+    parts = str(instrument_ids[0]).split("#")[0].split(":")
+    if len(parts) != 4:
+        raise ValueError(f"instrument id prefix is not market:exchange:asset_class:symbol: {instrument_ids[0]!r}")
+    ac = AssetClass(parts[2]).value
+    for fp in file_paths:
+        segs = [s.split("=", 1)[1] for s in str(fp).replace("\\", "/").split("/") if s.startswith("asset_class=")]
+        if segs != [ac]:
+            raise ValueError(f"partition {fp!r}: asset_class {segs} disagrees with instrument id asset class {ac}")
+    return ac
 
 
 def _calendar(exchange: str, rules_version: str) -> Any:
@@ -144,7 +165,7 @@ def replay_one_chunk(data_root: str, sym: str, label: str, start: datetime, end:
     if not force and os.path.isfile(evidence_path):
         with open(evidence_path, encoding="utf-8") as fh:
             old = json.load(fh)
-        if old.get("input_fingerprint") == ev["input_fingerprint"]:
+        if old.get("input_fingerprint") == ev["input_fingerprint"] and old.get("replay") == "VERIFIED":
             old["reused"] = True
             return old
 
@@ -166,9 +187,11 @@ def replay_one_chunk(data_root: str, sym: str, label: str, start: datetime, end:
         ev["replay_detail"] = "RAW_RECORD_NOT_FOUND"
         return ev
     try:
+        asset_class = manifest_asset_class(can_man.instrument_ids, can_man.file_paths)
         rep = replay_dataset(
             raw_archive=archive, raw_record=raw_rec, exchange=str(qs.get("exchange_membership")),
-            expected_historical_tickers=(sym,), calendar=_calendar(str(qs.get("exchange_membership")), rules_version),
+            asset_class=asset_class, expected_historical_tickers=(sym,),
+            calendar=_calendar(str(qs.get("exchange_membership")), rules_version),
             expected_manifest=can_man, feed="sip", adjustment_mode=AdjustmentMode.RAW, research_manifests=res,
             partial_policy="MARK", manifest_path=paths["can_5m"], require_verified_calendar=True,
         )

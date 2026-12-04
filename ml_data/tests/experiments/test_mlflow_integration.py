@@ -1,6 +1,6 @@
 """Real local MLflow server integration test: start, log, retrieve, restart, verify persistence, stop.
 
-Uses a temporary store and a free port, so the project's own store (local_market_data/mlflow_tracking) is untouched.
+Real-server test (marker ``mlflow_server``). Uses a temporary store and a free port, so the project's own store (local_market_data/mlflow_tracking) is untouched.
 """
 from __future__ import annotations
 
@@ -9,9 +9,9 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("mlflow")
+from ml_data.experiments import mlflow_tracking as T
 
-from ml_data.experiments import mlflow_tracking as T  # noqa: E402
+pytestmark = pytest.mark.mlflow_server  # gated in conftest.py: extra installed + V6_MLFLOW_SERVER_TESTS=1
 
 
 def _free_port() -> int:

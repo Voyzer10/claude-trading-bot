@@ -19,7 +19,6 @@ CLI (``python -m ml_data.experiments.mlflow_tracking``): ``doctor``, ``serve``, 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import numbers
@@ -55,9 +54,15 @@ _EXPERIMENT_RE = re.compile(r"^V6_[A-Za-z0-9_]{1,120}$")
 RUN_PURPOSE_RESEARCH = "research"
 RUN_PURPOSE_SMOKE = "integration_smoke_test"
 SMOKE_DATASET_TYPE = "synthetic_smoke_only"
+# historical scanner/execution simulations (no model is trained; results are not model results)
+_SIMULATION_PURPOSE_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*_execution_simulation$")
+SIMULATION_REQUIRED_TAGS = {"model_training": "false", "result_validity": "SIMULATION_RESULT_NOT_MODEL_RESULT",
+                            "experiment_type": "HistoricalScannerSimulation"}
 REQUIRED_PARENT_TAGS = ("project", "phase", "experiment_type", "model_type", "dataset_id", "validation_type",
                         "run_purpose")
 TAG_STATUS = "tracking_status"
+LINEAGE_PARAM = "lineage.contract_version"
+LINEAGE_ARTIFACT = "lineage/run_lineage.json"
 STATUS_RUNNING, STATUS_COMPLETE, STATUS_FAILED = "RUNNING", "COMPLETE", "FAILED"
 
 # ---- metric vocabulary (names only; this module never computes values)
@@ -247,8 +252,15 @@ def validate_parent_tags(tags: Mapping[str, str]) -> None:
     elif purpose == RUN_PURPOSE_RESEARCH:
         if tags.get("dataset_type") == SMOKE_DATASET_TYPE:
             raise TrackingConfigError("a research run cannot use the synthetic smoke dataset")
+    elif _SIMULATION_PURPOSE_RE.match(purpose):
+        bad = {k: tags.get(k) for k, v in SIMULATION_REQUIRED_TAGS.items() if tags.get(k) != v}
+        if bad:
+            raise TrackingConfigError(f"execution-simulation runs must carry {SIMULATION_REQUIRED_TAGS}; got {bad}")
+        if tags.get("dataset_type") in (None, "", SMOKE_DATASET_TYPE):
+            raise TrackingConfigError("an execution-simulation run needs a real historical dataset_type")
     else:
-        raise TrackingConfigError(f"run_purpose must be {RUN_PURPOSE_RESEARCH!r} or {RUN_PURPOSE_SMOKE!r}")
+        raise TrackingConfigError(f"run_purpose must be {RUN_PURPOSE_RESEARCH!r}, {RUN_PURPOSE_SMOKE!r} or "
+                                  "'<scope>_execution_simulation'")
 
 
 # =============================================================================================== mlflow access
@@ -334,8 +346,13 @@ class RunHandle:
 class ExperimentTracker:
     """Adapter around ``mlflow.tracking.MlflowClient`` (explicit tracking URI, no global fluent state)."""
 
-    def __init__(self, settings: TrackingSettings, *, required: bool = False, client: Any = None,
+    def __init__(self, settings: TrackingSettings, *, required: bool, client: Any = None,
                  health: Optional[Callable[..., Dict[str, Any]]] = None) -> None:
+        """``required`` has NO default on purpose: every caller states whether tracking is mandatory.
+        Official research/evaluation runs pass ``required=True`` (fail closed); only tests and diagnostics may pass
+        ``required=False`` (then, and only then, a disabled tracker is a deliberate no-op)."""
+        if not isinstance(required, bool):
+            raise TrackingConfigError("required must be an explicit bool")
         settings.validate()
         if required and not settings.enabled:
             raise TrackingConfigError("official research runs require tracking: set MLFLOW_ENABLED=true and start the "
@@ -347,8 +364,13 @@ class ExperimentTracker:
         self._experiment_id: Optional[str] = None
 
     @classmethod
-    def from_env(cls, *, required: bool = False) -> "ExperimentTracker":
+    def from_env(cls, *, required: bool) -> "ExperimentTracker":
         return cls(TrackingSettings.from_env(), required=required)
+
+    @classmethod
+    def official(cls, settings: Optional[TrackingSettings] = None) -> "ExperimentTracker":
+        """Tracker for an official research/evaluation run: tracking is mandatory and fails closed."""
+        return cls(settings or TrackingSettings.from_env(), required=True)
 
     @property
     def enabled(self) -> bool:
@@ -389,10 +411,16 @@ class ExperimentTracker:
     @contextmanager
     def parent_run(self, run_name: str, tags: Mapping[str, Any], *,
                    required_params: Sequence[str] = (), required_metrics: Sequence[str] = (),
-                   required_artifacts: Sequence[str] = ()) -> Iterator[RunHandle]:
+                   required_artifacts: Sequence[str] = (), require_lineage: Optional[bool] = None) -> Iterator[RunHandle]:
         """Parent run for one experiment configuration. On normal exit the run is verified complete, then tagged
-        COMPLETE and FINISHED; on any error it is tagged FAILED and the error propagates (wrapped if tracking failed)."""
+        COMPLETE and FINISHED; on any error it is tagged FAILED and the error propagates (wrapped if tracking failed).
+        ``require_lineage`` defaults to ``self.required``: an official run is incomplete without logged lineage."""
         validate_parent_tags({k: str(v) for k, v in tags.items()})
+        if require_lineage is None:
+            require_lineage = self.required
+        if require_lineage:
+            required_params = tuple(required_params) + (LINEAGE_PARAM,)
+            required_artifacts = tuple(required_artifacts) + (LINEAGE_ARTIFACT,)
         if not self.enabled:
             yield RunHandle(self, None, run_name)
             return
@@ -568,7 +596,7 @@ class ExperimentTracker:
         d = lineage.dataset
         self.set_tags(h, {"dataset_id": d.dataset_release_id, "dataset_manifest_sha256": d.dataset_manifest_sha256,
                           "git_head": lineage.environment.git_head, "git_dirty": str(lineage.environment.git_dirty)})
-        self.log_dict(h, lineage.as_dict(), "lineage/run_lineage.json")
+        self.log_dict(h, lineage.as_dict(), LINEAGE_ARTIFACT)
         if not h.active:
             return
 
@@ -763,10 +791,28 @@ def start_server_process(root: Path, port: int, log_file: Path) -> subprocess.Po
     lay = storage_layout(root)
     for k in ("artifacts", "logs", "reports"):
         lay[k].mkdir(parents=True, exist_ok=True)
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     fh = open(log_file, "ab")
     return subprocess.Popen([_venv_mlflow(), *server_args(root, port)], cwd=str(lay["root"]), stdout=fh,
-                            stderr=subprocess.STDOUT, env=_server_env(), creationflags=flags)
+                            stderr=subprocess.STDOUT, env=_server_env(), **_own_group())
+
+
+def _own_group() -> Dict[str, Any]:
+    """Popen kwargs giving the server its own process group (Windows) / session (POSIX), so stopping it reaches the
+    whole server tree (``mlflow server`` -> uvicorn workers) and nothing else."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    """POSIX: signal the server's own process group (its pgid == its pid, from start_new_session)."""
+    try:
+        if os.getpgid(proc.pid) == proc.pid:
+            os.killpg(proc.pid, sig)
+            return
+    except (ProcessLookupError, PermissionError):
+        return
+    os.kill(proc.pid, sig)
 
 
 def _descendant_pids(pid: int) -> List[int]:
@@ -804,15 +850,32 @@ def stop_server_process(proc: subprocess.Popen, timeout_s: float = 30.0, port: O
 
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             else:
-                proc.terminate()
+                import signal
+
+                _signal_group(proc, signal.SIGTERM)
             proc.wait(timeout=timeout_s)
         except Exception:  # noqa: BLE001
             mode = "forced"
             if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
             else:
-                proc.kill()
+                import signal
+
+                _signal_group(proc, signal.SIGKILL)
             proc.wait(timeout=timeout_s)
+    if os.name != "nt":  # the group may outlive its leader (uvicorn workers): wait for the port, then force the group
+        deadline = time.time() + timeout_s
+        while time.time() < deadline and port is not None and port_in_use(port):
+            time.sleep(0.5)
+        if port is not None and port_in_use(port):
+            import signal
+
+            mode = "forced"
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            time.sleep(1.0)
     deadline = time.time() + timeout_s
     while time.time() < deadline and (any(_pid_alive(k) for k in kids) or (port is not None and port_in_use(port))):
         time.sleep(0.5)
@@ -860,9 +923,8 @@ def serve(root: Path, port: int) -> int:
     print(f"[mlflow] UI       : {uri}   (Ctrl+C to stop)")
     with open(log, "ab") as fh:
         # Own process group: Ctrl+C reaches only this launcher, which then stops the server tree gracefully.
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         proc = subprocess.Popen(args, cwd=str(lay["root"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                env=_server_env(), creationflags=flags)
+                                env=_server_env(), **_own_group())
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
@@ -889,7 +951,7 @@ def _smoke_fixture(dir_: Path) -> Tuple[Path, Dict[str, Any]]:
 
 def run_smoke(tracker: ExperimentTracker, work_dir: Path) -> Dict[str, Any]:
     """Steps 2-14 of the smoke contract against a running server. Returns ids and verification results."""
-    from .lineage import CodeEnvironment, DatasetIdentity, ExecutionIdentity, capture_code_environment, config_sha256
+    from .lineage import DatasetIdentity, ExecutionIdentity, capture_code_environment, config_sha256
 
     work_dir.mkdir(parents=True, exist_ok=True)
     fx_path, fx = _smoke_fixture(work_dir)
@@ -1047,7 +1109,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out["autolog"] = {f: autolog_compatibility(f) for f in AUTOLOG_FRAMEWORKS}
         print(json.dumps(out, indent=2, default=str))
         return 0 if out["health"].get("ok") else 1
-    t = ExperimentTracker(s)
+    t = ExperimentTracker(s, required=False)  # read-only diagnostic: verifies an existing run, starts none
     print(json.dumps(t.verify_run(a.run_id), indent=2, default=str))
     return 0
 

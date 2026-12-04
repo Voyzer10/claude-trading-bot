@@ -232,3 +232,32 @@ def dataset_identity_from_release(release_dir: Path, *, start_date: str, end_dat
                            corporate_action_mode=corporate_action_mode,
                            calendar_eligibility_version=calendar_eligibility_version,
                            dataset_manifest_path=man_p.resolve().as_posix())
+
+
+def verify_lineage(lineage: RunLineage, *, require_manifest_file: bool, repo_root: Path = REPO_ROOT) -> RunLineage:
+    """Full verification before an official run starts (fail closed):
+    1. the contract validates;
+    2. the dataset manifest file exists and its SHA-256 equals ``dataset_manifest_sha256`` (required when
+       ``require_manifest_file``; checked whenever a path is given);
+    3. the environment record describes THIS checkout (git HEAD and working-tree fingerprint recomputed now) and the
+       dependency-lock fingerprint of THIS interpreter."""
+    lineage.validate()
+    d = lineage.dataset
+    if d.dataset_manifest_path is None:
+        if require_manifest_file:
+            raise LineageError("official runs need dataset_manifest_path to verify the dataset manifest hash")
+    else:
+        p = Path(d.dataset_manifest_path)
+        if not p.is_file():
+            raise LineageError(f"dataset manifest {p} does not exist")
+        got = sha256_file(p)
+        if got != d.dataset_manifest_sha256:
+            raise LineageError(f"dataset manifest {p.name} sha256 {got} != lineage {d.dataset_manifest_sha256}")
+    head, fp, dirty = code_fingerprint(repo_root)
+    env = lineage.environment
+    if (env.git_head, env.code_fingerprint, env.git_dirty) != (head, fp, dirty):
+        raise LineageError("lineage environment does not describe the current checkout (git HEAD / working tree "
+                           "changed since capture_code_environment)")
+    if env.dependency_lock_sha256 != dependency_lock_fingerprint(repo_root):
+        raise LineageError("lineage dependency_lock_sha256 does not match the running interpreter's installed set")
+    return lineage
