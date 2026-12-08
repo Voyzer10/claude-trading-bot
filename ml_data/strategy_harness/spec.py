@@ -180,7 +180,7 @@ class CostAssumption:
 
 @dataclass(frozen=True)
 class DataRequirements:
-    timeframe: str                       # canonical, e.g. 5m
+    timeframe: str                       # canonical, e.g. 5m (1h: see the session-flat grid limit in run.py, R2-04)
     adjustment: str                      # raw / split / ...
     min_history_bars: int
     max_missing_bar_fraction: Decimal    # per series, vs the verified calendar; above it the run fails closed

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..us.config import NY_TZ
 from .spec import DEVELOPMENT_CUTOFF_UTC
@@ -213,11 +213,13 @@ def _init_snapshot(s: "BarSnapshot", chunks: Tuple[Tuple[HarnessBar, ...], ...],
     object.__setattr__(s, "_n", len(chunks) * SNAPSHOT_CHUNK + len(tail))
 
 
-def session_bounds_lookup(series: "BarSeries") -> Callable[[date], Tuple[datetime, datetime]]:
-    """A session-bounds function for causal views (R1-06): a plain function over a read-only copy of the series'
-    calendar session bounds (known in advance; not market data). Unlike the bound method ``series.session_bounds`` it
-    holds no reference to the ``BarSeries`` or its bars."""
-    table = MappingProxyType(dict(series._sessions))
+def session_bounds_lookup(series: "BarSeries", session_date: Optional[date] = None) -> Callable[[date], Tuple[datetime, datetime]]:
+    """A session-bounds function for causal views (R1-06): a plain function over a read-only copy of calendar session
+    bounds (known in advance; not market data). Unlike the bound method ``series.session_bounds`` it holds no
+    reference to the ``BarSeries`` or its bars. With ``session_date`` (what views use, R2-03) the table holds only that
+    session, so a view cannot learn which later sessions the series covers; other dates raise KeyError."""
+    src = series._sessions
+    table = MappingProxyType(dict(src) if session_date is None else {session_date: src[session_date]})
 
     def session_bounds(d: date) -> Tuple[datetime, datetime]:
         return table[d]
@@ -308,11 +310,13 @@ class CausalBarView:
     """Read-only view of one symbol's bars up to and including the decision bar; access beyond it raises.
 
     The view holds an immutable ``BarSnapshot`` (M-02) of the bars visible when it was created, the decision index
-    and a plain session-bounds function over a read-only copy of the calendar's session bounds (known in advance, not
-    market data; ``session_bounds_lookup``); no ``BarSeries`` reference, direct or via a bound method (R1-06). Inside
+    and a plain session-bounds function over a read-only copy of the calendar bounds of the decision session only
+    (``session_bounds_lookup``; R1-06, R2-03); no ``BarSeries`` reference, direct or via a bound method. Inside
     ``run_frozen_hypothesis`` the snapshot contains only bars that started at or before the global decision timestamp,
-    so neither private-attribute access nor a view retained across calls can reach a later bar (F-01), and a retained
-    view never changes. Attribute assignment raises. ``CausalBarView(series, index)`` remains available for direct
+    so no attribute of the view (private ones included) and no view retained across calls can reach a later bar (F-01),
+    and a retained view never changes. Out of scope: in-process introspection that bypasses Python's object model
+    (stack frames via ``sys._getframe``, ``gc`` referrer walks, ``object.__setattr__``); a strategy is trusted not to
+    use it (R2-03). Attribute assignment raises. ``CausalBarView(series, index)`` remains available for direct
     use; it snapshots ``series.bars[:index + 1]``.
     """
 
@@ -321,7 +325,8 @@ class CausalBarView:
     def __init__(self, series: BarSeries, index: int) -> None:
         if not 0 <= index < len(series):
             raise IndexError("decision index out of range")
-        self.__init(BarSnapshot.of(series.bars[: index + 1]), index, series.symbol, session_bounds_lookup(series))
+        self.__init(BarSnapshot.of(series.bars[: index + 1]), index, series.symbol,
+                    session_bounds_lookup(series, series.bars[index].session_date))
 
     def __init(self, snap: BarSnapshot, index: int, symbol: str, sessions: Callable[[date], Tuple[datetime, datetime]]) -> None:
         object.__setattr__(self, "_CausalBarView__bars", snap)

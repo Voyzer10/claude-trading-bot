@@ -3,7 +3,10 @@
 Flow (fail closed at every step):
 1. frozen spec verified and registered; strategy id/version must match;
 2. input series checked: identity, timeframe/adjustment, exchange, universe membership, provenance (quality status,
-   synthetic flag), completeness vs the verified calendar, evaluation window and the sealed 2026+ partition;
+   synthetic flag), completeness vs the verified calendar, evaluation window and the sealed 2026+ partition; bars on
+   the session-open grid; and, for every session with bars, the session-flat bound must be a bar close (R1-05). This
+   refuses e.g. 1h bars with a flat after 15:30 ET (6.5 h sessions), and any 1h series containing an early-close
+   (13:00 ET) session unless the flat is 12:30 ET or earlier: a documented usability limit of the 1h timeframe;
 3. time-major processing (F-01): for each global bar-start timestamp T (ascending), every symbol's bar starting at
    T is first made visible, then the strategy is asked for candidates (single-symbol: one deep copy per symbol;
    cross-sectional: one ``DecisionBatch`` per T). Nothing that starts after T is reachable by any strategy object;
@@ -31,7 +34,7 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
@@ -169,7 +172,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                          "cost_model_version": COST_MODEL_VERSION, "execution_model": EXECUTION_MODEL_ID,
                          "strategy": [strategy.strategy_id, strategy.version]}))
     by_symbol = {s.symbol: s for s in series}
-    sessions_of = {s.symbol: session_bounds_lookup(s) for s in series}   # R1-06: no BarSeries reference in views
+    view_sessions: Dict[Tuple[str, Any], Any] = {}   # R1-06 / R2-03: per (symbol, session) lookup, current session only
 
     # 3+4. time-major generation and decision-time admission (F-01, F-02, F-03)
     step = TIMEFRAME_STEP[spec.data.timeframe]
@@ -194,13 +197,14 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
 
     def view_of(sym: str) -> CausalBarView:   # M-02: an immutable snapshot of what is visible now
         snap = visible[sym].snapshot()
-        return CausalBarView._over_visible(sym, snap, len(snap) - 1, sessions_of[sym])
+        sd = snap[len(snap) - 1].session_date
+        fn = view_sessions.get((sym, sd))
+        if fn is None:
+            fn = view_sessions[(sym, sd)] = session_bounds_lookup(by_symbol[sym], sd)
+        return CausalBarView._over_visible(sym, snap, len(snap) - 1, fn)
 
     def finish(rec: Dict[str, Any], state: str, reason: str, **kw: Any) -> None:
-        if rec["candidate_id"] in final:
-            raise HarnessRunError(f"decision record {rec['candidate_id']} already has a terminal state")
-        rec.update(terminal_state=state, reason_code=reason, reason_text=REASON_TEXT.get(reason, reason), **kw)
-        final[rec["candidate_id"]] = _freeze_record(rec)
+        finish_record(final, rec, state, reason, **kw)
 
     for T in timestamps:
         in_batch = []
@@ -219,8 +223,9 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                 c = owners[sym].on_bar(views[sym], spec)
                 if c is None:
                     continue
-                if not isinstance(c, Candidate) or c.symbol != sym or c.signal_bar_start_utc != T:
-                    raise HarnessRunError(f"{sym}: candidate must be a Candidate for the current decision bar")
+                if not isinstance(c, Candidate) or c.symbol != sym or not _is_decision_bar_utc(c.signal_bar_start_utc, T):
+                    raise HarnessRunError(f"{sym}: candidate must be a Candidate for the current decision bar, with "
+                                          f"signal_bar_start_utc in UTC (R2-01)")
                 cands.append((sym, views[sym].index, c))
         elif views:
             batches += 1
@@ -230,8 +235,9 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                 raise HarnessRunError("on_batch must return a list or tuple of Candidates")
             seen_syms = set()
             for c in res:
-                if not isinstance(c, Candidate) or c.symbol not in views or c.signal_bar_start_utc != T:
-                    raise HarnessRunError("cross-sectional candidate must be a Candidate for a symbol of the current batch")
+                if not isinstance(c, Candidate) or c.symbol not in views or not _is_decision_bar_utc(c.signal_bar_start_utc, T):
+                    raise HarnessRunError("cross-sectional candidate must be a Candidate for a symbol of the current batch, "
+                                          "with signal_bar_start_utc in UTC (R2-01)")
                 if c.symbol in seen_syms:
                     raise HarnessRunError(f"{c.symbol}: more than one candidate in one batch")
                 seen_syms.add(c.symbol)
@@ -239,7 +245,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         cands.sort(key=lambda e: tie_key(e[2]))   # frozen tie-break policy (F-09)
         emitted_n += len(cands)
         for pos, (sym, i, c) in enumerate(cands):
-            cid = "cand-" + _sha(_json([frozen.sha256, sym, c.signal_bar_start_utc.isoformat()]))[:24]
+            cid = "cand-" + _sha(_json([frozen.sha256, sym, T.isoformat()]))[:24]   # R2-01: from the decision bar T
             rec = {"candidate_id": cid, "candidate_sequence": len(records), "decision_batch_id": f"batch-{T.isoformat()}",
                    "tie_break_policy": spec.execution.tie_break_policy, "tie_break_position": pos,
                    "strategy_id": spec.strategy_id, "strategy_version": spec.version, "spec_sha256": frozen.sha256,
@@ -462,6 +468,23 @@ TERMINAL_STATES = ("REJECTED_BEFORE_EVALUATION_START", "REJECTED_BEFORE_SIMULATI
                    "ENTRY_UNRESOLVED", "UNRESOLVED_AFTER_ENTRY")
 _OUTCOME_STATUS = {"CLOSED": "TRADE", "CANCELLED_BEFORE_ENTRY": "EXCLUDED", "ENTRY_UNRESOLVED": "INCOMPLETE",
                    "UNRESOLVED_AFTER_ENTRY": "INCOMPLETE"}
+
+
+def _is_decision_bar_utc(t: Any, T: datetime) -> bool:
+    """R2-01: the candidate's signal time must be the decision bar's start, expressed in UTC (offset zero), so the
+    record, the candidate id and the outcome all carry the same canonical timestamp."""
+    return isinstance(t, datetime) and t.tzinfo is not None and t.utcoffset() == timedelta(0) and t == T
+
+
+def finish_record(final: Dict[str, Any], rec: Dict[str, Any], state: str, reason: str, **kw: Any) -> None:
+    """Give a working decision record its terminal state and freeze it (F-11, R1-14). A record can be finished once;
+    a second attempt raises (R2-02)."""
+    if state not in TERMINAL_STATES:
+        raise HarnessRunError(f"unknown terminal state {state!r}")
+    if rec["candidate_id"] in final:
+        raise HarnessRunError(f"decision record {rec['candidate_id']} already has a terminal state")
+    rec.update(terminal_state=state, reason_code=reason, reason_text=REASON_TEXT.get(reason, reason), **kw)
+    final[rec["candidate_id"]] = _freeze_record(rec)
 
 
 def _freeze_record(rec: Dict[str, Any]) -> MappingProxyType:
