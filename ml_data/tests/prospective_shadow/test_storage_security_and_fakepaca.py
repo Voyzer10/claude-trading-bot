@@ -419,7 +419,12 @@ def test_v314_fakepaca_isolation_never_weakens_iex_or_writes_prospective(tmp_pat
         ShadowRuntimeConfig(feed=FEED_IEX, ws_url=IEX_WS_URL, symbols=ALLOWED_PILOT_SYMBOLS, live_ingestion_enabled=True)
 
     repo_ps = pathlib.Path(__file__).resolve().parents[3] / "local_market_data" / "prospective_shadow_v1"
-    assert (repo_ps / "daily_checksums.jsonl").stat().st_size == 2
-    assert json.loads((repo_ps / "MANIFEST_TEMPLATE.json").read_text(encoding="utf-8"))["status"] == "INACTIVE_TEMPLATE_ONLY"
+    # local_market_data/ is git-ignored: the inactive template exists only in a local workspace, not in a clean
+    # checkout (CI). Where it exists it must be untouched; where it does not, nothing may have created it.
+    if (repo_ps / "MANIFEST_TEMPLATE.json").exists():
+        assert (repo_ps / "daily_checksums.jsonl").stat().st_size == 2
+        assert json.loads((repo_ps / "MANIFEST_TEMPLATE.json").read_text(encoding="utf-8"))["status"] == "INACTIVE_TEMPLATE_ONLY"
+    else:
+        assert not repo_ps.exists()
     assert not (repo_ps / "bars_test_5m").exists()
     assert not (repo_ps / "bars_iex_5m").exists()
