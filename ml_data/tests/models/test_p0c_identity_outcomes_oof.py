@@ -119,8 +119,13 @@ def _candle(
 
 def _persist_verified_multi_instrument(tmp_path: Path) -> tuple[str, List[CanonicalCandle], List[CanonicalCandle], List[CanonicalCandle]]:
     cal = USEquityCalendarAdapter(calendar_id="XNAS")
-    req_s = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
-    req_e = datetime(2024, 1, 2, 20, 30, tzinfo=UTC)  # 6 hours = 72 regular bars
+    session_starts = (
+        datetime(2024, 1, 2, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 3, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 4, 14, 30, tzinfo=UTC),
+    )
+    req_s = session_starts[0]
+    req_e = session_starts[-1] + timedelta(hours=6, minutes=30)  # 3 regular 6.5h days = 234 bars per symbol
     raw_arch = RawProviderArchive(str(tmp_path / "raw"))
     can_root = str(tmp_path / "can")
     res_root = str(tmp_path / "res")
@@ -132,7 +137,12 @@ def _persist_verified_multi_instrument(tmp_path: Path) -> tuple[str, List[Canoni
         iid = PointInTimeSecurityMaster.build_instrument_id(
             exchange_mic="XNAS", security_type=SecurityType.COMMON_STOCK, primary_symbol=sym
         )
-        raw_bars = _raw_bars_wave(sym, req_s, 72, base_px=bpx, amp=amp)
+        raw_bars: List[Dict[str, Any]] = []
+        cur_px = bpx
+        for d_s in session_starts:
+            day_bars = _raw_bars_wave(sym, d_s, 78, base_px=cur_px, amp=amp)
+            cur_px = float(day_bars[-1]["c"])
+            raw_bars.extend(day_bars)
         _, q_rep, can_man, _ = persist_three_layer_datasets(
             raw_archive=raw_arch,
             canonical_root=can_root,
@@ -247,7 +257,7 @@ def test_p0c_event_based_barrier_outcomes_never_use_net_return_sign() -> None:
 def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Path) -> None:
     """Simultaneous AAPL+MSFT + multi-horizon (1, 3) + validated DatasetValidationArtifact E2E verification."""
     art_path, bars_5m, bars_15m, bars_1h = _persist_verified_multi_instrument(tmp_path)
-    t0 = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
+    holdout_start = datetime(2024, 1, 4, 19, 0, tzinfo=UTC)
 
     cp = CostProfile(profile_id="us_eq", version="1.0.0", fee_bps=D("1.0"), slippage_bps=D("0.5"), spread_half_bps=D("0.5"))
     lcfg = LabelConfig(
@@ -269,7 +279,7 @@ def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Pat
     vcfg = ValidationProtocolConfig(
         protocol_version=VALIDATION_PROTOCOL_VERSION,
         split_strategy=SplitStrategy.WALK_FORWARD_EXPANDING,
-        train_window=timedelta(hours=2),
+        train_window=timedelta(hours=18),
         val_window=timedelta(minutes=45),
         test_window=timedelta(minutes=45),
         step_size=timedelta(minutes=45),
@@ -278,7 +288,7 @@ def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Pat
         min_val_samples=4,
         min_test_samples=4,
         min_trades_for_eval=1,
-        final_holdout_start_utc=t0 + timedelta(hours=4, minutes=30),
+        final_holdout_start_utc=holdout_start,
     )
     thresholds = ModelAcceptanceThresholds(
         min_precision=D("0.5"), min_recall=D("0.5"), min_f1=D("0.5"),
@@ -322,6 +332,7 @@ def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Pat
         dataset_id="multi_p0c_pilot",
         run_id="multi-p0c-run",
         output_dir=str(tmp_path / "ml_multi"),
+        holdout_ledger_path=str(tmp_path / "test_p0c_holdout_ledger.sqlite3"),
         validation_artifact=art_path,
     )
     assert rep.diagnostic_mode is False
@@ -333,8 +344,18 @@ def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Pat
     assert rep.outcome_labeling_mode == "TRIPLE_BARRIER_EVENT_BASED"
     assert rep.oof_fusion_samples_count > 0
 
-    # Verify BOTH AAPL and MSFT samples were preserved without timestamp collision (144 snapshots total)
-    assert rep.feature_count == 144
+    # Verify BOTH AAPL and MSFT valid post-warmup samples were preserved without collision & warm-up rows excluded
+    valid_snaps = build_point_in_time_features(
+        bars_5m,
+        candles_15m=bars_15m,
+        candles_1h=bars_1h,
+        validation_artifact=art_path,
+        require_warmup_valid=True,
+        require_all_features_valid=True,
+    )
+    assert rep.feature_count == len(valid_snaps)
+    assert 0 < rep.feature_count < len(bars_5m)
+    assert len({s.instrument_id for s in valid_snaps}) == 2
     # OOS binding must cover ALL test samples for BOTH instruments x BOTH horizons!
     assert rep.fusion_metrics.sample_binding_report is not None
     assert rep.fusion_metrics.sample_binding_report.passed is True
@@ -355,28 +376,41 @@ def test_p0c_purged_oof_stacking_zero_in_sample_leakage() -> None:
     iid = PointInTimeSecurityMaster.build_instrument_id(
         exchange_mic="XNAS", security_type=SecurityType.COMMON_STOCK, primary_symbol="AAPL"
     )
-    t0 = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
     bars: List[CanonicalCandle] = []
     px = 100.0
-    for i in range(40):
-        step = 0.50 if i % 4 < 2 else -0.45
-        op = px
-        cl = px + step
-        hi = max(op, cl) + 0.04
-        lo = min(op, cl) - 0.04
-        bars.append(
-            _candle(
-                iid,
-                t0 + timedelta(minutes=5 * i),
-                f"{op:.2f}",
-                f"{hi:.2f}",
-                f"{lo:.2f}",
-                f"{cl:.2f}",
+    idx = 0
+    for d_s in (
+        datetime(2024, 1, 2, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 3, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 4, 14, 30, tzinfo=UTC),
+    ):
+        for j in range(78):
+            step = 0.50 if idx % 4 < 2 else -0.45
+            op = px
+            cl = px + step
+            hi = max(op, cl) + 0.04
+            lo = min(op, cl) - 0.04
+            bars.append(
+                _candle(
+                    iid,
+                    d_s + timedelta(minutes=5 * j),
+                    f"{op:.2f}",
+                    f"{hi:.2f}",
+                    f"{lo:.2f}",
+                    f"{cl:.2f}",
+                )
             )
-        )
-        px = cl
+            px = cl
+            idx += 1
 
-    snaps = build_point_in_time_features(bars, unsafe_diagnostic_bypass=True)
+    snaps = build_point_in_time_features(
+        bars,
+        candles_15m=resample_candles(bars, "15m", partial_policy="MARK"),
+        candles_1h=resample_candles(bars, "1h", partial_policy="MARK"),
+        unsafe_diagnostic_bypass=True,
+        require_warmup_valid=True,
+        require_all_features_valid=True,
+    )
     snap_by_key = {s.sample_key(): s for s in snaps}
 
     cp = CostProfile(profile_id="us_eq", version="1.0.0", fee_bps=D("1.0"), slippage_bps=D("0.5"), spread_half_bps=D("0.5"))

@@ -63,11 +63,11 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
         cost_profile=cp,
         cost_profile_sha256=compute_cost_profile_sha256(cp),
     )
-    holdout_start = t0 + timedelta(hours=4, minutes=30)
+    holdout_start = datetime(2024, 1, 4, 19, 0, tzinfo=UTC)
     vcfg = ValidationProtocolConfig(
         protocol_version=VALIDATION_PROTOCOL_VERSION,
         split_strategy=SplitStrategy.WALK_FORWARD_EXPANDING,
-        train_window=timedelta(hours=2),
+        train_window=timedelta(hours=18),
         val_window=timedelta(minutes=45),
         test_window=timedelta(minutes=45),
         step_size=timedelta(minutes=45),
@@ -156,12 +156,27 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
 
     # Strictly post-holdout live/post-evaluation stream works cleanly & writes online_update_ledger.jsonl
     iid_aapl = sorted({c.instrument_id for c in dev_plus_holdout_5m})[0]
-    post_t0 = datetime(2024, 1, 3, 14, 30, tzinfo=UTC)  # strictly next trading day > holdout
-    post_bars = [
-        _candle(iid_aapl, post_t0 + timedelta(minutes=5 * i), f"{160 + i * 0.4:.2f}", f"{160 + i * 0.4 + 0.5:.2f}", f"{160 + i * 0.4 - 0.1:.2f}", f"{160 + i * 0.4 + 0.35:.2f}")
-        for i in range(8)
-    ]
-    post_snaps = build_point_in_time_features(post_bars, unsafe_diagnostic_bypass=True)
+    post_bars: List[CanonicalCandle] = []
+    idx_post = 0
+    for d_post in (
+        datetime(2024, 1, 5, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 8, 14, 30, tzinfo=UTC),
+        datetime(2024, 1, 9, 14, 30, tzinfo=UTC),
+    ):
+        for j in range(78):
+            px_p = 160.0 + idx_post * 0.15
+            post_bars.append(
+                _candle(iid_aapl, d_post + timedelta(minutes=5 * j), f"{px_p:.2f}", f"{px_p + 0.5:.2f}", f"{px_p - 0.1:.2f}", f"{px_p + 0.35:.2f}")
+            )
+            idx_post += 1
+    post_snaps = build_point_in_time_features(
+        post_bars,
+        candles_15m=resample_candles(post_bars, "15m", partial_policy="MARK"),
+        candles_1h=resample_candles(post_bars, "1h", partial_policy="MARK"),
+        unsafe_diagnostic_bypass=True,
+        require_warmup_valid=True,
+        require_all_features_valid=True,
+    )[-12:]
     post_snap_ts = {s.as_of_utc for s in post_snaps}
     post_labels = [
         cbl.record

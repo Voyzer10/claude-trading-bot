@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Dict, List, Mapping, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from .spec import FoldProtocol
 
@@ -56,6 +56,24 @@ def _ts(o: Mapping[str, Any], k: str) -> datetime:
 def assign(outcomes: Sequence[Mapping[str, Any]], windows: Sequence[FoldWindow], p: FoldProtocol) -> Dict[str, Any]:
     """Per fold: candidate ids per role (purged by label availability, as the builder does) plus leakage checks.
     ``outcomes`` are all DEVELOPMENT outcome records (any state); label-time rules apply to executed ones."""
+    prev_w: Optional[FoldWindow] = None
+    for w in windows:
+        if not (w.train_start < w.train_end <= w.val_start < w.val_end <= w.test_start < w.test_end):
+            raise ValueError(f"Malformed fold window bounds on fold {w.fold_index}")
+        if (w.val_start - w.train_end) < p.embargo or (w.test_start - w.val_end) < p.embargo:
+            raise ValueError(f"Fold window {w.fold_index} embargo smaller than protocol embargo {p.embargo}")
+        if w.test_end > p.final_holdout_start_utc:
+            raise ValueError(
+                f"Fold {w.fold_index} test_end {w.test_end.isoformat()} overlaps final_holdout_start_utc "
+                f"{p.final_holdout_start_utc.isoformat()}"
+            )
+        if prev_w is not None and w.test_start < prev_w.test_end:
+            raise ValueError(
+                f"Overlapping OOS test windows: fold {w.fold_index} test_start {w.test_start.isoformat()} "
+                f"< fold {prev_w.fold_index} test_end {prev_w.test_end.isoformat()}"
+            )
+        prev_w = w
+
     folds = []
     for w in windows:
         roles: Dict[str, List[str]] = {"train": [], "val": [], "test": []}
@@ -63,6 +81,8 @@ def assign(outcomes: Sequence[Mapping[str, Any]], windows: Sequence[FoldWindow],
         embargoed = 0
         for o in outcomes:
             d = _ts(o, "decision_ts_utc")
+            if d >= p.final_holdout_start_utc:
+                continue
             avail = _ts(o, "label_available_ts_utc") if o.get("label_available_ts_utc") else d
             if w.train_start <= d < w.train_end:
                 role, limit = "train", w.val_start
@@ -82,17 +102,49 @@ def assign(outcomes: Sequence[Mapping[str, Any]], windows: Sequence[FoldWindow],
     return {"folds": folds}
 
 
-def check_no_leakage(fold: Mapping[str, Any], by_id: Mapping[str, Mapping[str, Any]], embargo: timedelta) -> List[str]:
-    """Every train/val label is available before the next partition starts; partitions are time-ordered."""
+def check_no_leakage(
+    fold: Mapping[str, Any],
+    by_id: Mapping[str, Mapping[str, Any]],
+    embargo: timedelta,
+    *,
+    final_holdout_start_utc: Optional[datetime] = None,
+) -> List[str]:
+    """Every train/val/test label respects chronological bounds, embargo, and final holdout isolation."""
+    holdout_start = final_holdout_start_utc if final_holdout_start_utc is not None else FoldProtocol().final_holdout_start_utc
     w = fold["window"]
-    probs = []
-    for role, nxt in (("train", "val_start"), ("val", "test_start")):
-        lim = datetime.fromisoformat(w[nxt])
+    probs: List[str] = []
+
+    tr_s = datetime.fromisoformat(w["train_start"])
+    tr_e = datetime.fromisoformat(w["train_end"])
+    va_s = datetime.fromisoformat(w["val_start"])
+    va_e = datetime.fromisoformat(w["val_end"])
+    te_s = datetime.fromisoformat(w["test_start"])
+    te_e = datetime.fromisoformat(w["test_end"])
+
+    if not (tr_s < tr_e <= va_s < va_e <= te_s < te_e):
+        probs.append("malformed fold window ordering")
+    if (va_s - tr_e) < embargo:
+        probs.append("train/val window embargo violated")
+    if (te_s - va_e) < embargo:
+        probs.append("val/test window embargo violated")
+    if te_e > holdout_start:
+        probs.append(f"fold test_end {w['test_end']} overlaps final_holdout_start_utc {holdout_start.isoformat()}")
+
+    role_limits = (
+        ("train", "val_start", va_s, tr_s, tr_e),
+        ("val", "test_start", te_s, va_s, va_e),
+        ("test", "final_holdout_start_utc", holdout_start, te_s, te_e),
+    )
+    for role, nxt_label, lim, lo_b, hi_b in role_limits:
         for cid in fold["roles"][role]:
             o = by_id[cid]
+            d_dt = datetime.fromisoformat(o["decision_ts_utc"])
+            if not (lo_b <= d_dt < hi_b):
+                probs.append(f"{cid} {role} decision_ts {o['decision_ts_utc']} outside [{lo_b.isoformat()}, {hi_b.isoformat()})")
             avail = o.get("label_available_ts_utc") or o["decision_ts_utc"]
             if datetime.fromisoformat(avail) >= lim:
-                probs.append(f"{cid} {role} label available {avail} >= {nxt} {w[nxt]}")
+                probs.append(f"{cid} {role} label available {avail} >= {nxt_label} {lim.isoformat()}")
+
     tr = [datetime.fromisoformat(by_id[c]["decision_ts_utc"]) for c in fold["roles"]["train"]]
     va = [datetime.fromisoformat(by_id[c]["decision_ts_utc"]) for c in fold["roles"]["val"]]
     te = [datetime.fromisoformat(by_id[c]["decision_ts_utc"]) for c in fold["roles"]["test"]]

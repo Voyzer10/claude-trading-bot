@@ -7,7 +7,13 @@ import os
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path as _Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+# Canonical repository-level single-use SQLite ledger path (Docs: PHASE0_DECISION_REGISTER §5.6 / §8.9 & mlflow_tracking ROOT)
+CANONICAL_HOLDOUT_LEDGER_PATH: _Path = (
+    _Path(__file__).resolve().parents[2] / "local_market_data" / "holdout_evaluation_ledger.sqlite3"
+)
 
 from ..charts.hashing import sha256_of_payload
 from ..features.builder import FeatureSnapshot, build_point_in_time_features
@@ -27,6 +33,8 @@ from ..research.labels_contract import (
     generate_contract_bound_labels,
 )
 from ..research.validation import (
+    HOLDOUT_POLICY_ACCESSIBLE,
+    HOLDOUT_POLICY_SEALED_COUNT_ONLY,
     AcceptanceDecision,
     HoldoutEvaluationLedger,
     LeakageAuditReport,
@@ -55,6 +63,7 @@ from .components import (
     OutcomeModel,
     RegimeModel,
     VisionModel,
+    validate_and_extract_feature_vector,
 )
 
 _EVENT_OUTCOME_TO_CLASS: Dict[str, int] = {
@@ -98,6 +107,9 @@ class EndToEndMLReport:
     scanner_v6_benchmark_kind: str = SCANNER_V6_BENCHMARK_KIND
     vision_model_status: str = VisionModel.INTEGRATION_STATUS
     regime_labeling_method: str = RegimeModel.LABELING_KIND
+    holdout_policy: str = HOLDOUT_POLICY_ACCESSIBLE
+    sealed_holdout_count: Optional[int] = None
+    plan_sha256: str = ""
 
 
 def _sample_snap_key(r: LabelRecord) -> Tuple[str, datetime]:
@@ -275,11 +287,12 @@ def _eval_rule_benchmark(
     for fold in plan.folds:
         for r in fold.test_records:
             snap = snap_by_key[_sample_snap_key(r)]
+            validate_and_extract_feature_vector(snap)
             pred_dir, probs = rule_fn(snap)
             pred_prob = probs[0] if pred_dir == 1 else (probs[1] if pred_dir == -1 else probs[2])
             reg = RegimeModel.derive_regime_label(snap)
             reg_lbl = ("TREND", "RANGE", "HIGH_VOL", "ILLIQUID")[reg]
-            net_r = r.net_return / risk_unit
+            net_r = Decimal("0") if pred_dir == 0 else (r.net_return / risk_unit)
             samples.append(
                 PredictionOutcomeSample(
                     predicted_direction=pred_dir,
@@ -355,7 +368,8 @@ def _run_end_to_end_ml_research_pipeline_core(
     readiness_reports_by_instrument: Optional[Mapping[str, TrainingReadinessReport]] = None,
     unsafe_diagnostic_mode: bool = False,
     target_horizon_bars: Optional[int] = None,
-    evaluate_final_holdout: bool = True,
+    evaluate_final_holdout: Optional[bool] = None,
+    sealed_holdout_count: Optional[int] = None,
     holdout_ledger_path: Optional[str] = None,
     post_evaluation_stream: Sequence[LabelRecord] = (),
     post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),
@@ -371,6 +385,40 @@ def _run_end_to_end_ml_research_pipeline_core(
         )
 
     ordered_5m = sorted(candles_5m, key=lambda c: (c.timestamp_start_utc, c.instrument_id))
+
+    is_sealed_holdout = protocol_config.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY
+    if is_sealed_holdout:
+        if evaluate_final_holdout is True:
+            raise ValidationProtocolError(
+                "Final holdout evaluation is forbidden when holdout_policy == 'SEALED_COUNT_ONLY'"
+            )
+        if (
+            sealed_holdout_count is None
+            or isinstance(sealed_holdout_count, bool)
+            or not isinstance(sealed_holdout_count, int)
+            or sealed_holdout_count < 0
+        ):
+            raise ValidationProtocolError(
+                "SEALED_COUNT_ONLY requires an explicit non-negative integer sealed_holdout_count"
+            )
+        for src_name, src_bars in (("candles_5m", ordered_5m), ("candles_15m", candles_15m), ("candles_1h", candles_1h)):
+            for c in src_bars:
+                if (
+                    c.timestamp_end_utc >= protocol_config.final_holdout_start_utc
+                    or c.timestamp_start_utc >= protocol_config.final_holdout_start_utc
+                ):
+                    raise ValidationProtocolError(
+                        f"SEALED_COUNT_ONLY forbids passing or accessing {src_name} bars at/after "
+                        f"final_holdout_start_utc ({protocol_config.final_holdout_start_utc.isoformat()})"
+                    )
+        effective_eval_holdout = False
+    else:
+        if sealed_holdout_count is not None:
+            raise ValidationProtocolError(
+                "sealed_holdout_count may only be provided when holdout_policy == 'SEALED_COUNT_ONLY'"
+            )
+        effective_eval_holdout = True if evaluate_final_holdout is None else bool(evaluate_final_holdout)
+
     verified_art: Optional[DatasetValidationArtifact] = None
 
     if unsafe_diagnostic_mode:
@@ -380,6 +428,8 @@ def _run_end_to_end_ml_research_pipeline_core(
             candles_1h=candles_1h,
             unsafe_diagnostic_bypass=True,
             source_dataset_id=dataset_id,
+            require_warmup_valid=True,
+            require_all_features_valid=True,
         )
     else:
         if validation_artifact is not None:
@@ -411,6 +461,8 @@ def _run_end_to_end_ml_research_pipeline_core(
                         validation_artifact=verified_art,
                         require_validated_gate=True,
                         source_dataset_id=dataset_id,
+                        require_warmup_valid=True,
+                        require_all_features_valid=True,
                     )
                 )
             snapshots = tuple(sorted(all_snaps, key=lambda s: (s.decision_timestamp_utc, s.instrument_id)))
@@ -428,10 +480,18 @@ def _run_end_to_end_ml_research_pipeline_core(
                 validation_artifact=verified_art,
                 require_validated_gate=True,
                 source_dataset_id=dataset_id,
+                require_warmup_valid=True,
+                require_all_features_valid=True,
             )
+
+    if not snapshots:
+        raise ValidationProtocolError(
+            "Zero valid warmed-up FeatureSnapshots remain after feature-mask and warm-up filtering"
+        )
 
     snap_by_key: Dict[Tuple[str, datetime], FeatureSnapshot] = {}
     for s in snapshots:
+        validate_and_extract_feature_vector(s)
         k = s.sample_key()
         if k in snap_by_key:
             raise ValidationProtocolError(f"Duplicate FeatureSnapshot identity key detected: {k}")
@@ -456,7 +516,7 @@ def _run_end_to_end_ml_research_pipeline_core(
         snap = snap_by_key.get(sk)
         if snap is None:
             continue
-        if snap.instrument_id != r.instrument_id or snap.as_of_utc > r.decision_ts_utc:
+        if snap.instrument_id != r.instrument_id or snap.as_of_utc > r.decision_ts_utc or snap.as_of_utc > r.feature_cutoff_utc:
             raise ValidationProtocolError(
                 f"Snapshot/label identity or PIT mismatch for {_sample_full_key(r)}"
             )
@@ -467,7 +527,7 @@ def _run_end_to_end_ml_research_pipeline_core(
         valid_labels.append(r)
 
     valid_labels.sort(key=lambda r: (r.decision_ts_utc, r.instrument_id, r.horizon_bars))
-    plan = build_walk_forward_folds(valid_labels, protocol_config)
+    plan = build_walk_forward_folds(valid_labels, protocol_config, sealed_holdout_count=sealed_holdout_count)
     if _wf_hooks is not None:
         _wf_hooks.on_plan(plan, protocol_config)
     horizons_present = tuple(sorted({r.horizon_bars for r in valid_labels}))
@@ -554,7 +614,7 @@ def _run_end_to_end_ml_research_pipeline_core(
                     triple = (probs_obj.long, probs_obj.short, probs_obj.no_trade)
                     best_i = max(range(3), key=lambda idx: triple[idx])
                     p_dir = (1, -1, 0)[best_i]
-                    net_r = r.net_return / risk_unit
+                    net_r = Decimal("0") if p_dir == 0 else (r.net_return / risk_unit)
                     sample = PredictionOutcomeSample(
                         predicted_direction=p_dir,
                         actual_direction=r.direction,
@@ -646,7 +706,7 @@ def _run_end_to_end_ml_research_pipeline_core(
         }
         if calibrate_on_validation and h_val:
             dir_to_idx = {1: 0, -1: 1, 0: 2}
-            val_X_num = [[float(v) for v in snap_by_key[_sample_snap_key(r)].values] for r in h_val]
+            val_X_num = [validate_and_extract_feature_vector(snap_by_key[_sample_snap_key(r)]) for r in h_val]
             val_y_dir = [dir_to_idx[int(r.direction)] for r in h_val]
             cal_num_core, cal_num_res = fit_temperature_scaling(
                 h_num.core,
@@ -661,7 +721,7 @@ def _run_end_to_end_ml_research_pipeline_core(
             # Outcome calibration on non-ambiguous validation barrier outcomes
             non_amb_val = [r for r in h_val if r.event_outcome in _EVENT_OUTCOME_TO_CLASS]
             if non_amb_val:
-                v_out_X = [[float(v) for v in snap_by_key[_sample_snap_key(r)].values] for r in non_amb_val]
+                v_out_X = [validate_and_extract_feature_vector(snap_by_key[_sample_snap_key(r)]) for r in non_amb_val]
                 v_out_y = [_EVENT_OUTCOME_TO_CLASS[str(r.event_outcome)] for r in non_amb_val]
                 cal_out_core, cal_out_res = fit_temperature_scaling(
                     h_out.core,
@@ -796,7 +856,11 @@ def _run_end_to_end_ml_research_pipeline_core(
     holdout_evaluated = False
     holdout_metrics: Optional[ValidationMetrics] = None
     holdout_decision: Optional[AcceptanceDecision] = None
-    if evaluate_final_holdout:
+    if effective_eval_holdout:
+        if is_sealed_holdout:
+            raise ValidationProtocolError(
+                "Final holdout evaluation is forbidden when holdout_policy == 'SEALED_COUNT_ONLY'"
+            )
         holdout_samples: List[PredictionOutcomeSample] = []
         for r in plan.final_holdout_records:
             h_models = last_models_by_h.get(r.horizon_bars)
@@ -829,7 +893,7 @@ def _run_end_to_end_ml_research_pipeline_core(
                     predicted_direction=p_dir,
                     actual_direction=r.direction,
                     predicted_prob=triple[best_i],
-                    net_r=r.net_return / risk_unit,
+                    net_r=Decimal("0") if p_dir == 0 else (r.net_return / risk_unit),
                     regime=r_out.regime_label,
                     fold_index=-1,
                     event_ts_utc=r.label_available_ts_utc,
@@ -843,11 +907,19 @@ def _run_end_to_end_ml_research_pipeline_core(
                     risk_unit_return=risk_unit,
                 )
             )
-        from pathlib import Path as _Path
-
         holdout_bind = bind_holdout_samples_to_plan(holdout_samples, plan)
         holdout_metrics = compute_validation_metrics(holdout_samples, binding_report=holdout_bind)
-        ledger_p = _Path(holdout_ledger_path) if holdout_ledger_path else (_Path(output_dir) / "holdout_evaluation_ledger.sqlite3")
+        if holdout_ledger_path is None or not str(holdout_ledger_path).strip():
+            raise ValidationProtocolError(
+                "Final holdout evaluation requires an explicit persistent holdout_ledger_path "
+                "(per-output_dir fallback disabled; pass CANONICAL_HOLDOUT_LEDGER_PATH for canonical evaluation "
+                "or an explicit isolated tmp_path ledger for synthetic tests)"
+            )
+        ledger_p = _Path(holdout_ledger_path)
+        if unsafe_diagnostic_mode and ledger_p.resolve() == CANONICAL_HOLDOUT_LEDGER_PATH.resolve():
+            raise ValidationProtocolError(
+                "unsafe_diagnostic_mode cannot write to CANONICAL_HOLDOUT_LEDGER_PATH"
+            )
         holdout_decision = HoldoutEvaluationLedger(ledger_p).evaluate_once(
             plan=plan,
             holdout_samples=holdout_samples,
@@ -874,6 +946,7 @@ def _run_end_to_end_ml_research_pipeline_core(
     if post_evaluation_stream:
         post_snap_map = dict(snap_by_key)
         for s in post_evaluation_snapshots:
+            validate_and_extract_feature_vector(s)
             post_snap_map[s.sample_key()] = s
         stream_primary = [r for r in post_evaluation_stream if r.horizon_bars == primary_h]
         if not stream_primary:
@@ -1014,6 +1087,9 @@ def _run_end_to_end_ml_research_pipeline_core(
             for h, h_arts in artifacts_by_horizon.items()
         },
         "holdout_evaluated": holdout_evaluated,
+        "holdout_policy": plan.holdout_policy,
+        "sealed_holdout_count": plan.sealed_holdout_count,
+        "plan_sha256": plan.plan_sha256,
         "holdout_excluded_count": holdout_excluded_count,
         "holdout_decision": (
             {
@@ -1094,6 +1170,9 @@ def _run_end_to_end_ml_research_pipeline_core(
         scanner_v6_benchmark_kind=SCANNER_V6_BENCHMARK_KIND,
         vision_model_status=VisionModel.INTEGRATION_STATUS,
         regime_labeling_method=RegimeModel.LABELING_KIND,
+        holdout_policy=plan.holdout_policy,
+        sealed_holdout_count=plan.sealed_holdout_count,
+        plan_sha256=plan.plan_sha256,
     )
 
 
@@ -1118,7 +1197,8 @@ def run_end_to_end_ml_research_pipeline(
     readiness_reports_by_instrument: Optional[Mapping[str, TrainingReadinessReport]] = None,
     unsafe_diagnostic_mode: bool = False,
     target_horizon_bars: Optional[int] = None,
-    evaluate_final_holdout: bool = True,
+    evaluate_final_holdout: Optional[bool] = None,
+    sealed_holdout_count: Optional[int] = None,
     holdout_ledger_path: Optional[str] = None,
     post_evaluation_stream: Sequence[LabelRecord] = (),
     post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),

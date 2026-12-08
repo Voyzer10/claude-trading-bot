@@ -255,7 +255,14 @@ def test_p1h_calibration_honesty_proxy_benchmark_and_provenance(tmp_path: Path) 
     """Uncalibrated saves record UNCALIBRATED, genuine temperature scaling calibrates on val, and proxy/prototype statuses are explicit."""
     art_path, bars_5m, bars_15m, bars_1h = _persist_verified_multi_instrument(tmp_path)
     t0 = datetime(2024, 1, 2, 14, 30, tzinfo=UTC)
-    snaps = build_point_in_time_features(bars_5m[:24], unsafe_diagnostic_bypass=True)
+    snaps = build_point_in_time_features(
+        bars_5m,
+        candles_15m=bars_15m,
+        candles_1h=bars_1h,
+        unsafe_diagnostic_bypass=True,
+        require_warmup_valid=True,
+        require_all_features_valid=True,
+    )[-24:]
     dirs = [1 if i % 3 == 0 else (-1 if i % 3 == 1 else 0) for i in range(len(snaps))]
     num_m = NumericalModel.fit(snaps, dirs)
 
@@ -311,10 +318,10 @@ def test_p1h_calibration_honesty_proxy_benchmark_and_provenance(tmp_path: Path) 
     )
     vcfg = ValidationProtocolConfig(
         protocol_version=VALIDATION_PROTOCOL_VERSION, split_strategy=SplitStrategy.WALK_FORWARD_EXPANDING,
-        train_window=timedelta(hours=2), val_window=timedelta(minutes=45), test_window=timedelta(minutes=45),
+        train_window=timedelta(hours=18), val_window=timedelta(minutes=45), test_window=timedelta(minutes=45),
         step_size=timedelta(minutes=45), embargo_delta=timedelta(minutes=10),
         min_train_samples=16, min_val_samples=4, min_test_samples=4, min_trades_for_eval=1,
-        final_holdout_start_utc=t0 + timedelta(hours=4, minutes=30),
+        final_holdout_start_utc=datetime(2024, 1, 4, 19, 0, tzinfo=UTC),
     )
     thresholds = ModelAcceptanceThresholds(
         min_precision=D("0.5"), min_recall=D("0.5"), min_f1=D("0.5"),
@@ -331,7 +338,9 @@ def test_p1h_calibration_honesty_proxy_benchmark_and_provenance(tmp_path: Path) 
         candles_5m=bars_5m, candles_15m=bars_15m, candles_1h=bars_1h,
         label_config=lcfg, execution_contract=contract, protocol_config=vcfg,
         thresholds=thresholds, policy_artifact=policy_art, dataset_id="multi_p0c_pilot",
-        run_id="p1h-run", output_dir=str(tmp_path / "p1h_out"), validation_artifact=art_path,
+        run_id="p1h-run", output_dir=str(tmp_path / "p1h_out"),
+        holdout_ledger_path=str(tmp_path / "test_p1h_holdout_ledger.sqlite3"),
+        validation_artifact=art_path,
     )
     assert rep.calibration_status == "CALIBRATED_TEMPERATURE_SCALING"
     assert rep.scanner_v6_benchmark_kind == SCANNER_V6_BENCHMARK_KIND
