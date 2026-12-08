@@ -58,8 +58,21 @@ def _authorize(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contract, **over
 
 
 # ------------------------------------------------------------------ repository state
-def test_no_gate2c_authorisation_exists_in_real_governance_root() -> None:
-    assert G.find_gate2c_owner_authorizations() == []
+V3_10_RECORD = ("owner_resolution_v3_10_gate2c_d1_exploratory", "H5_GATE2C_D1_EXPLORATORY_OWNER_APPROVAL.json")
+V3_10_RECORD_SHA256 = "9defc1c17811826ac08d7b6cbabb5c5493804db6bd52b6617a4d7c4e03e412c0"
+
+
+def test_only_the_v3_10_d1_authorisation_exists_in_real_governance_root() -> None:
+    """Owner approved v3_10 (Gate 2C D1, 2026-12-08). The governance tree is git-ignored, so CI sees none."""
+    hits = G.find_gate2c_owner_authorizations()
+    if not hits:
+        return
+    assert len(hits) == 1
+    p = Path(hits[0])
+    assert (p.parent.name, p.name) == V3_10_RECORD
+    auth = G.load_gate2c_owner_authorization(p, G.default_gate2c_execution_contract())
+    assert auth.record_sha256 == V3_10_RECORD_SHA256
+    assert auth.resolution_id == "H5-GATE2C-D1-EXPLORATORY-AUTH-V1"
 
 
 def test_unauthorised_orchestrator_refuses_execution() -> None:

@@ -12,8 +12,8 @@ day. This module is that caller-side contract:
 * :meth:`Gate2COrchestrator.build_candidate_call_kwargs` forces ``use_verified_session_book=True``,
   ``expected_session_intervals_utc=None`` and ``session_calendar_verified=True`` and refuses any caller override.
 * :meth:`Gate2COrchestrator.evaluate_candidate` additionally refuses to run without a verified append-only owner
-  authorisation record bound to the exact contract hash. **No such record exists** (latest owner resolution is
-  v3_9, which explicitly excludes Gate 2C), so in this repository state Gate 2C cannot execute.
+  authorisation record bound to the exact contract hash. The only such record is owner_resolution_v3_10
+  (H5-GATE2C-D1-EXPLORATORY-AUTH-V1, 2026-12-08): one bounded exploratory D1 run; Gate 2D stays unauthorised.
 
 Zero loaders, scanners, persistence, CLI entrypoints or historical runs live here.
 """
