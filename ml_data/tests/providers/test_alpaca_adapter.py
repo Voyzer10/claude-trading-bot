@@ -15,12 +15,14 @@ from ml_data.providers import (
     EntitlementStatus,
     HistoricalBarsProvider,
     HoldoutAccessError,
+    LatencyMode,
     LicenceError,
     PaginationIncompleteError,
     ProviderPolicyError,
     RateLimitedError,
     SecurityMetadataProvider,
     StorageRights,
+    Support,
 )
 from ml_data.providers.alpaca_adapter import (
     ALPACA_ADAPTER_VERSION,
@@ -85,6 +87,22 @@ def test_descriptor_declares_only_implemented_capabilities():
         with pytest.raises(CapabilityUnavailableError):
             d.capability(k)
     assert alpaca_basic_descriptor(storage_confirmation_ref="OWNER-O2-TEST").licence.storage_rights is StorageRights.PERMITTED
+    assert bars.point_in_time is Support.UNKNOWN and bars.delisted_coverage is Support.UNKNOWN
+    assert bars.latency_mode is LatencyMode.HISTORICAL_ONLY and bars.known_limitations
+    assert d.capability(DataKind.SECURITY_METADATA).point_in_time is Support.NOT_SUPPORTED
+
+
+def test_descriptor_feeds_and_timeframes_are_configurable_subsets_only():
+    d = alpaca_basic_descriptor(feeds=("iex",), timeframes=("5m",))
+    assert d.capability(DataKind.BARS).feeds == ("iex",) and d.capability(DataKind.BARS).timeframes == ("5m",)
+    for bad in (dict(feeds=("delayed_sip",)), dict(timeframes=("1d",)), dict(feeds=())):
+        with pytest.raises(ProviderPolicyError):
+            alpaca_basic_descriptor(**bad)
+    a = AlpacaBarsAdapter(_hist(BarsTransport()), descriptor=d, now_fn=lambda: NOW)
+    with pytest.raises(CapabilityUnavailableError):
+        a.fetch_bars(_req(feed="sip"))
+    assert alpaca_basic_descriptor(entitlement_confirmation_ref="A1-PROBE-TEST").capability(DataKind.BARS).entitlement \
+        is EntitlementStatus.CONFIRMED
 
 
 def test_adapter_requires_injected_instances():
@@ -117,6 +135,8 @@ def test_fetch_bars_maps_to_contract_half_open():
     sent = tr.calls[0][2]
     assert sent["timeframe"] == "5Min" and sent["feed"] == "iex" and sent["adjustment"] == "raw"
     assert a.fetch_bars(_req()).content_sha256() == res.content_sha256()
+    assert res.descriptor_sha256 == a.descriptor.sha256 and res.adapter_version == ALPACA_ADAPTER_VERSION
+    assert all(b.start_utc.tzinfo is not None and b.start_utc.utcoffset() == timedelta(0) for b in aapl)
 
 
 def test_policy_refusals_happen_before_any_request():

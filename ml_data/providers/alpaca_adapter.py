@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .contracts import (
     CANONICAL_TIMEFRAMES,
@@ -27,6 +27,7 @@ from .contracts import (
     DataKind,
     EntitlementError,
     EntitlementStatus,
+    LatencyMode,
     LicenceTerms,
     MalformedResponseError,
     PaginationIncompleteError,
@@ -39,6 +40,7 @@ from .contracts import (
     RequestValidationError,
     SecurityRecord,
     StorageRights,
+    Support,
     TransientProviderError,
 )
 from .policy import authorize_bars_request, require_persistent_storage, require_free_provider
@@ -52,9 +54,28 @@ _TF_TO_ALPACA = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "1h": "1Hour"}
 _ADJ_TO_ALPACA = {"raw": "raw", "split": "split", "dividend": "dividend", "all": "all"}
 
 
-def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None) -> ProviderDescriptor:
-    """Descriptor for Alpaca's free Basic plan. Storage is PERMITTED only with an explicit owner confirmation ref."""
+IMPLEMENTED_TIMEFRAMES = ("1m", "5m", "15m", "1h")
+IMPLEMENTED_FEEDS = ("sip", "iex")
+IMPLEMENTED_ADJUSTMENTS = ("raw", "split", "dividend", "all")
+
+
+def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
+                            feeds: Sequence[str] = IMPLEMENTED_FEEDS,
+                            timeframes: Sequence[str] = IMPLEMENTED_TIMEFRAMES,
+                            entitlement_confirmation_ref: Optional[str] = None) -> ProviderDescriptor:
+    """Descriptor for Alpaca's free Basic plan.
+
+    * feeds/timeframes are configurable but only as subsets of what the wrapped client implements;
+    * storage is PERMITTED only with an explicit owner confirmation ref (O-2), otherwise NOT_CONFIRMED;
+    * entitlement is CONFIRMED only with a ref to an authorised account probe (A1), otherwise ASSUMED_FROM_PUBLIC_DOCS;
+    * point-in-time and delisted coverage stay UNKNOWN until measured.
+    """
+    bad_f = [f for f in feeds if f not in IMPLEMENTED_FEEDS]
+    bad_t = [t for t in timeframes if t not in IMPLEMENTED_TIMEFRAMES]
+    if bad_f or bad_t or not feeds or not timeframes:
+        raise ProviderPolicyError(f"unsupported Alpaca feeds {bad_f} / timeframes {bad_t} (or empty selection)")
     storage = StorageRights.PERMITTED if storage_confirmation_ref else StorageRights.NOT_CONFIRMED
+    ent = EntitlementStatus.CONFIRMED if entitlement_confirmation_ref else EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS
     return ProviderDescriptor(
         provider_id=ALPACA_PROVIDER_ID,
         adapter_version=ALPACA_ADAPTER_VERSION,
@@ -64,14 +85,26 @@ def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None) -
         capabilities=(
             CapabilityDeclaration(
                 kind=DataKind.BARS, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(minutes=15),
-                entitlement=EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS, source=ALPACA_DOCS,
-                timeframes=("1m", "5m", "15m", "1h"), feeds=("sip", "iex"), adjustments=("raw", "split", "dividend", "all"),
-                notes="Basic plan: 'Historical data timeframe: Since 2016'; latest 15 minutes restricted; 200 calls/min. "
-                      "Delisted-symbol coverage unmeasured (step A1)."),
+                entitlement=ent, source=ALPACA_DOCS, timeframes=tuple(timeframes), feeds=tuple(feeds),
+                adjustments=IMPLEMENTED_ADJUSTMENTS, exchanges=("US_CONSOLIDATED",),
+                latency_mode=LatencyMode.HISTORICAL_ONLY,
+                pagination="next_page_token; max 10000 points/page; repeated token or page cap -> incomplete (fail closed)",
+                point_in_time=Support.UNKNOWN, delisted_coverage=Support.UNKNOWN,
+                known_limitations=(
+                    "Basic plan history 'Since 2016' (public docs, not account-verified)",
+                    "latest 15 minutes restricted on Basic",
+                    "iex feed is a single venue: volume not comparable with SIP",
+                    "delisted-symbol coverage unmeasured",
+                    "entitlement assumed from public docs until an authorised account probe (A1)",
+                ),
+                notes="Rate limit 200 calls/min on Basic (public docs, 2026-12-08)."),
             CapabilityDeclaration(
                 kind=DataKind.SECURITY_METADATA, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(0),
-                entitlement=EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS, source="https://docs.alpaca.markets/reference/get-v2-assets",
-                notes="Current snapshot only (active + inactive); NOT point-in-time listing history."),
+                entitlement=ent, source="https://docs.alpaca.markets/reference/get-v2-assets",
+                latency_mode=LatencyMode.REALTIME, pagination="single response (no pagination)",
+                point_in_time=Support.NOT_SUPPORTED, delisted_coverage=Support.UNKNOWN,
+                known_limitations=("current snapshot only; not a point-in-time listing history",),
+                notes="active + inactive asset lists, held in memory"),
         ),
         licence=LicenceTerms(
             storage_rights=storage, redistribution_allowed=False, terms_source="Owner's Alpaca account agreement (not readable here)",
@@ -162,7 +195,8 @@ class AlpacaBarsAdapter:
         notes = (f"unexpected symbols in response ignored: {unexpected}",) if unexpected else ()
         return BarsResult(provider_id=ALPACA_PROVIDER_ID, request=request, bars_by_symbol=out,
                           pages_fetched=res.pages_fetched, pagination_complete=True,
-                          duplicates_dropped=res.duplicates_dropped, out_of_range_dropped=oor, notes=notes)
+                          duplicates_dropped=res.duplicates_dropped, out_of_range_dropped=oor, notes=notes,
+                          descriptor_sha256=self._d.sha256, adapter_version=self._d.adapter_version)
 
 
 class AlpacaSecurityMetadataAdapter:

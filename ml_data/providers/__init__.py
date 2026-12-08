@@ -11,6 +11,8 @@ from .contracts import (
     BarsResult,
     CapabilityDeclaration,
     CapabilityUnavailableError,
+    CorporateAction,
+    CorporateActionsProvider,
     DataKind,
     EntitlementError,
     EntitlementStatus,
@@ -19,8 +21,11 @@ from .contracts import (
     HistoricalQuotesProvider,
     HistoricalTradesProvider,
     HoldoutAccessError,
+    LatencyMode,
     LicenceError,
     LicenceTerms,
+    ListingEvent,
+    ListingHistoryProvider,
     MalformedResponseError,
     PaginationIncompleteError,
     PermanentProviderError,
@@ -36,18 +41,19 @@ from .contracts import (
     SecurityMetadataProvider,
     SecurityRecord,
     StorageRights,
+    Support,
     TransientProviderError,
 )
-from .policy import DEVELOPMENT_CUTOFF_UTC, authorize_bars_request, require_persistent_storage, storage_permitted
+from .policy import DEVELOPMENT_CUTOFF_UTC, authorize_bars_request, authorize_date_range, require_persistent_storage, storage_permitted
 from .symbols import normalize_symbol, to_provider_symbol
 
 __all__ = [
     "BarsRequest", "BarsResult", "CANONICAL_ADJUSTMENTS", "CANONICAL_TIMEFRAMES", "CapabilityDeclaration",
-    "CapabilityUnavailableError", "DEVELOPMENT_CUTOFF_UTC", "DataKind", "EntitlementError", "EntitlementStatus",
+    "CapabilityUnavailableError", "CorporateAction", "CorporateActionsProvider", "DEVELOPMENT_CUTOFF_UTC", "DataKind", "EntitlementError", "EntitlementStatus",
     "ErrorCategory", "HistoricalBarsProvider", "HistoricalQuotesProvider", "HistoricalTradesProvider", "HoldoutAccessError",
-    "LicenceError", "LicenceTerms", "MalformedResponseError", "PROVIDER_CONTRACT_VERSION", "PaginationIncompleteError",
+    "LatencyMode", "LicenceError", "LicenceTerms", "ListingEvent", "ListingHistoryProvider", "MalformedResponseError", "PROVIDER_CONTRACT_VERSION", "PaginationIncompleteError",
     "PermanentProviderError", "ProviderBar", "ProviderDescriptor", "ProviderError", "ProviderPolicyError", "RateLimitedError",
     "RateLimitPolicy", "ReferenceDataProvider", "ReferenceDataset", "RequestValidationError", "SecurityMetadataProvider",
-    "SecurityRecord", "StorageRights", "TransientProviderError", "authorize_bars_request", "normalize_symbol",
+    "SecurityRecord", "StorageRights", "Support", "TransientProviderError", "authorize_bars_request", "authorize_date_range", "normalize_symbol",
     "require_persistent_storage", "storage_permitted", "to_provider_symbol",
 ]

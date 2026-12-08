@@ -1,7 +1,8 @@
 """Offline tests for the B1 provider-independent contracts, policy, transport, resumable fetcher and fakes."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -10,6 +11,8 @@ from ml_data.providers import (
     BarsRequest,
     CapabilityDeclaration,
     CapabilityUnavailableError,
+    CorporateAction,
+    CorporateActionsProvider,
     DataKind,
     EntitlementError,
     EntitlementStatus,
@@ -18,6 +21,8 @@ from ml_data.providers import (
     HoldoutAccessError,
     LicenceError,
     LicenceTerms,
+    ListingEvent,
+    ListingHistoryProvider,
     MalformedResponseError,
     PaginationIncompleteError,
     ProviderBar,
@@ -29,13 +34,15 @@ from ml_data.providers import (
     StorageRights,
     TransientProviderError,
     authorize_bars_request,
+    authorize_date_range,
     normalize_symbol,
     require_persistent_storage,
     storage_permitted,
     to_provider_symbol,
 )
 from ml_data.providers.contracts import require_protocol
-from ml_data.providers.fake import FakeBarsProvider, FakeSecurityMetadataProvider, fake_descriptor
+from ml_data.providers.fake import FakeBarsProvider, FakeReferenceProvider, FakeSecurityMetadataProvider, fake_descriptor
+from ml_data.providers.sec_config import SEC_USER_AGENT_ENV_VAR, SecClientConfig, validate_sec_user_agent
 from ml_data.providers.resumable import InMemoryCheckpointBackend, ResumableBarsFetcher
 from ml_data.providers.transport import (
     RateLimiter,
@@ -144,7 +151,7 @@ def test_authorize_happy_path():
 
 
 @pytest.mark.parametrize("kw,exc", [
-    (dict(timeframe="15m"), CapabilityUnavailableError),
+    (dict(timeframe="1d"), CapabilityUnavailableError),
     (dict(feed="sip"), CapabilityUnavailableError),
     (dict(adjustment="split"), CapabilityUnavailableError),
     (dict(start=datetime(2015, 12, 31, 14, 30, tzinfo=UTC), end=datetime(2015, 12, 31, 21, 0, tzinfo=UTC)), CapabilityUnavailableError),
@@ -307,7 +314,125 @@ def test_resumable_authorizes_whole_range_before_any_chunk():
     assert prov.calls == 0
 
 
-def test_capability_declaration_requires_coverage_metadata():
-    with pytest.raises(Exception):
-        CapabilityDeclaration(kind=DataKind.BARS, coverage_start=None, coverage_end_lag=timedelta(0),  # type: ignore[arg-type]
+def test_unknown_coverage_is_explicit_and_fails_closed():
+    d = fake_descriptor(coverage_start=None)
+    cap = d.capability(DataKind.BARS)
+    assert cap.to_dict()["coverage_start"] == "UNKNOWN"
+    with pytest.raises(CapabilityUnavailableError):
+        authorize_bars_request(d, req(), now_utc=NOW)
+
+
+def test_capability_metadata_defaults_to_unknown():
+    cap = CapabilityDeclaration(kind=DataKind.BARS, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(0),
+                                entitlement=EntitlementStatus.UNKNOWN, source="x")
+    dct = cap.to_dict()
+    assert dct["latency_mode"] == "UNKNOWN" and dct["point_in_time"] == "UNKNOWN" and dct["delisted_coverage"] == "UNKNOWN"
+    assert dct["pagination"] == "UNKNOWN"
+    with pytest.raises(ProviderPolicyError):
+        CapabilityDeclaration(kind=DataKind.BARS, coverage_start=datetime(2016, 1, 1), coverage_end_lag=timedelta(0),  # type: ignore[arg-type]
                               entitlement=EntitlementStatus.CONFIRMED, source="x")
+    with pytest.raises(ProviderPolicyError):
+        CapabilityDeclaration(kind=DataKind.BARS, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(0),
+                              entitlement=EntitlementStatus.CONFIRMED, source=" ")
+    with pytest.raises(ProviderPolicyError):
+        CapabilityDeclaration(kind=DataKind.BARS, coverage_start=date(2016, 1, 1), coverage_end=date(2015, 1, 1),
+                              coverage_end_lag=timedelta(0), entitlement=EntitlementStatus.CONFIRMED, source="x")
+
+
+def test_declared_coverage_end_is_enforced():
+    base = fake_descriptor()
+    bars = replace(base.capability(DataKind.BARS), coverage_end=date(2024, 3, 4))
+    d = replace(base, capabilities=(bars,) + tuple(c for c in base.capabilities if c.kind is not DataKind.BARS))
+    with pytest.raises(CapabilityUnavailableError):
+        authorize_bars_request(d, req(), now_utc=NOW)
+
+
+# ---------------------------------------------------------------- fake pagination / no-trade / timeframes
+def test_fake_pagination_matches_unpaged_and_counts_pages():
+    whole = FakeBarsProvider().fetch_bars(req())
+    paged_p = FakeBarsProvider(page_size=50)
+    paged = paged_p.fetch_bars(req())
+    assert paged.content_sha256() == whole.content_sha256()
+    assert paged.pages_fetched == 4 == paged_p.page_requests  # 156 bars / 50
+    with pytest.raises(PaginationIncompleteError):
+        FakeBarsProvider(page_size=50, max_pages=3).fetch_bars(req())
+
+
+def test_fake_no_trade_bars_are_flat_zero_volume():
+    t = datetime(2024, 3, 5, 15, 0, tzinfo=UTC)
+    r = FakeBarsProvider(no_trade=[("AAPL", t)]).fetch_bars(req())
+    b = next(x for x in r.bars_by_symbol["AAPL"] if x.start_utc == t)
+    prev = next(x for x in r.bars_by_symbol["AAPL"] if x.end_utc == t)
+    assert b.volume == 0 and b.open == b.high == b.low == b.close == prev.close
+
+
+def test_fake_multiple_timeframes_and_provenance():
+    p = FakeBarsProvider()
+    assert len(p.fetch_bars(req(timeframe="1h")).bars_by_symbol["AAPL"]) == 6  # no partial final hour
+    assert len(p.fetch_bars(req(timeframe="15m")).bars_by_symbol["AAPL"]) == 26
+    assert len(p.fetch_bars(req(timeframe="1m")).bars_by_symbol["AAPL"]) == 390
+    r = p.fetch_bars(req())
+    assert r.descriptor_sha256 == p.descriptor.sha256 and r.adapter_version == p.descriptor.adapter_version
+    with pytest.raises(CapabilityUnavailableError):
+        FakeBarsProvider(descriptor=fake_descriptor(timeframes=("5m",))).fetch_bars(req(timeframe="1m"))
+
+
+# ---------------------------------------------------------------- listing history / corporate actions
+def _listing(**kw):
+    base = dict(symbol="NEWCO", exchange_mic="XNAS", event_type="LISTED", effective_date=date(2020, 5, 1),
+                previous_symbol=None, provider_id="fake", source_record_id="l1")
+    base.update(kw)
+    return ListingEvent(**base)
+
+
+def _action(**kw):
+    base = dict(symbol="AAPL", action_type="SPLIT", ex_date=date(2020, 8, 31), ratio=Decimal(4), cash_amount=None,
+                currency=None, provider_id="fake", source_record_id="c1")
+    base.update(kw)
+    return CorporateAction(**base)
+
+
+def test_listing_and_corporate_action_validation():
+    _listing()
+    _action()
+    _action(action_type="CASH_DIVIDEND", ratio=None, cash_amount=Decimal("0.24"), currency="USD")
+    for bad in (dict(event_type="IPO"), dict(event_type="SYMBOL_CHANGE"), dict(source_record_id="")):
+        with pytest.raises(RequestValidationError):
+            _listing(**bad)
+    for bad in (dict(ratio=None), dict(ratio=4.0), dict(action_type="CASH_DIVIDEND", ratio=None),
+                dict(action_type="BUYBACK")):
+        with pytest.raises((RequestValidationError, MalformedResponseError)):
+            _action(**bad)
+
+
+def test_fake_reference_provider_filters_and_fails_closed():
+    evts = [_listing(), _listing(symbol="OLDCO", event_type="DELISTED", effective_date=date(2019, 1, 2), source_record_id="l2")]
+    acts = [_action(), _action(symbol="MSFT", ex_date=date(2021, 1, 1), source_record_id="c2")]
+    p = FakeReferenceProvider(listings=evts, actions=acts)
+    assert isinstance(p, ListingHistoryProvider) and isinstance(p, CorporateActionsProvider)
+    assert [e.symbol for e in p.fetch_listing_history(start=date(2019, 1, 1), end=date(2025, 12, 31))] == ["OLDCO", "NEWCO"]
+    assert [a.symbol for a in p.fetch_corporate_actions(("AAPL",), start=date(2020, 1, 1), end=date(2021, 12, 31))] == ["AAPL"]
+    with pytest.raises(HoldoutAccessError):
+        p.fetch_listing_history(start=date(2025, 1, 1), end=date(2026, 1, 1))
+    with pytest.raises(CapabilityUnavailableError):
+        p.fetch_listing_history(start=date(2010, 1, 1), end=date(2012, 1, 1))  # before declared coverage
+    blind = FakeReferenceProvider(descriptor=fake_descriptor(entitlement=EntitlementStatus.UNKNOWN))
+    with pytest.raises(EntitlementError):
+        blind.fetch_corporate_actions(("AAPL",), start=date(2020, 1, 1), end=date(2020, 2, 1))
+    with pytest.raises(CapabilityUnavailableError):
+        authorize_date_range(fake_descriptor(), DataKind.REFERENCE, date(2020, 1, 1), date(2020, 2, 1), now_utc=NOW)
+
+
+# ---------------------------------------------------------------- SEC configuration contract (no requests)
+def test_sec_user_agent_config_is_validated_and_redacted():
+    ua = "ExampleResearch/1.0 someone@example.com"
+    cfg = SecClientConfig.from_mapping({SEC_USER_AGENT_ENV_VAR: ua})
+    assert cfg.user_agent == ua and cfg.max_requests_per_second == 10
+    assert "example.com" not in repr(cfg)
+    for bad in ("", "no-version someone@example.com", "App/1.0", "App/1.0 not-an-email"):
+        with pytest.raises(ProviderPolicyError):
+            validate_sec_user_agent(bad)
+    with pytest.raises(ProviderPolicyError):
+        SecClientConfig.from_mapping({})
+    with pytest.raises(ProviderPolicyError):
+        SecClientConfig(user_agent=ua, max_requests_per_second=11)

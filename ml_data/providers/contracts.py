@@ -18,7 +18,7 @@ from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 UTC = timezone.utc
-PROVIDER_CONTRACT_VERSION = "provider-contract-1.0.0"
+PROVIDER_CONTRACT_VERSION = "provider-contract-1.1.0"
 
 # Canonical provider-independent timeframes (adapters map these to their own spellings).
 CANONICAL_TIMEFRAMES: Dict[str, timedelta] = {
@@ -173,10 +173,27 @@ class LicenceTerms:
                 "owner_confirmation_ref": self.owner_confirmation_ref, "notes": self.notes}
 
 
+class Support(str, Enum):
+    """Tri-state support flag: anything not verified stays UNKNOWN (never assumed)."""
+    SUPPORTED = "SUPPORTED"
+    NOT_SUPPORTED = "NOT_SUPPORTED"
+    UNKNOWN = "UNKNOWN"
+
+
+class LatencyMode(str, Enum):
+    REALTIME = "REALTIME"
+    DELAYED = "DELAYED"
+    HISTORICAL_ONLY = "HISTORICAL_ONLY"
+    UNKNOWN = "UNKNOWN"
+
+
 @dataclass(frozen=True)
 class CapabilityDeclaration:
+    """What one provider declares for one DataKind. ``coverage_start=None`` means UNKNOWN and every request for
+    that kind is refused (fail closed); ``coverage_end=None`` means open-ended up to ``now - coverage_end_lag``."""
+
     kind: DataKind
-    coverage_start: date
+    coverage_start: Optional[date]
     coverage_end_lag: timedelta
     entitlement: EntitlementStatus
     source: str
@@ -184,16 +201,32 @@ class CapabilityDeclaration:
     feeds: Tuple[str, ...] = ()
     adjustments: Tuple[str, ...] = ()
     notes: str = ""
+    coverage_end: Optional[date] = None
+    exchanges: Tuple[str, ...] = ()
+    latency_mode: LatencyMode = LatencyMode.UNKNOWN
+    pagination: str = "UNKNOWN"
+    point_in_time: Support = Support.UNKNOWN
+    delisted_coverage: Support = Support.UNKNOWN
+    known_limitations: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, DataKind) or not isinstance(self.entitlement, EntitlementStatus):
             raise ProviderPolicyError("capability kind/entitlement must be enum members")
-        if not isinstance(self.coverage_start, date) or isinstance(self.coverage_start, datetime):
-            raise ProviderPolicyError("coverage_start must be a date (coverage metadata is mandatory)")
+        for n in ("coverage_start", "coverage_end"):
+            v = getattr(self, n)
+            if v is not None and (not isinstance(v, date) or isinstance(v, datetime)):
+                raise ProviderPolicyError(f"{n} must be a date or None (UNKNOWN)")
+        if self.coverage_start and self.coverage_end and self.coverage_end < self.coverage_start:
+            raise ProviderPolicyError("coverage_end before coverage_start")
         if not isinstance(self.coverage_end_lag, timedelta):
             raise ProviderPolicyError("coverage_end_lag must be a timedelta")
         if not isinstance(self.source, str) or not self.source.strip():
             raise ProviderPolicyError("capability source is required")
+        if not isinstance(self.latency_mode, LatencyMode) or not isinstance(self.point_in_time, Support) \
+                or not isinstance(self.delisted_coverage, Support):
+            raise ProviderPolicyError("latency_mode / point_in_time / delisted_coverage must be enum members")
+        if not isinstance(self.pagination, str) or not self.pagination.strip():
+            raise ProviderPolicyError("pagination behaviour must be described (or 'UNKNOWN')")
         unknown_tf = [t for t in self.timeframes if t not in CANONICAL_TIMEFRAMES]
         if unknown_tf:
             raise ProviderPolicyError(f"non-canonical timeframes {unknown_tf}")
@@ -204,10 +237,15 @@ class CapabilityDeclaration:
             raise ProviderPolicyError("coverage_end_lag must be >= 0")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"kind": self.kind.value, "coverage_start": self.coverage_start.isoformat(),
+        return {"kind": self.kind.value,
+                "coverage_start": self.coverage_start.isoformat() if self.coverage_start else "UNKNOWN",
+                "coverage_end": self.coverage_end.isoformat() if self.coverage_end else None,
                 "coverage_end_lag_s": int(self.coverage_end_lag.total_seconds()), "entitlement": self.entitlement.value,
                 "source": self.source, "timeframes": list(self.timeframes), "feeds": list(self.feeds),
-                "adjustments": list(self.adjustments), "notes": self.notes}
+                "adjustments": list(self.adjustments), "exchanges": list(self.exchanges),
+                "latency_mode": self.latency_mode.value, "pagination": self.pagination,
+                "point_in_time": self.point_in_time.value, "delisted_coverage": self.delisted_coverage.value,
+                "known_limitations": list(self.known_limitations), "notes": self.notes}
 
 
 @dataclass(frozen=True)
@@ -344,6 +382,8 @@ class BarsResult:
     duplicates_dropped: int = 0
     out_of_range_dropped: int = 0
     notes: Tuple[str, ...] = field(default_factory=tuple)
+    descriptor_sha256: str = ""          # provenance: which declared capabilities/licence produced this result
+    adapter_version: str = ""
 
     def content_sha256(self) -> str:
         rows = [[b.symbol, b.start_utc.isoformat(), str(b.open), str(b.high), str(b.low), str(b.close), str(b.volume)]
@@ -409,6 +449,67 @@ class ReferenceDataProvider(Protocol):
     def descriptor(self) -> ProviderDescriptor: ...
 
     def fetch_reference(self, dataset_id: str, *, as_of: date) -> "ReferenceDataset": ...
+
+
+@dataclass(frozen=True)
+class ListingEvent:
+    """One listing-history event (LISTED, DELISTED, SYMBOL_CHANGE, EXCHANGE_CHANGE)."""
+    symbol: str
+    exchange_mic: str
+    event_type: str
+    effective_date: date
+    previous_symbol: Optional[str]
+    provider_id: str
+    source_record_id: str
+
+    def __post_init__(self) -> None:
+        if self.event_type not in ("LISTED", "DELISTED", "SYMBOL_CHANGE", "EXCHANGE_CHANGE"):
+            raise RequestValidationError(f"unknown listing event_type {self.event_type!r}")
+        if self.event_type == "SYMBOL_CHANGE" and not self.previous_symbol:
+            raise RequestValidationError("SYMBOL_CHANGE requires previous_symbol")
+        if not isinstance(self.effective_date, date) or not self.source_record_id:
+            raise RequestValidationError("listing events need an effective_date and a source_record_id")
+
+
+@dataclass(frozen=True)
+class CorporateAction:
+    """One corporate action. Ratios and cash amounts are Decimal; which fields are required depends on the type."""
+    symbol: str
+    action_type: str            # SPLIT | CASH_DIVIDEND | STOCK_DIVIDEND | SPINOFF | MERGER | NAME_CHANGE
+    ex_date: date
+    ratio: Optional[Decimal]
+    cash_amount: Optional[Decimal]
+    currency: Optional[str]
+    provider_id: str
+    source_record_id: str
+
+    def __post_init__(self) -> None:
+        if self.action_type not in ("SPLIT", "CASH_DIVIDEND", "STOCK_DIVIDEND", "SPINOFF", "MERGER", "NAME_CHANGE"):
+            raise RequestValidationError(f"unknown action_type {self.action_type!r}")
+        require_decimal(self.ratio, "ratio", allow_none=True, non_negative=True)
+        require_decimal(self.cash_amount, "cash_amount", allow_none=True, non_negative=True)
+        if self.action_type in ("SPLIT", "STOCK_DIVIDEND") and (self.ratio is None or self.ratio <= 0):
+            raise RequestValidationError(f"{self.action_type} requires a positive Decimal ratio")
+        if self.action_type == "CASH_DIVIDEND" and (self.cash_amount is None or not self.currency):
+            raise RequestValidationError("CASH_DIVIDEND requires cash_amount and currency")
+        if not isinstance(self.ex_date, date) or not self.source_record_id:
+            raise RequestValidationError("corporate actions need an ex_date and a source_record_id")
+
+
+@runtime_checkable
+class ListingHistoryProvider(Protocol):
+    @property
+    def descriptor(self) -> ProviderDescriptor: ...
+
+    def fetch_listing_history(self, *, start: date, end: date) -> Tuple[ListingEvent, ...]: ...
+
+
+@runtime_checkable
+class CorporateActionsProvider(Protocol):
+    @property
+    def descriptor(self) -> ProviderDescriptor: ...
+
+    def fetch_corporate_actions(self, symbols: Tuple[str, ...], *, start: date, end: date) -> Tuple[CorporateAction, ...]: ...
 
 
 @dataclass(frozen=True)

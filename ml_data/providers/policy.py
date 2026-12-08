@@ -1,7 +1,7 @@
 """Fail-closed request and storage policy for provider adapters (free-first policy, holdout seal)."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 from .contracts import (
@@ -15,6 +15,7 @@ from .contracts import (
     LicenceError,
     ProviderDescriptor,
     ProviderPolicyError,
+    RequestValidationError,
     StorageRights,
     require_utc,
 )
@@ -43,15 +44,39 @@ def authorize_bars_request(descriptor: ProviderDescriptor, request: BarsRequest,
         raise CapabilityUnavailableError(f"feed {request.feed!r} not declared (declared {cap.feeds})")
     if request.adjustment not in cap.adjustments:
         raise CapabilityUnavailableError(f"adjustment {request.adjustment!r} not declared (declared {cap.adjustments})")
+    _check_range(descriptor, cap, request.start_utc, request.end_utc, now_utc)
+    return cap
+
+
+def _check_range(descriptor: ProviderDescriptor, cap: CapabilityDeclaration, start_utc: datetime, end_utc: datetime,
+                 now_utc: datetime) -> None:
+    if end_utc > DEVELOPMENT_CUTOFF_UTC:
+        raise HoldoutAccessError(f"end {end_utc.isoformat()} reaches the sealed 2026+ partition")
+    if cap.coverage_start is None:
+        raise CapabilityUnavailableError(f"{descriptor.provider_id} {cap.kind.value} coverage start is UNKNOWN")
     start_cov = datetime.combine(cap.coverage_start, datetime.min.time(), tzinfo=UTC)
-    if request.start_utc < start_cov:
+    if start_utc < start_cov:
         raise CapabilityUnavailableError(
-            f"start {request.start_utc.isoformat()} precedes declared coverage start {cap.coverage_start.isoformat()}")
+            f"start {start_utc.isoformat()} precedes declared coverage start {cap.coverage_start.isoformat()}")
+    if cap.coverage_end is not None and end_utc > datetime.combine(cap.coverage_end + timedelta(days=1), datetime.min.time(), tzinfo=UTC):
+        raise CapabilityUnavailableError(f"end {end_utc.isoformat()} is after declared coverage end {cap.coverage_end.isoformat()}")
     now = require_utc(now_utc, "now_utc")
-    if request.end_utc > now - cap.coverage_end_lag:
-        raise CapabilityUnavailableError(f"end {request.end_utc.isoformat()} is inside the provider's restricted recent window")
-    if request.end_utc > DEVELOPMENT_CUTOFF_UTC:
-        raise HoldoutAccessError(f"end {request.end_utc.isoformat()} reaches the sealed 2026+ partition")
+    if end_utc > now - cap.coverage_end_lag:
+        raise CapabilityUnavailableError(f"end {end_utc.isoformat()} is inside the provider's restricted recent window")
+
+
+def authorize_date_range(descriptor: ProviderDescriptor, kind: DataKind, start: date, end: date, *,
+                         now_utc: datetime) -> CapabilityDeclaration:
+    """Fail-closed check for date-ranged non-bar kinds (listing history, corporate actions, reference data)."""
+    require_free_provider(descriptor)
+    cap = descriptor.capability(kind)
+    if cap.entitlement not in _USABLE_ENTITLEMENTS:
+        raise EntitlementError(f"{descriptor.provider_id} {kind.value} entitlement is {cap.entitlement.value}")
+    if end < start:
+        raise RequestValidationError("end before start")
+    s = datetime.combine(start, datetime.min.time(), tzinfo=UTC)
+    e = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+    _check_range(descriptor, cap, s, e, now_utc)
     return cap
 
 
