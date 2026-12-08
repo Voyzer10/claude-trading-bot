@@ -185,6 +185,19 @@ jobs:
           --ignore=ml_data/tests/phase3_prospective --ignore=ml_data/tests/phase3_research
           --ignore=ml_data/tests/phase4_strategy_research
           --ignore=ml_data/tests/pipeline/test_phase1_replay_asset_class.py
+          --junitxml=pytest-phase1.xml
+      - name: Show failing tests as annotations
+        if: failure()
+        run: |
+          python - <<'EOF'
+          import os, xml.etree.ElementTree as ET
+          if not os.path.exists("pytest-phase1.xml"):
+              raise SystemExit(0)
+          for case in ET.parse("pytest-phase1.xml").iter("testcase"):
+              for bad in case.findall("failure") + case.findall("error"):
+                  msg = " ".join((bad.get("message") or "").split())[:400]
+                  print("::error title=%s::%s::%s" % (case.get("name"), case.get("classname"), msg))
+          EOF
 
   ml_data_mlflow:
     name: ML experiment tracking (optional MLflow extra, real local server)
