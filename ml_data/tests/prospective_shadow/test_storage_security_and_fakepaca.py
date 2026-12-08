@@ -232,6 +232,11 @@ def test_f02_path_traversal_symlink_escape_and_partition_lock(tmp_path):
         ShadowStorageWriter(rel_tricky, allow_prospective_partition_write=True)
 
 
+@pytest.mark.skipif(
+    os.environ.get("V6_FAKEPACA_NETWORK_SMOKE", "").strip() != "1",
+    reason="network smoke test: connects to Alpaca's test stream with ALPACA_KEY_ID / ALPACA_SECRET_KEY; "
+           "opt in with V6_FAKEPACA_NETWORK_SMOKE=1 (the offline suites never reach the network)",
+)
 def test_fakepaca_smoke_endpoint_strictly_test_only(tmp_path):
     """Verify wss://stream.data.alpaca.markets/v2/test connection & live bar decode outside prospective_shadow_v1."""
     cfg = ShadowRuntimeConfig(
