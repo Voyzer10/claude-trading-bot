@@ -12,7 +12,8 @@ research harness does not have, so it is not reused; this model is declared in e
 * Then TIMEOUT after ``timeout_bars`` bars held (close of that bar), then SESSION_FLAT at the close of the last bar
   ending at/before min(session_flat_local, regular close).
 * A missing bar while in a position or data ending before an exit -> INCOMPLETE (no outcome is imputed).
-* Costs: bps of price per fill (entry and exit) plus ``stop_exit_extra_bps`` on STOP/STOP_GAP exits, in R.
+* Costs (COST_MODEL_VERSION): commission + fees + half-spread + slippage, in bps of each fill price, plus extra
+  slippage on STOP/STOP_GAP exits. Fills stay at model prices: gross R excludes costs; net R = gross R - cost R.
 """
 from __future__ import annotations
 
@@ -50,6 +51,8 @@ class TradeOutcome:
     bars_held: int = 0
     gross_r: Optional[Decimal] = None
     net_r: Tuple[Tuple[str, Decimal], ...] = ()
+    cost_r: Tuple[Tuple[str, Decimal], ...] = ()
+    fold_id: Optional[str] = None
 
     def net(self, profile_id: str) -> Decimal:
         for k, v in self.net_r:
@@ -60,8 +63,9 @@ class TradeOutcome:
     def to_dict(self) -> Dict[str, object]:
         def s(v: object) -> object:
             return v.isoformat() if isinstance(v, datetime) else (str(v) if isinstance(v, Decimal) else v)
-        d = {k: s(getattr(self, k)) for k in self.__dataclass_fields__ if k != "net_r"}
+        d = {k: s(getattr(self, k)) for k in self.__dataclass_fields__ if k not in ("net_r", "cost_r")}
         d["net_r"] = {k: str(v) for k, v in self.net_r}
+        d["cost_r"] = {k: str(v) for k, v in self.cost_r}
         return d
 
 
@@ -138,12 +142,13 @@ def simulate_candidate(series: BarSeries, signal_index: int, cand: Candidate, sp
         j += 1
 
     gross = ((exit_px - entry) * d / risk).quantize(Q, rounding=ROUND_HALF_EVEN)
-    nets = []
+    nets, costs = [], []
+    stop_exit = reason in ("STOP", "STOP_GAP")
     for c in spec.costs:
-        cost_px = (entry + exit_px) * c.bps_per_fill / BPS
-        if reason in ("STOP", "STOP_GAP"):
-            cost_px += exit_px * c.stop_exit_extra_bps / BPS
-        nets.append((c.profile_id, (gross - cost_px / risk).quantize(Q, rounding=ROUND_HALF_EVEN)))
+        cost_px = entry * c.entry_bps() / BPS + exit_px * c.exit_bps(stop_exit=stop_exit) / BPS
+        cost_r = (cost_px / risk).quantize(Q, rounding=ROUND_HALF_EVEN)
+        costs.append((c.profile_id, cost_r))
+        nets.append((c.profile_id, gross - cost_r))
     return out("TRADE", reason, entry_bar_index=ei, exit_bar_index=j, entry_utc=eb.start_utc, exit_utc=bars[j].end_utc,
                entry_price=entry, exit_price=exit_px, stop_price=stop, target_price=target, initial_risk=risk,
-               bars_held=held, gross_r=gross, net_r=tuple(nets))
+               bars_held=held, gross_r=gross, net_r=tuple(nets), cost_r=tuple(costs))

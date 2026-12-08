@@ -22,6 +22,7 @@ from ml_data.strategy_harness import (
     CostAssumption,
     CostClassification,
     DataRequirements,
+    DatasetProvenance,
     EntryRule,
     ExitRule,
     HarnessBar,
@@ -38,11 +39,16 @@ from ml_data.strategy_harness import (
     SplitPlan,
     StopRule,
     StrategySpec,
+    SplitContractError,
+    UniverseMember,
+    UniverseSpec,
     clustered_ci,
     freeze_spec,
     plan_folds,
+    r_metrics,
     run_frozen_hypothesis,
     simulate_candidate,
+    validate_fold_windows,
 )
 
 UTC = timezone.utc
@@ -51,6 +57,17 @@ DAY = date(2024, 3, 5)                       # Tuesday, EST: regular session 14:
 OPEN = datetime(2024, 3, 5, 14, 30, tzinfo=UTC)
 STEP = timedelta(minutes=5)
 EVAL_END = date(2024, 12, 31)
+# 2 bps per side (half-spread 1 + slippage 1) and a 5 bps/side stress profile with 2 bps extra on stop exits
+P1 = CostAssumption("P1", D("0"), D("0"), D("1"), D("1"), D("1"), D("0"), CostClassification.SYNTHETIC_PARAMETER, "2bps/side")
+P2 = CostAssumption("P2", D("0.5"), D("0.5"), D("2"), D("2"), D("2"), D("2"), CostClassification.SYNTHETIC_PARAMETER, "stress")
+DATA = DataRequirements(timeframe="5m", adjustment="raw", min_history_bars=3, max_missing_bar_fraction=D("0.05"),
+                        accepted_quality_statuses=("SYNTHETIC_TEST",), allow_synthetic=True)
+UNIVERSE = UniverseSpec("TEST_UNIVERSE", "1", (UniverseMember("AAPL", date(2016, 1, 1), None),
+                                               UniverseMember("MSFT", date(2016, 1, 1), None)), source="synthetic fixture")
+PROV = DatasetProvenance(dataset_id="synthetic-test", dataset_version="1", provider_id="fake", source_snapshot_ids=("seed",),
+                         retrieval_run_ids=("in-memory",), quality_status="SYNTHETIC_TEST", storage_rights="NOT_CONFIRMED",
+                         is_synthetic=True)
+END25 = datetime(2025, 1, 1, tzinfo=UTC)
 
 
 def make_spec(**kw) -> StrategySpec:
@@ -65,12 +82,12 @@ def make_spec(**kw) -> StrategySpec:
         risk=RiskRule(max_open_positions_per_symbol=1, risk_unit="R"),
         sizing=SizingRule(method="FIXED_FRACTIONAL_R", risk_per_trade_fraction=D("0.0025")),
         session=SessionRule(exchanges=("XNYS",), regular_session_only=True),
-        costs=(CostAssumption("P1", D("2"), D("0"), CostClassification.SYNTHETIC_PARAMETER, "owner-approved 2bps/side"),
-               CostAssumption("P2", D("5"), D("2"), CostClassification.SYNTHETIC_PARAMETER, "stress")),
-        data=DataRequirements(timeframe="5m", adjustment="raw", min_history_bars=3),
+        costs=(P1, P2),
+        data=DATA,
+        universe=UNIVERSE,
         splits=SplitPlan(evaluation_start=date(2024, 2, 1), evaluation_end=EVAL_END, train_days=20, val_days=10,
                          test_days=30, step_days=30, embargo_days=1),
-        acceptance=AcceptanceRule(primary_cost_profile="P1", stress_cost_profile="P2", min_trades=30,
+        acceptance=AcceptanceRule(rule_version="test-acceptance-1", primary_cost_profile="P1", stress_cost_profile="P2", min_trades=30,
                                   min_mean_net_r_primary=D("0.05"), min_mean_net_r_stress=D("0"),
                                   require_day_ci_lo_positive=True, require_symbol_ci_lo_positive=False, ci_z=D("1.96"),
                                   fold_min_trades=5, fold_min_eligible=2, fold_positive_numerator=2, fold_positive_denominator=3),
@@ -95,7 +112,7 @@ def bar(i: int, o, h, l, c, sym="AAPL", start=OPEN) -> HarnessBar:
 def day_series(overrides=None, n=78, skip=(), sym="AAPL") -> BarSeries:
     overrides = overrides or {}
     rows = [bar(i, *overrides.get(i, (100, 100.2, 99.8, 100)), sym=sym) for i in range(n) if i not in skip]
-    return BarSeries(sym, "XNYS", "5m", "raw", rows, data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+    return BarSeries(sym, "XNYS", "5m", "raw", rows, data_end_exclusive_utc=END25, provenance=PROV)
 
 
 def cand(series, i=1, direction="LONG", stop="99"):
@@ -124,11 +141,19 @@ def test_spec_validates_and_hash_is_stable():
     dict(session=SessionRule(("XNYS",), False)),
     dict(costs=()),
     dict(execution_model_id="SOMETHING_ELSE"),
-    dict(data=DataRequirements("1d", "raw", 3)),
+    dict(data=DataRequirements("1d", "raw", 3, D("0.05"), ("X",), True)),
+    dict(data=DataRequirements("5m", "raw", 3, D("1.5"), ("X",), True)),
+    dict(data=DataRequirements("5m", "raw", 3, D("0.05"), (), True)),
+    dict(costs=(replace(P1, half_spread_bps_per_fill=D("-1")),)),
+    dict(risk=RiskRule(1, "R", 0)),
+    dict(universe=UniverseSpec("U", "1", (), "x")),
+    dict(universe=UniverseSpec("U", "1", (UniverseMember("AAPL", date(2020, 1, 1), date(2019, 1, 1)),), "x")),
+    dict(universe=UniverseSpec("U", "1", (UniverseMember("AAPL", date(2020, 1, 1), None),) * 2, "x")),
     dict(hypothesis=""),
     dict(parameters=(("a", "1"), ("a", "2"))),
     dict(splits=SplitPlan(date(2024, 1, 1), date(2026, 3, 1), 20, 10, 30, 30, 1)),
-    dict(acceptance=AcceptanceRule("P9", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3)),
+    dict(acceptance=AcceptanceRule("v1", "P9", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3)),
+    dict(acceptance=AcceptanceRule("", "P1", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3)),
     dict(strategy_id="H5_CONTINUATION_BOS"),
 ])
 def test_spec_rejects_missing_or_unsupported_assumptions(mut):
@@ -153,14 +178,14 @@ def test_frozen_spec_detects_change():
 # ------------------------------------------------------------------ data / causality
 def test_series_rejects_bad_data():
     with pytest.raises(HarnessDataError):  # out of order
-        BarSeries("AAPL", "XNYS", "5m", "raw", [bar(1, 1, 1, 1, 1), bar(0, 1, 1, 1, 1)], data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+        BarSeries("AAPL", "XNYS", "5m", "raw", [bar(1, 1, 1, 1, 1), bar(0, 1, 1, 1, 1)], data_end_exclusive_utc=END25, provenance=PROV)
     with pytest.raises(HarnessDataError):  # pre-market bar
-        BarSeries("AAPL", "XNYS", "5m", "raw", [bar(-1, 1, 1, 1, 1)], data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+        BarSeries("AAPL", "XNYS", "5m", "raw", [bar(-1, 1, 1, 1, 1)], data_end_exclusive_utc=END25, provenance=PROV)
     with pytest.raises(HarnessDataError):  # weekend
         BarSeries("AAPL", "XNYS", "5m", "raw", [bar(0, 1, 1, 1, 1, start=datetime(2024, 3, 9, 14, 30, tzinfo=UTC))],
-                  data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+                  data_end_exclusive_utc=END25, provenance=PROV)
     with pytest.raises(HarnessDataError):  # identity mismatch
-        BarSeries("MSFT", "XNYS", "5m", "raw", [bar(0, 1, 1, 1, 1)], data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+        BarSeries("MSFT", "XNYS", "5m", "raw", [bar(0, 1, 1, 1, 1)], data_end_exclusive_utc=END25, provenance=PROV)
     with pytest.raises(HarnessDataError):
         bar(0, 1, 0.5, 1, 1)  # high < open
     with pytest.raises(HarnessDataError):
@@ -169,10 +194,10 @@ def test_series_rejects_bad_data():
 
 def test_series_refuses_holdout():
     with pytest.raises(HoldoutDataError):
-        BarSeries("AAPL", "XNYS", "5m", "raw", [], data_end_exclusive_utc=datetime(2026, 1, 2, tzinfo=UTC))
+        BarSeries("AAPL", "XNYS", "5m", "raw", [], data_end_exclusive_utc=datetime(2026, 1, 2, tzinfo=UTC), provenance=PROV)
     b = bar(0, 1, 1, 1, 1, start=datetime(2026, 1, 2, 14, 30, tzinfo=UTC))
     with pytest.raises(HoldoutDataError):
-        BarSeries("AAPL", "XNYS", "5m", "raw", [b], data_end_exclusive_utc=datetime(2026, 1, 1, tzinfo=UTC))
+        BarSeries("AAPL", "XNYS", "5m", "raw", [b], data_end_exclusive_utc=datetime(2026, 1, 1, tzinfo=UTC), provenance=PROV)
 
 
 def test_causal_view_blocks_lookahead():
@@ -191,9 +216,9 @@ def test_from_provider_bar_roundtrip():
     r = FakeBarsProvider().fetch_bars(BarsRequest(symbols=("AAPL",), timeframe="5m", start_utc=OPEN, end_utc=OPEN + 3 * STEP,
                                                   feed="synthetic"))
     hb = [HarnessBar.from_provider_bar(b, exchange="XNYS") for b in r.bars_by_symbol["AAPL"]]
-    s = BarSeries("AAPL", "XNYS", "5m", "raw", hb, data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC))
+    s = BarSeries("AAPL", "XNYS", "5m", "raw", hb, data_end_exclusive_utc=END25, provenance=PROV)
     assert len(s) == 3 and s.fingerprint() == BarSeries("AAPL", "XNYS", "5m", "raw", hb,
-                                                         data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC)).fingerprint()
+                                                         data_end_exclusive_utc=END25, provenance=PROV).fingerprint()
 
 
 def test_candidate_validation():
@@ -311,7 +336,7 @@ def fake_series(symbols=("AAPL", "MSFT"), start=date(2024, 1, 2), end=date(2024,
     r = p.fetch_bars(BarsRequest(symbols=symbols, timeframe="5m", start_utc=datetime.combine(start, dt_time(0), tzinfo=UTC),
                                  end_utc=datetime.combine(end, dt_time(0), tzinfo=UTC), feed="synthetic"))
     return [BarSeries(s, "XNYS", "5m", "raw", [HarnessBar.from_provider_bar(b, exchange="XNYS") for b in r.bars_by_symbol[s]],
-                      data_end_exclusive_utc=datetime(2025, 1, 1, tzinfo=UTC)) for s in symbols]
+                      data_end_exclusive_utc=END25, provenance=PROV) for s in symbols]
 
 
 @pytest.fixture(scope="module")
@@ -333,10 +358,18 @@ def test_run_is_reproducible_and_accounts_for_every_candidate(series, tmp_path):
     assert r1["run_id"] == r2["run_id"] and r1["acceptance"] == r2["acceptance"]
     assert r1["acceptance"]["verdict"] in ("ACCEPTED", "REJECTED", "INSUFFICIENT_EVIDENCE")
     a = r1["accounting"]
-    assert a["simulated"] == sum(a["by_status"].values())
-    assert a["trades_all_evaluation"] == a["by_status"].get("TRADE", 0) > 0
-    assert a["trades_oos_test_windows"] <= a["trades_all_evaluation"]
-    assert a["skipped"]["BEFORE_EVALUATION_START"] > 0  # January is warm-up only
+    assert a["candidates_in_window"] == sum(a["rejected_before_simulation"].values()) + a["accepted_for_simulation"]
+    assert a["accepted_for_simulation"] == a["executed_trades"] + sum(a["excluded_by_execution_model"].values()) \
+        + sum(a["incomplete"].values())
+    assert a["executed_trades"] > 0 and a["executed_trades_oos_test_windows"] <= a["executed_trades"]
+    assert a["candidates_before_evaluation_start"] > 0  # January is warm-up only
+    assert all(c["pass"] for c in r1["validation_checks"])
+    perf = r1["performance"]["all_evaluation_trades"]
+    assert perf["gross"]["n"] == perf["net"]["P1"]["n"] == str(a["executed_trades"])
+    assert D(perf["net"]["P1"]["total_r"]) < D(perf["gross"]["total_r"])  # costs are never silently dropped
+    assert D(perf["net"]["P2"]["total_r"]) < D(perf["net"]["P1"]["total_r"])
+    assert r1["cost_model_version"] and r1["universe"]["universe_id"] == "TEST_UNIVERSE"
+    assert r1["series"][0]["provenance"]["dataset_id"] == "synthetic-test"
     assert r1["boundaries"]["holdout_accessed"] is False and r1["spec_sha256"] == spec.sha256
     assert r1["execution_model_id"] == EXECUTION_MODEL_ID
     files = sorted(p.name for p in (tmp_path / "e1").iterdir())
@@ -389,7 +422,7 @@ def test_run_refusals(series):
         run_frozen_hypothesis(f, SessionBarStrategy(), [series[0], series[0]], registry=reg)
     with pytest.raises(LookaheadError):
         run_frozen_hypothesis(f, PeekingStrategy(), series, registry=reg)
-    other_tf = make_spec(data=DataRequirements(timeframe="15m", adjustment="raw", min_history_bars=3), version="2")
+    other_tf = make_spec(data=replace(DATA, timeframe="15m"), version="2")
     f2 = freeze_spec(other_tf, frozen_by="test")
     reg.register(f2)
     with pytest.raises(HarnessDataError):
@@ -420,4 +453,93 @@ def test_one_position_per_symbol(series):
             b = view.current
             return Candidate(view.symbol, b.start_utc, "LONG", b.low - D("5"), "every bar")
     r, _ = _run(make_spec(timeout_bars=6), EveryBar(), series[:1])
-    assert r["accounting"]["skipped"]["POSITION_OPEN"] > 0
+    assert r["accounting"]["rejected_before_simulation"]["POSITION_OPEN"] > 0
+
+
+# ------------------------------------------------------------------ revision 2: costs, metrics, splits, inputs
+def test_cost_components_arithmetic():
+    c = CostAssumption("X", D("1"), D("0.5"), D("2"), D("3"), D("4"), D("6"), CostClassification.SYNTHETIC_PARAMETER, "x")
+    assert c.entry_bps() == D("6.5") and c.exit_bps(stop_exit=False) == D("7.5") and c.exit_bps(stop_exit=True) == D("13.5")
+    s = day_series({3: (100, 102.5, 99.9, 102)})
+    o = simulate_candidate(s, 1, cand(s), make_spec(target_r=D("2"), costs=(c, P2)))
+    # entry 100 * 6.5bps + exit 102 * 7.5bps = 0.065 + 0.0765 = 0.1415 per 1.00 risk
+    assert o.gross_r == D("2") and o.net("X") == D("1.8585") and dict(o.cost_r)["X"] == D("0.1415")
+
+
+def test_r_metrics_gross_vs_net_and_drawdown():
+    m = r_metrics([D(1), D(-1), D(-1), D(2), D(-0.5)])
+    assert m["n"] == "5" and D(m["total_r"]) == D("0.5") and D(m["max_drawdown_r"]) == D(2)
+    assert D(m["win_rate"]) == D("0.4") and D(m["profit_factor"]) == D(3) / D("2.5") and m["max_consecutive_losses"] == "2"
+    assert r_metrics([])["mean_r"] is None and r_metrics([D(1)])["profit_factor"] is None
+
+
+def test_split_validator_rejects_contaminated_windows():
+    from ml_data.phase2.folds import FoldWindow
+    t = lambda d: datetime(2024, 1, 1, tzinfo=UTC) + timedelta(days=d)  # noqa: E731
+    good = [FoldWindow(0, t(0), t(10), t(11), t(15), t(16), t(20)), FoldWindow(1, t(0), t(14), t(15), t(19), t(20), t(24))]
+    validate_fold_windows(good, end_excl=t(30), embargo=timedelta(days=1))
+    bad_cases = [
+        [good[0], FoldWindow(1, t(0), t(12), t(13), t(17), t(18), t(22))],          # overlapping OOS test windows
+        [FoldWindow(0, t(0), t(10), t(10), t(15), t(16), t(20))],                    # no embargo train->val
+        [FoldWindow(0, t(0), t(10), t(11), t(15), t(16), t(40))],                    # past the boundary
+        [FoldWindow(0, t(0), t(10), t(11), t(9), t(16), t(20))],                     # val ends before it starts
+        [good[1]],                                                                   # non-contiguous index
+    ]
+    for b in bad_cases:
+        with pytest.raises(SplitContractError):
+            validate_fold_windows(b, end_excl=t(30), embargo=timedelta(days=1))
+    with pytest.raises(SplitContractError):
+        validate_fold_windows(good, end_excl=datetime(2026, 2, 1, tzinfo=UTC), embargo=timedelta(days=1))
+
+
+def test_provenance_required_and_validated():
+    with pytest.raises(HarnessDataError):
+        BarSeries("AAPL", "XNYS", "5m", "raw", [], data_end_exclusive_utc=END25, provenance=None)  # type: ignore[arg-type]
+    for bad in (dict(dataset_id=""), dict(source_snapshot_ids=()), dict(retrieval_run_ids=("",)), dict(quality_status=" ")):
+        with pytest.raises(HarnessDataError):
+            replace(PROV, **bad)
+
+
+def _register_and_run(spec, strat, series):
+    reg = HypothesisRegistry()
+    f = freeze_spec(spec, frozen_by="test")
+    reg.register(f)
+    return run_frozen_hypothesis(f, strat, series, registry=reg)
+
+
+def test_run_rejects_unaccepted_provenance_synthetic_and_incomplete_data(series):
+    with pytest.raises(HarnessDataError):  # quality status not accepted
+        _register_and_run(make_spec(data=replace(DATA, accepted_quality_statuses=("VERIFIED",))), SessionBarStrategy(), series)
+    with pytest.raises(HarnessDataError):  # synthetic data refused unless the frozen spec allows it
+        _register_and_run(make_spec(data=replace(DATA, allow_synthetic=False)), SessionBarStrategy(), series)
+    gappy = day_series(skip=tuple(range(10, 20)))  # 10 of 78 bars missing (12.8%)
+    assert gappy.missing_bars == 10 and gappy.expected_bars == 78
+    with pytest.raises(HarnessDataError):
+        _register_and_run(make_spec(), SessionBarStrategy(), [gappy])
+
+
+def test_universe_membership_enforced(series):
+    only_aapl = UniverseSpec("U1", "1", (UniverseMember("AAPL", date(2016, 1, 1), None),), "test")
+    with pytest.raises(HarnessDataError):  # MSFT series is not a universe member
+        _register_and_run(make_spec(universe=only_aapl), SessionBarStrategy(), series)
+    late = UniverseSpec("U2", "1", (UniverseMember("AAPL", date(2024, 4, 1), None), UniverseMember("MSFT", date(2016, 1, 1), date(2024, 3, 15))), "test")
+    r = _register_and_run(make_spec(universe=late), SessionBarStrategy(), series)
+    assert r["accounting"]["rejected_before_simulation"]["NOT_IN_UNIVERSE_AT_SIGNAL"] > 0
+    assert r["universe"]["universe_id"] == "U2"
+
+
+def test_max_concurrent_positions_is_portfolio_wide(series):
+    free = _register_and_run(make_spec(timeout_bars=24), SessionBarStrategy(), series)
+    capped = _register_and_run(make_spec(timeout_bars=24, risk=RiskRule(1, "R", 1)), SessionBarStrategy(), series)
+    # both symbols signal on the same bar every session: with a cap of 1 the later-sorted symbol is rejected
+    assert capped["accounting"]["rejected_before_simulation"].get("MAX_CONCURRENT_POSITIONS", 0) > 0
+    assert capped["accounting"]["executed_trades"] < free["accounting"]["executed_trades"]
+    assert free["accounting"]["rejected_before_simulation"].get("MAX_CONCURRENT_POSITIONS", 0) == 0
+
+
+def test_identical_inputs_give_byte_identical_evidence(series, tmp_path):
+    spec = make_spec(target_r=D("2"))
+    _run(spec, SessionBarStrategy(), series, out_dir=tmp_path / "a")
+    _run(spec, SessionBarStrategy(), series, out_dir=tmp_path / "b")
+    for name in ("report.json", "outcomes.jsonl", "manifest.json"):
+        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes()

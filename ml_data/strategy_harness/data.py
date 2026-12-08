@@ -89,13 +89,46 @@ class HarnessBar:
                    volume=b.volume, source_record_id=b.source_record_id)
 
 
+@dataclass(frozen=True)
+class DatasetProvenance:
+    """Where a series came from. Every field is mandatory; a run refuses series whose provenance is incomplete,
+    whose quality status is not accepted by the frozen spec, or that are synthetic when the spec forbids it."""
+    dataset_id: str
+    dataset_version: str
+    provider_id: str
+    source_snapshot_ids: Tuple[str, ...]
+    retrieval_run_ids: Tuple[str, ...]
+    quality_status: str
+    storage_rights: str                  # as declared by the provider descriptor at retrieval time
+    is_synthetic: bool
+
+    def __post_init__(self) -> None:
+        for n in ("dataset_id", "dataset_version", "provider_id", "quality_status", "storage_rights"):
+            v = getattr(self, n)
+            if not isinstance(v, str) or not v.strip():
+                raise HarnessDataError(f"provenance.{n} is required")
+        for n in ("source_snapshot_ids", "retrieval_run_ids"):
+            v = getattr(self, n)
+            if not isinstance(v, tuple) or not v or any(not isinstance(x, str) or not x.strip() for x in v):
+                raise HarnessDataError(f"provenance.{n} must be a non-empty tuple of ids")
+        if not isinstance(self.is_synthetic, bool):
+            raise HarnessDataError("provenance.is_synthetic must be a bool")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"dataset_id": self.dataset_id, "dataset_version": self.dataset_version, "provider_id": self.provider_id,
+                "source_snapshot_ids": list(self.source_snapshot_ids), "retrieval_run_ids": list(self.retrieval_run_ids),
+                "quality_status": self.quality_status, "storage_rights": self.storage_rights, "is_synthetic": self.is_synthetic}
+
+
 class BarSeries:
-    """Validated, strictly ordered regular-session bars for one symbol."""
+    """Validated, strictly ordered regular-session bars for one symbol, with provenance and completeness stats."""
 
     def __init__(self, symbol: str, exchange: str, timeframe: str, adjustment: str, bars: Iterable[HarnessBar], *,
-                 data_end_exclusive_utc: datetime) -> None:
+                 data_end_exclusive_utc: datetime, provenance: DatasetProvenance) -> None:
         from ..calendars.us_equity import USEquityCalendarAdapter
 
+        if not isinstance(provenance, DatasetProvenance):
+            raise HarnessDataError(f"{symbol}: DatasetProvenance is required")
         if data_end_exclusive_utc > DEVELOPMENT_CUTOFF_UTC:
             raise HoldoutDataError("data window may not extend into the sealed 2026+ partition")
         rows = list(bars)
@@ -124,6 +157,24 @@ class BarSeries:
         self.symbol, self.exchange, self.timeframe, self.adjustment = symbol, exchange, timeframe, adjustment
         self.step = TIMEFRAME_STEP[timeframe]
         self.bars: Tuple[HarnessBar, ...] = tuple(rows)
+        self.provenance = provenance
+        # completeness vs the verified calendar over every session between the first and last bar (inclusive)
+        expected = 0
+        if rows:
+            d = rows[0].session_date
+            while d <= rows[-1].session_date:
+                sb = cal.session_bounds(d, require_verified=True)
+                if sb is not None:
+                    expected += int((sb[1] - sb[0]) / self.step)
+                    if d not in self._sessions:
+                        self._sessions[d] = (sb[0].astimezone(UTC), sb[1].astimezone(UTC))
+                d += timedelta(days=1)
+        self.expected_bars = expected
+        self.missing_bars = expected - len(rows)
+        self.zero_volume_bars = sum(1 for b in rows if b.volume == 0)
+
+    def missing_fraction(self) -> Decimal:
+        return Decimal(0) if self.expected_bars == 0 else Decimal(self.missing_bars) / Decimal(self.expected_bars)
 
     def session_bounds(self, d: date) -> Tuple[datetime, datetime]:
         return self._sessions[d]
@@ -134,6 +185,7 @@ class BarSeries:
     def fingerprint(self) -> str:
         h = hashlib.sha256()
         h.update(json.dumps([self.symbol, self.exchange, self.timeframe, self.adjustment]).encode())
+        h.update(json.dumps(self.provenance.to_dict(), sort_keys=True).encode())
         for b in self.bars:
             h.update(json.dumps(b.fingerprint_row()).encode())
         return h.hexdigest()

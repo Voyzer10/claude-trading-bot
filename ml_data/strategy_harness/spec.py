@@ -15,7 +15,8 @@ from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 UTC = timezone.utc
-HARNESS_VERSION = "strategy-harness-1.0.0"
+HARNESS_VERSION = "strategy-harness-1.1.0"
+COST_MODEL_VERSION = "harness-cost-bps-components-1.0.0"
 EXECUTION_MODEL_ID = "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V1"
 DEVELOPMENT_CUTOFF_UTC = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -97,10 +98,14 @@ class ExitRule:
 class RiskRule:
     max_open_positions_per_symbol: int   # only 1 is implemented
     risk_unit: str                       # only R (outcomes in multiples of initial risk)
+    max_concurrent_positions: Optional[int] = None   # portfolio-wide cap across symbols; None = no cap
 
     def validate(self) -> None:
         if self.max_open_positions_per_symbol != 1 or self.risk_unit != "R":
             raise SpecValidationError("risk: max_open_positions_per_symbol=1 and risk_unit='R' are required")
+        m = self.max_concurrent_positions
+        if m is not None and (isinstance(m, bool) or not isinstance(m, int) or m < 1):
+            raise SpecValidationError("risk.max_concurrent_positions must be a positive int or None")
 
 
 @dataclass(frozen=True)
@@ -130,19 +135,39 @@ class SessionRule:
 
 @dataclass(frozen=True)
 class CostAssumption:
+    """Per-fill cost components in basis points of the fill price (cost model COST_MODEL_VERSION).
+
+    entry fill: commission + fees + half_spread + entry_slippage
+    exit fill:  commission + fees + half_spread + exit_slippage (+ stop_exit_extra_slippage on STOP/STOP_GAP exits)
+    Fills themselves stay at model prices, so gross R is cost-free and net R = gross R - cost R (reported separately).
+    """
     profile_id: str
-    bps_per_fill: Decimal
-    stop_exit_extra_bps: Decimal
+    commission_bps_per_fill: Decimal
+    fees_bps_per_fill: Decimal
+    half_spread_bps_per_fill: Decimal
+    entry_slippage_bps: Decimal
+    exit_slippage_bps: Decimal
+    stop_exit_extra_slippage_bps: Decimal
     classification: CostClassification
     rationale: str
 
+    _COMPONENTS = ("commission_bps_per_fill", "fees_bps_per_fill", "half_spread_bps_per_fill", "entry_slippage_bps",
+                   "exit_slippage_bps", "stop_exit_extra_slippage_bps")
+
     def validate(self) -> None:
         _txt(self.profile_id, "cost.profile_id")
-        _dec(self.bps_per_fill, "cost.bps_per_fill", min_value=Decimal(0))
-        _dec(self.stop_exit_extra_bps, "cost.stop_exit_extra_bps", min_value=Decimal(0))
+        for n in self._COMPONENTS:
+            _dec(getattr(self, n), f"cost.{n}", min_value=Decimal(0))
         if not isinstance(self.classification, CostClassification):
             raise SpecValidationError("cost.classification must be a CostClassification")
         _txt(self.rationale, "cost.rationale")
+
+    def entry_bps(self) -> Decimal:
+        return self.commission_bps_per_fill + self.fees_bps_per_fill + self.half_spread_bps_per_fill + self.entry_slippage_bps
+
+    def exit_bps(self, *, stop_exit: bool) -> Decimal:
+        x = self.commission_bps_per_fill + self.fees_bps_per_fill + self.half_spread_bps_per_fill + self.exit_slippage_bps
+        return x + (self.stop_exit_extra_slippage_bps if stop_exit else Decimal(0))
 
 
 @dataclass(frozen=True)
@@ -150,6 +175,9 @@ class DataRequirements:
     timeframe: str                       # canonical, e.g. 5m
     adjustment: str                      # raw / split / ...
     min_history_bars: int
+    max_missing_bar_fraction: Decimal    # per series, vs the verified calendar; above it the run fails closed
+    accepted_quality_statuses: Tuple[str, ...]   # provenance quality statuses the run accepts (e.g. VERIFIED)
+    allow_synthetic: bool                # must be False for any real research run
 
     def validate(self) -> None:
         if self.timeframe not in ("1m", "5m", "15m", "1h"):
@@ -157,6 +185,52 @@ class DataRequirements:
         _txt(self.adjustment, "data.adjustment")
         if isinstance(self.min_history_bars, bool) or not isinstance(self.min_history_bars, int) or self.min_history_bars < 1:
             raise SpecValidationError("data.min_history_bars must be a positive int")
+        _dec(self.max_missing_bar_fraction, "data.max_missing_bar_fraction", min_value=Decimal(0))
+        if self.max_missing_bar_fraction > 1:
+            raise SpecValidationError("data.max_missing_bar_fraction must be <= 1")
+        if not self.accepted_quality_statuses or any(not isinstance(q, str) or not q for q in self.accepted_quality_statuses):
+            raise SpecValidationError("data.accepted_quality_statuses must list at least one status")
+        if not isinstance(self.allow_synthetic, bool):
+            raise SpecValidationError("data.allow_synthetic must be a bool")
+
+
+@dataclass(frozen=True)
+class UniverseMember:
+    symbol: str
+    start: date                          # first session the symbol is eligible
+    end: Optional[date]                  # last eligible session (inclusive); None = through the evaluation end
+
+
+@dataclass(frozen=True)
+class UniverseSpec:
+    universe_id: str
+    version: str
+    members: Tuple[UniverseMember, ...]
+    source: str                          # where membership comes from (e.g. a frozen security-master snapshot id)
+
+    def validate(self) -> None:
+        _txt(self.universe_id, "universe.universe_id")
+        _txt(self.version, "universe.version")
+        _txt(self.source, "universe.source")
+        if not self.members:
+            raise SpecValidationError("universe.members must not be empty")
+        syms = [m.symbol for m in self.members]
+        if len(set(syms)) != len(syms):
+            raise SpecValidationError("universe members must be unique (one eligibility interval per symbol)")
+        for m in self.members:
+            _txt(m.symbol, "universe member symbol")
+            if not isinstance(m.start, date) or (m.end is not None and (not isinstance(m.end, date) or m.end < m.start)):
+                raise SpecValidationError(f"invalid eligibility interval for {m.symbol}")
+
+    def member(self, symbol: str) -> Optional[UniverseMember]:
+        for m in self.members:
+            if m.symbol == symbol:
+                return m
+        return None
+
+    def is_member(self, symbol: str, day: date) -> bool:
+        m = self.member(symbol)
+        return m is not None and m.start <= day and (m.end is None or day <= m.end)
 
 
 @dataclass(frozen=True)
@@ -185,6 +259,7 @@ class SplitPlan:
 
 @dataclass(frozen=True)
 class AcceptanceRule:
+    rule_version: str
     primary_cost_profile: str
     stress_cost_profile: str
     min_trades: int
@@ -199,6 +274,7 @@ class AcceptanceRule:
     fold_positive_denominator: int
 
     def validate(self, cost_ids: Tuple[str, ...]) -> None:
+        _txt(self.rule_version, "acceptance.rule_version")
         for p in (self.primary_cost_profile, self.stress_cost_profile):
             if p not in cost_ids:
                 raise SpecValidationError(f"acceptance refers to unknown cost profile {p!r}")
@@ -224,6 +300,7 @@ class StrategySpec:
     session: SessionRule
     costs: Tuple[CostAssumption, ...]
     data: DataRequirements
+    universe: UniverseSpec
     splits: SplitPlan
     acceptance: AcceptanceRule
     execution_model_id: str
@@ -237,7 +314,8 @@ class StrategySpec:
             raise SpecValidationError(f"{self.strategy_id} is {CLOSED_HYPOTHESES[self.strategy_id]}; a new hypothesis needs a new id")
         if self.execution_model_id != EXECUTION_MODEL_ID:
             raise SpecValidationError(f"execution_model_id must declare {EXECUTION_MODEL_ID!r}")
-        for part in (self.entry, self.stop, self.exit, self.risk, self.sizing, self.session, self.data, self.splits):
+        for part in (self.entry, self.stop, self.exit, self.risk, self.sizing, self.session, self.data, self.universe,
+                     self.splits):
             part.validate()
         if not self.costs:
             raise SpecValidationError("at least one cost assumption is required")

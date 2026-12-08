@@ -5,12 +5,14 @@ bar-level execution model; chronological walk-forward splits; frozen acceptance;
 no network access, no training and refuses the sealed 2026+ partition and closed hypotheses (H5).
 """
 from .acceptance import clustered_ci, evaluate
-from .data import BarSeries, CausalBarView, HarnessBar, HarnessDataError, HoldoutDataError, LookaheadError, dataset_fingerprint
+from .data import BarSeries, CausalBarView, DatasetProvenance, HarnessBar, HarnessDataError, HoldoutDataError, LookaheadError, dataset_fingerprint
 from .execution import TradeOutcome, simulate_candidate
+from .metrics import r_metrics
 from .registry import HypothesisRegistry, RegistryError
 from .run import HarnessRunError, run_frozen_hypothesis
 from .spec import (
     CLOSED_HYPOTHESES,
+    COST_MODEL_VERSION,
     EXECUTION_MODEL_ID,
     HARNESS_VERSION,
     AcceptanceRule,
@@ -27,12 +29,16 @@ from .spec import (
     SplitPlan,
     StopRule,
     StrategySpec,
+    UniverseMember,
+    UniverseSpec,
     freeze_spec,
 )
-from .splits import evaluation_bounds_utc, fold_of, plan_folds
+from .splits import SplitContractError, evaluation_bounds_utc, fold_id, fold_of, plan_folds, validate_fold_windows
 from .strategy import Candidate, CandidateError, Strategy
 
 __all__ = [
+    "COST_MODEL_VERSION", "DatasetProvenance", "SplitContractError", "UniverseMember", "UniverseSpec", "fold_id", "r_metrics",
+    "validate_fold_windows",
     "AcceptanceRule", "BarSeries", "CLOSED_HYPOTHESES", "Candidate", "CandidateError", "CausalBarView", "CostAssumption",
     "CostClassification", "DataRequirements", "EXECUTION_MODEL_ID", "EntryRule", "ExitRule", "FrozenSpec", "HARNESS_VERSION",
     "HarnessBar", "HarnessDataError", "HarnessRunError", "HoldoutDataError", "HypothesisRegistry", "LookaheadError",
