@@ -43,5 +43,5 @@ class SecClientConfig:
 
     @classmethod
     def from_mapping(cls, env: Mapping[str, str], *, key: str = SEC_USER_AGENT_ENV_VAR) -> "SecClientConfig":
-        """Build from an explicitly supplied mapping (e.g. ``dict(os.environ)`` passed by the caller)."""
+        """Build from an explicitly supplied mapping (e.g. a copy of the process environment made by the caller)."""
         return cls(user_agent=env.get(key, ""))
