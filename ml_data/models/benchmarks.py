@@ -5,13 +5,14 @@ from decimal import Decimal
 from typing import Tuple
 
 from ..features.builder import FeatureSnapshot
+from .components import validate_and_extract_feature_dict, validate_and_extract_feature_vector
 
 SCANNER_V6_BENCHMARK_KIND = "SCANNER_V6_PROXY"
 
 
 def scanner_v6_proxy_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:
     """Causal SMC proxy rule baseline (SCANNER_V6_PROXY — NOT the production V6 scanner engine)."""
-    d = snapshot.as_dict()
+    d = validate_and_extract_feature_dict(snapshot)
     bos = float(d["smc_bos_choch"])
     sweep = float(d["smc_liq_sweep"])
     fvg = float(d["smc_fvg"])
@@ -30,7 +31,7 @@ scanner_v6_benchmark = scanner_v6_proxy_benchmark
 
 def momentum_ema_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:
     """Simple EMA(9/21) crossover + RSI momentum benchmark."""
-    d = snapshot.as_dict()
+    d = validate_and_extract_feature_dict(snapshot)
     sp = float(d["ema_9_21_spread"])
     rsi = float(d["rsi_14"])
     if sp > 0.0005 and rsi > 0.52:
@@ -42,5 +43,5 @@ def momentum_ema_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decima
 
 def buy_and_hold_benchmark(snapshot: FeatureSnapshot) -> Tuple[int, Tuple[Decimal, Decimal, Decimal]]:
     """Naive always-long directional benchmark."""
-    _ = snapshot
+    validate_and_extract_feature_vector(snapshot)
     return 1, (Decimal("0.60"), Decimal("0.20"), Decimal("0.20"))

@@ -113,8 +113,9 @@ def test_p1a_default_adapters_are_verified_and_fail_closed() -> None:
     us_nasdaq = USEquityCalendarAdapter(calendar_id="XNAS")
     assert us_nyse.is_trading_day(date(2026, 7, 3), require_verified=True) is False  # Independence Day observed
     assert us_nyse.is_trading_day(date(2026, 7, 6), require_verified=True) is True
-    assert us_nyse.metadata.verified_years == frozenset(range(2019, 2029))
-    assert us_nasdaq.metadata.verified_years == frozenset(range(2019, 2027))
+    # 2026-12-08 owner-approved promotion: XNYS 2006-2018 and XNAS 2013-2018 (strict evidence verification).
+    assert us_nyse.metadata.verified_years == frozenset(range(2006, 2029))
+    assert us_nasdaq.metadata.verified_years == frozenset(range(2013, 2027))
     assert us_nasdaq.metadata.verification_status == "VERIFIED"
     us_nasdaq_2027 = USEquityCalendarAdapter(calendar_id="XNAS", effective_year=2027)
     assert us_nasdaq_2027.metadata.verification_status == "PARTIALLY_VERIFIED"

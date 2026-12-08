@@ -296,7 +296,7 @@ def test_final_patch_xnas_partial_verification_consistency() -> None:
 def test_final_patch_xnys_remains_fully_verified(yr: int) -> None:
     nyse = USEquityCalendarAdapter(calendar_id="XNYS", effective_year=yr)
     assert nyse.metadata.verification_status == "VERIFIED"
-    assert nyse.metadata.verified_years == frozenset(range(2019, 2029))
+    assert nyse.metadata.verified_years == frozenset(range(2006, 2029))  # 2006-2018 promoted 2026-12-08
     assert nyse.version_for_year(yr, require_verified=True) == f"{yr}.1"
     ord_day = date(yr, 1, 5)
     while ord_day.weekday() >= 5:

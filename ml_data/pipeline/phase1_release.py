@@ -71,6 +71,8 @@ def build(cfg: Mapping[str, Any], output_dir: Path) -> Dict[str, Any]:
     for k in ("benchmark", "tests"):
         if cfg.get(k):
             pin(cfg[k])
+    for ep in cfg.get("extra_pins") or []:
+        pin(ep)
     datasets: List[Dict[str, Any]] = []
     per: Dict[str, Dict[str, Any]] = {}
     for g in cfg["groups"]:
@@ -80,15 +82,22 @@ def build(cfg: Mapping[str, Any], output_dir: Path) -> Dict[str, Any]:
         for r in cls:
             by_cls[r["symbol"]][r["classification"]] += 1
         dcg = json.loads(pin(g["dcg"]).read_text(encoding="utf-8")) if g.get("dcg") else {"per_symbol": {}}
-        rep = json.loads(pin(g["replay"]).read_text(encoding="utf-8")) if g.get("replay") else {}
-        rep_sym = rep.get("symbol_verification", {})
-        ca = Path(g["ca_dir"]) if g.get("ca_dir") else None
-        ca_build = json.loads(pin(ca / "reports" / "adjustment_build_report.json").read_text(encoding="utf-8")) if ca else {}
-        if ca:
+        rep_paths = list(g.get("replays") or ([g["replay"]] if g.get("replay") else []))
+        rep_sym: Dict[str, Any] = {}
+        for rp in rep_paths:
+            rep = json.loads(pin(rp).read_text(encoding="utf-8"))
+            rep_sym.update(rep.get("symbol_verification") or {})
+        ca_paths = [Path(p) for p in (g.get("ca_dirs") or ([g["ca_dir"]] if g.get("ca_dir") else []))]
+        ca_sym: Dict[str, Dict[str, Any]] = {}
+        ca_of_sym: Dict[str, Path] = {}
+        for ca in ca_paths:
+            ca_build = json.loads(pin(ca / "reports" / "adjustment_build_report.json").read_text(encoding="utf-8"))
             pin(ca / "reports" / "cohort_corporate_actions_summary.json")
             pin(ca / "adjustments" / "adjustment_factor_ledger.json")
             pin(ca / "normalized" / "corporate_actions_normalized.json")
-        ca_sym = ca_build["per_symbol"] if ca else {}
+            for c_sym, c_info in (ca_build.get("per_symbol") or {}).items():
+                ca_sym[c_sym] = c_info
+                ca_of_sym[c_sym] = ca
         for sym, segs in sorted(_segments(root).items()):
             if sym not in states:
                 continue
@@ -108,12 +117,13 @@ def build(cfg: Mapping[str, Any], output_dir: Path) -> Dict[str, Any]:
                         first = min(filter(None, [first, info["actual_start_utc"]]), default=None)
                         last = max(filter(None, [last, info["actual_end_utc"]]), default=None)
             adj_modes = {}
-            if ca and sym in ca_sym:
+            if sym in ca_sym:
+                sym_ca = ca_of_sym[sym]
                 for mode in ADJ_MODES:
                     mi = (ca_sym[sym].get("modes") or {}).get(mode) or {}
                     if mi.get("status") == "BUILT_AND_VERIFIED":
                         for tf in ("5m", "15m", "1h"):
-                            mp = ca / "research" / "manifests" / f"v2_{sym.lower()}_{mode.lower()}_res_{tf}" / "v1.json"
+                            mp = sym_ca / "research" / "manifests" / f"v2_{sym.lower()}_{mode.lower()}_res_{tf}" / "v1.json"
                             info = _manifest_info(mp)
                             datasets.append({"symbol": sym, "group": g["name"], "kind": f"adjusted_{mode}_{tf}", **info})
                     adj_modes[mode] = mi.get("status", "NOT_BUILT")

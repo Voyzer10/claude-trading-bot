@@ -1,0 +1,242 @@
+"""Alpaca (Basic, free plan) adapter for the provider-independent contracts.
+
+Wraps the existing, unchanged ``ml_data.us.historical.AlpacaHistoricalStocks`` / ``AlpacaDataClient``:
+
+* never constructs a client and never reads credentials: the caller injects a configured instance;
+* refuses an injected bars client that would persist raw pages (``checkpoint_dir``) unless the descriptor's storage
+  rights are PERMITTED (owner decision O-2 is still open, so the default is NOT_CONFIRMED);
+* declares only what the existing code implements: BARS (1m/5m/15m/1h; feeds sip/iex; raw/split/dividend/all) and
+  SECURITY_METADATA (``/v2/assets``, in memory). Trades/quotes for stocks are not implemented by the existing client
+  and are therefore NOT declared (fail closed);
+* coverage and limits come from Alpaca's public plan documentation (read 2026-12-08), so entitlement is
+  ``ASSUMED_FROM_PUBLIC_DOCS`` until an account-level probe (step A1) confirms it;
+* maps Alpaca exceptions to the provider error taxonomy and enforces half-open ``[start, end)`` bars (the existing
+  parser keeps a bar stamped exactly at ``end``; the adapter drops it and counts it as out of range).
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from .contracts import (
+    CANONICAL_TIMEFRAMES,
+    BarsRequest,
+    BarsResult,
+    CapabilityDeclaration,
+    DataKind,
+    EntitlementError,
+    EntitlementStatus,
+    LatencyMode,
+    LicenceTerms,
+    MalformedResponseError,
+    PaginationIncompleteError,
+    PermanentProviderError,
+    ProviderBar,
+    ProviderDescriptor,
+    ProviderPolicyError,
+    RateLimitedError,
+    RateLimitPolicy,
+    RequestValidationError,
+    SecurityRecord,
+    StorageRights,
+    Support,
+    TransientProviderError,
+)
+from .policy import authorize_bars_request, require_persistent_storage, require_free_provider
+from .symbols import normalize_symbol, to_provider_symbol
+
+UTC = timezone.utc
+ALPACA_PROVIDER_ID = "alpaca"
+ALPACA_ADAPTER_VERSION = "alpaca-adapter-1.0.0"
+ALPACA_DOCS = "https://docs.alpaca.markets/docs/about-market-data-api"
+_TF_TO_ALPACA = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "1h": "1Hour"}
+_ADJ_TO_ALPACA = {"raw": "raw", "split": "split", "dividend": "dividend", "all": "all"}
+
+
+IMPLEMENTED_TIMEFRAMES = ("1m", "5m", "15m", "1h")
+IMPLEMENTED_FEEDS = ("sip", "iex")
+IMPLEMENTED_ADJUSTMENTS = ("raw", "split", "dividend", "all")
+
+
+def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
+                            feeds: Sequence[str] = IMPLEMENTED_FEEDS,
+                            timeframes: Sequence[str] = IMPLEMENTED_TIMEFRAMES,
+                            entitlement_confirmation_ref: Optional[str] = None) -> ProviderDescriptor:
+    """Descriptor for Alpaca's free Basic plan.
+
+    * feeds/timeframes are configurable but only as subsets of what the wrapped client implements;
+    * storage is PERMITTED only with an explicit owner confirmation ref (O-2), otherwise NOT_CONFIRMED;
+    * entitlement is CONFIRMED only with a ref to an authorised account probe (A1), otherwise ASSUMED_FROM_PUBLIC_DOCS;
+    * point-in-time and delisted coverage stay UNKNOWN until measured.
+    """
+    bad_f = [f for f in feeds if f not in IMPLEMENTED_FEEDS]
+    bad_t = [t for t in timeframes if t not in IMPLEMENTED_TIMEFRAMES]
+    if bad_f or bad_t or not feeds or not timeframes:
+        raise ProviderPolicyError(f"unsupported Alpaca feeds {bad_f} / timeframes {bad_t} (or empty selection)")
+    storage = StorageRights.PERMITTED if storage_confirmation_ref else StorageRights.NOT_CONFIRMED
+    ent = EntitlementStatus.CONFIRMED if entitlement_confirmation_ref else EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS
+    return ProviderDescriptor(
+        provider_id=ALPACA_PROVIDER_ID,
+        adapter_version=ALPACA_ADAPTER_VERSION,
+        plan="BASIC_FREE",
+        is_paid=False,
+        network_required=True,
+        capabilities=(
+            CapabilityDeclaration(
+                kind=DataKind.BARS, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(minutes=15),
+                entitlement=ent, source=ALPACA_DOCS, timeframes=tuple(timeframes), feeds=tuple(feeds),
+                adjustments=IMPLEMENTED_ADJUSTMENTS, exchanges=("US_CONSOLIDATED",),
+                latency_mode=LatencyMode.HISTORICAL_ONLY,
+                pagination="next_page_token; max 10000 points/page; repeated token or page cap -> incomplete (fail closed)",
+                point_in_time=Support.UNKNOWN, delisted_coverage=Support.UNKNOWN,
+                known_limitations=(
+                    "Basic plan history 'Since 2016' (public docs, not account-verified)",
+                    "latest 15 minutes restricted on Basic",
+                    "iex feed is a single venue: volume not comparable with SIP",
+                    "delisted-symbol coverage unmeasured",
+                    "entitlement assumed from public docs until an authorised account probe (A1)",
+                ),
+                notes="Rate limit 200 calls/min on Basic (public docs, 2026-12-08)."),
+            CapabilityDeclaration(
+                kind=DataKind.SECURITY_METADATA, coverage_start=date(2016, 1, 1), coverage_end_lag=timedelta(0),
+                entitlement=ent, source="https://docs.alpaca.markets/reference/get-v2-assets",
+                latency_mode=LatencyMode.REALTIME, pagination="single response (no pagination)",
+                point_in_time=Support.NOT_SUPPORTED, delisted_coverage=Support.UNKNOWN,
+                known_limitations=("current snapshot only; not a point-in-time listing history",),
+                notes="active + inactive asset lists, held in memory"),
+        ),
+        licence=LicenceTerms(
+            storage_rights=storage, redistribution_allowed=False, terms_source="Owner's Alpaca account agreement (not readable here)",
+            terms_verified_on=None, owner_confirmation_ref=storage_confirmation_ref,
+            notes="Owner decision O-2 (local storage for personal research) pending unless a confirmation ref is set."),
+        rate_limit=RateLimitPolicy(requests_per_minute=200, max_retries=2, base_backoff_s=1.0, max_backoff_s=30.0),
+    )
+
+
+def _map_alpaca_error(exc: Exception) -> Exception:
+    from ..us.exceptions import (
+        AlpacaAuthError,
+        AlpacaBlockedEndpointError,
+        AlpacaInputError,
+        AlpacaPaginationIncompleteError,
+        AlpacaRateLimitError,
+        AlpacaSubscriptionError,
+    )
+
+    msg = str(exc)[:300]
+    if isinstance(exc, AlpacaRateLimitError):
+        return RateLimitedError(msg)
+    if isinstance(exc, (AlpacaSubscriptionError, AlpacaAuthError)):
+        return EntitlementError(msg)
+    if isinstance(exc, AlpacaPaginationIncompleteError):
+        return PaginationIncompleteError(msg)
+    if isinstance(exc, AlpacaBlockedEndpointError):
+        return ProviderPolicyError(msg)
+    if isinstance(exc, AlpacaInputError):
+        return RequestValidationError(msg)
+    low = msg.lower()
+    if "malformed" in low or "invalid ohlc" in low or "negative volume" in low:
+        return MalformedResponseError(msg)
+    if "timeout" in low or "connection" in low:
+        return TransientProviderError(msg)
+    return PermanentProviderError(msg)
+
+
+class AlpacaBarsAdapter:
+    """HistoricalBarsProvider over an injected AlpacaHistoricalStocks instance."""
+
+    def __init__(self, historical: Any, *, descriptor: Optional[ProviderDescriptor] = None,
+                 now_fn: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        from ..us.historical import AlpacaHistoricalStocks
+
+        if not isinstance(historical, AlpacaHistoricalStocks):
+            raise ProviderPolicyError("an injected AlpacaHistoricalStocks instance is required (no implicit client/credentials)")
+        self._d = descriptor or alpaca_basic_descriptor()
+        require_free_provider(self._d)
+        if getattr(historical, "checkpoint_dir", None):
+            require_persistent_storage(self._d, purpose="alpaca raw-page checkpoints")
+        self._h = historical
+        self._now = now_fn
+
+    @property
+    def descriptor(self) -> ProviderDescriptor:
+        return self._d
+
+    def fetch_bars(self, request: BarsRequest) -> BarsResult:
+        from ..us.exceptions import AlpacaAdapterError
+
+        authorize_bars_request(self._d, request, now_utc=self._now())
+        provider_syms = [to_provider_symbol(s, class_separator=".") for s in request.symbols]
+        try:
+            res = self._h.fetch_bars(provider_syms, timeframe=_TF_TO_ALPACA[request.timeframe], start=request.start_utc,
+                                     end=request.end_utc, feed=request.feed, adjustment=_ADJ_TO_ALPACA[request.adjustment])
+        except AlpacaAdapterError as exc:
+            raise _map_alpaca_error(exc) from exc
+        if not res.pagination_complete:
+            raise PaginationIncompleteError(f"alpaca pagination incomplete after {res.pages_fetched} pages")
+        step = CANONICAL_TIMEFRAMES[request.timeframe]
+        out: Dict[str, Tuple[ProviderBar, ...]] = {}
+        oor = res.out_of_range_dropped
+        for sym in request.symbols:
+            rows: List[ProviderBar] = []
+            for b in res.bars_by_symbol.get(to_provider_symbol(sym, class_separator="."), []):
+                if not (request.start_utc <= b.ts_utc < request.end_utc):
+                    oor += 1
+                    continue
+                rows.append(ProviderBar(
+                    symbol=sym, timeframe=request.timeframe, start_utc=b.ts_utc, end_utc=b.ts_utc + step,
+                    open=b.open, high=b.high, low=b.low, close=b.close, volume=Decimal(int(b.volume)),
+                    provider_id=ALPACA_PROVIDER_ID, feed=b.feed, adjustment=request.adjustment,
+                    source_record_id=f"alpaca:{b.feed}:{b.adjustment}:{sym}:{b.ts_utc.isoformat()}",
+                    trade_count=b.trade_count, vwap=b.vwap))
+            out[sym] = tuple(rows)
+        unexpected = sorted(set(res.bars_by_symbol) - {to_provider_symbol(s, class_separator=".") for s in request.symbols})
+        notes = (f"unexpected symbols in response ignored: {unexpected}",) if unexpected else ()
+        return BarsResult(provider_id=ALPACA_PROVIDER_ID, request=request, bars_by_symbol=out,
+                          pages_fetched=res.pages_fetched, pagination_complete=True,
+                          duplicates_dropped=res.duplicates_dropped, out_of_range_dropped=oor, notes=notes,
+                          descriptor_sha256=self._d.sha256, adapter_version=self._d.adapter_version)
+
+
+class AlpacaSecurityMetadataAdapter:
+    """SecurityMetadataProvider over an injected AlpacaDataClient (in-memory; no raw snapshot persisted)."""
+
+    def __init__(self, client: Any, *, descriptor: Optional[ProviderDescriptor] = None,
+                 now_fn: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+        from ..us.client import AlpacaDataClient
+
+        if not isinstance(client, AlpacaDataClient):
+            raise ProviderPolicyError("an injected AlpacaDataClient instance is required (no implicit client/credentials)")
+        self._d = descriptor or alpaca_basic_descriptor()
+        require_free_provider(self._d)
+        self._c, self._now = client, now_fn
+
+    @property
+    def descriptor(self) -> ProviderDescriptor:
+        return self._d
+
+    def list_securities(self) -> Tuple[SecurityRecord, ...]:
+        from ..universes.security_master import normalize_exchange_mic
+        from ..us.exceptions import AlpacaAdapterError
+
+        self._d.capability(DataKind.SECURITY_METADATA)
+        as_of = self._now()
+        out: List[SecurityRecord] = []
+        for status in ("active", "inactive"):
+            try:
+                resp = self._c.request("trading", "/v2/assets", params={"status": status, "asset_class": "us_equity"})
+            except AlpacaAdapterError as exc:
+                raise _map_alpaca_error(exc) from exc
+            if not isinstance(resp.body, list):
+                raise MalformedResponseError("/v2/assets body must be a list")
+            for a in resp.body:
+                try:
+                    sym = normalize_symbol(str(a["symbol"]))
+                except (KeyError, RequestValidationError):
+                    continue  # unsupported symbol shapes are skipped, never guessed
+                out.append(SecurityRecord(symbol=sym, name=str(a.get("name") or ""),
+                                          exchange_mic=normalize_exchange_mic(str(a.get("exchange") or "UNKNOWN")),
+                                          security_class=str(a.get("class") or ""), status=status.upper(),
+                                          provider_id=ALPACA_PROVIDER_ID, provider_asset_id=str(a.get("id") or ""), as_of_utc=as_of))
+        return tuple(sorted(out, key=lambda r: (r.symbol, r.status)))

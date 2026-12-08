@@ -45,7 +45,36 @@ class LabelEngine:
 
         out: List[LabelRecord] = []
         for iid in sorted(by_inst):
-            bars = sorted(by_inst[iid], key=lambda x: x.timestamp_start_utc)
+            bars = by_inst[iid]
+            for idx, b in enumerate(bars):
+                if (
+                    b.timestamp_start_utc.tzinfo is None
+                    or b.timestamp_start_utc.utcoffset() is None
+                    or b.timestamp_end_utc.tzinfo is None
+                    or b.timestamp_end_utc.utcoffset() is None
+                ):
+                    raise ValueError(f"Candle timestamps for {iid} must be timezone-aware")
+                if b.timestamp_end_utc <= b.timestamp_start_utc:
+                    raise ValueError(
+                        f"Malformed candle interval for {iid}: "
+                        f"end {b.timestamp_end_utc.isoformat()} <= start {b.timestamp_start_utc.isoformat()}"
+                    )
+                if idx > 0:
+                    prev = bars[idx - 1]
+                    if b.timestamp_start_utc == prev.timestamp_start_utc:
+                        raise ValueError(
+                            f"Duplicate candle timestamp_start_utc for {iid}: {b.timestamp_start_utc.isoformat()}"
+                        )
+                    if b.timestamp_start_utc < prev.timestamp_start_utc:
+                        raise ValueError(
+                            f"Reversed/out-of-order candle timestamp_start_utc for {iid}: "
+                            f"{b.timestamp_start_utc.isoformat()} < {prev.timestamp_start_utc.isoformat()}"
+                        )
+                    if b.timestamp_start_utc < prev.timestamp_end_utc:
+                        raise ValueError(
+                            f"Overlapping candle intervals for {iid}: "
+                            f"{prev.timestamp_end_utc.isoformat()} > {b.timestamp_start_utc.isoformat()}"
+                        )
             n = len(bars)
             for i, dec_bar in enumerate(bars):
                 spec = self.spec_resolver.resolve(iid, dec_bar.timestamp_end_utc) if self.spec_resolver else None

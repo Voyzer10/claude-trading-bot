@@ -54,8 +54,8 @@ from . import security_identity_evidence as SI
 
 UTC = timezone.utc
 NY = ZoneInfo("America/New_York")
-ADJ_VERSION = "identity-closure-v4.1"
-MASTER_VERSION = "security_master_v4_1"
+ADJ_VERSION = "identity-closure-v4.2"
+MASTER_VERSION = "security_master_v4_2"
 PREDECESSOR_REMOVAL_WINDOW = (-10, 5)        # days around the succession date
 EXCHANGE_TEXT = (("nasdaq", "XNAS"), ("new york stock exchange", "XNYS"), ("nyse arca", "ARCX"), ("nyse", "XNYS"))
 TRANSFER_PAIR_MAX_DAYS = 5
@@ -195,11 +195,11 @@ def ny_midnight(d: date) -> datetime:
 
 def stated_ticker_change_date(text: str, sym: str) -> Optional[str]:
     """Effective date of a change to ticker ``sym`` as stated by the document itself, or None."""
-    m = re.search(rf"(?:began|begin|commenced|commence) trading[^.]{{0,120}}[\"“]{re.escape(sym)}[\"”][^.]{{0,80}}?"
+    m = re.search(rf"(?:began|begin|commenced|commence) trading[^.]{{0,120}}[\"“'‘]{re.escape(sym)}[\"”'’][^.]{{0,80}}?"
                   r"(?:on|effective) ([A-Z][a-z]+ \d{1,2}, \d{4})", text)
     if m:
         return datetime.strptime(m.group(1), "%B %d, %Y").date().isoformat()
-    m2 = re.search(rf"chang\w*[^.]{{0,160}}ticker symbol to [\"“]{re.escape(sym)}[\"”]", text)
+    m2 = re.search(rf"chang\w*[^.]{{0,160}}ticker symbol to [\"“'‘]{re.escape(sym)}[\"”'’]", text)
     if m2:
         dates = re.findall(r"\bOn ([A-Z][a-z]+ \d{1,2}, \d{4})", text[max(0, m2.start() - 1500):m2.start()])
         if dates:
@@ -753,7 +753,7 @@ def run(*, closure_dir: Path, output_dir: Path) -> Dict[str, Any]:
     (output_dir / "etf_benchmark_registry.json").write_bytes(eb)
     files = sorted(p for p in output_dir.rglob("*") if p.is_file())
     manifest = {"master_version": MASTER_VERSION, "adjudication_version": ADJ_VERSION,
-                "supersedes": "security_master_v4 (kept unchanged; v3 also unchanged)",
+                "supersedes": "security_master_v4_1 (kept unchanged; v4 and v3 also unchanged)",
                 "equity_master_content_sha256": man["security_master_content_sha256"],
                 "instrument_count": len(new_master.securities) + len(etf), "equity_records": len(new_master.securities),
                 "etf_records": len(etf), "counts": adj["counts"],
