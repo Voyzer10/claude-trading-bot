@@ -174,8 +174,17 @@ jobs:
           python -B -m ml_data.calendars audit --market us_equity --year 2026
           python -B -m ml_data.calendars audit --market us_futures --year 2026
           python -B -m ml_data.calendars audit --market crypto
+      # The phase3 / phase4 research suites and the Phase 1 replay test are excluded (owner decision OD-3): they read
+      # stored market data or fit models, and need numpy / pandas / scipy / scikit-learn, which the core job does not
+      # install.
       - name: Run Phase 1 ml_data test suite
-        run: python -B -m pytest -q -p no:cacheprovider ml_data/tests --ignore=ml_data/tests/simulator --ignore=ml_data/tests/labels
+        run: >-
+          python -B -m pytest -q -p no:cacheprovider ml_data/tests
+          --ignore=ml_data/tests/simulator --ignore=ml_data/tests/labels
+          --ignore=ml_data/tests/phase3 --ignore=ml_data/tests/phase3_diagnostics
+          --ignore=ml_data/tests/phase3_prospective --ignore=ml_data/tests/phase3_research
+          --ignore=ml_data/tests/phase4_strategy_research
+          --ignore=ml_data/tests/pipeline/test_phase1_replay_asset_class.py
 
   ml_data_mlflow:
     name: ML experiment tracking (optional MLflow extra, real local server)
