@@ -1,0 +1,199 @@
+"""Canonical bar input for the harness: validated per-symbol series and a causal (no-lookahead) view.
+
+Bars come from ``storage.canonical_schema.CanonicalCandle`` or ``providers.ProviderBar`` records (any provider);
+the harness never fetches data itself. Every bar must lie inside a verified regular session of its exchange, be
+strictly ordered, have the declared timeframe/adjustment, and start before the sealed 2026+ partition.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Dict, Iterable, List, Sequence, Tuple
+
+from ..us.config import NY_TZ
+from .spec import DEVELOPMENT_CUTOFF_UTC
+
+UTC = timezone.utc
+TIMEFRAME_STEP = {"1m": timedelta(minutes=1), "5m": timedelta(minutes=5), "15m": timedelta(minutes=15), "1h": timedelta(hours=1)}
+
+
+class HarnessDataError(ValueError):
+    """Input bars violate the harness data contract."""
+
+
+class HoldoutDataError(HarnessDataError):
+    """Input bars reach into the sealed 2026+ partition."""
+
+
+class LookaheadError(RuntimeError):
+    """A strategy tried to read a bar after the current decision bar."""
+
+
+@dataclass(frozen=True)
+class HarnessBar:
+    symbol: str
+    exchange: str
+    timeframe: str
+    adjustment: str
+    start_utc: datetime
+    end_utc: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+    source_record_id: str
+
+    def __post_init__(self) -> None:
+        for n in ("open", "high", "low", "close", "volume"):
+            v = getattr(self, n)
+            if isinstance(v, bool) or not isinstance(v, Decimal) or not v.is_finite():
+                raise HarnessDataError(f"{n} must be a finite Decimal")
+        for n in ("start_utc", "end_utc"):
+            t = getattr(self, n)
+            if not isinstance(t, datetime) or t.tzinfo is None or t.utcoffset() != timedelta(0):
+                raise HarnessDataError(f"{n} must be a UTC-aware datetime")
+        if self.timeframe not in TIMEFRAME_STEP or self.end_utc - self.start_utc != TIMEFRAME_STEP[self.timeframe]:
+            raise HarnessDataError("bar duration does not match its timeframe")
+        if not (self.low > 0 and self.low <= min(self.open, self.close) and self.high >= max(self.open, self.close)):
+            raise HarnessDataError(f"invalid OHLC for {self.symbol} at {self.start_utc.isoformat()}")
+        if self.volume < 0:
+            raise HarnessDataError("negative volume")
+
+    @property
+    def session_date(self) -> date:
+        return self.start_utc.astimezone(NY_TZ).date()
+
+    def fingerprint_row(self) -> List[str]:
+        return [self.symbol, self.start_utc.isoformat(), str(self.open), str(self.high), str(self.low), str(self.close),
+                str(self.volume), self.source_record_id]
+
+    @classmethod
+    def from_canonical(cls, c: Any) -> "HarnessBar":
+        """From ml_data.storage.canonical_schema.CanonicalCandle (its own validation has already run)."""
+        exch = str(c.calendar_id).upper()
+        if exch not in ("XNYS", "XNAS"):
+            raise HarnessDataError(f"canonical candle calendar {c.calendar_id!r} is not a supported US equity calendar")
+        return cls(symbol=str(c.instrument_id).split(":")[-1], exchange=exch, timeframe=c.timeframe,
+                   adjustment=c.adjustment_mode, start_utc=c.timestamp_start_utc, end_utc=c.timestamp_end_utc,
+                   open=c.open, high=c.high, low=c.low, close=c.close, volume=c.volume, source_record_id=c.source_record_id)
+
+    @classmethod
+    def from_provider_bar(cls, b: Any, *, exchange: str) -> "HarnessBar":
+        """From ml_data.providers.ProviderBar (any provider adapter)."""
+        return cls(symbol=b.symbol, exchange=exchange, timeframe=b.timeframe, adjustment=b.adjustment,
+                   start_utc=b.start_utc, end_utc=b.end_utc, open=b.open, high=b.high, low=b.low, close=b.close,
+                   volume=b.volume, source_record_id=b.source_record_id)
+
+
+class BarSeries:
+    """Validated, strictly ordered regular-session bars for one symbol."""
+
+    def __init__(self, symbol: str, exchange: str, timeframe: str, adjustment: str, bars: Iterable[HarnessBar], *,
+                 data_end_exclusive_utc: datetime) -> None:
+        from ..calendars.us_equity import USEquityCalendarAdapter
+
+        if data_end_exclusive_utc > DEVELOPMENT_CUTOFF_UTC:
+            raise HoldoutDataError("data window may not extend into the sealed 2026+ partition")
+        rows = list(bars)
+        cal = USEquityCalendarAdapter(calendar_id=exchange).inner
+        self._sessions: Dict[date, Tuple[datetime, datetime]] = {}
+        prev = None
+        for b in rows:
+            if (b.symbol, b.exchange, b.timeframe, b.adjustment) != (symbol, exchange, timeframe, adjustment):
+                raise HarnessDataError(f"bar identity mismatch in series {symbol}: {b.symbol}/{b.exchange}/{b.timeframe}/{b.adjustment}")
+            if b.start_utc >= DEVELOPMENT_CUTOFF_UTC or b.end_utc > DEVELOPMENT_CUTOFF_UTC:
+                raise HoldoutDataError(f"{symbol} bar at {b.start_utc.isoformat()} is in the sealed 2026+ partition")
+            if b.end_utc > data_end_exclusive_utc:
+                raise HarnessDataError(f"{symbol} bar at {b.start_utc.isoformat()} is after the frozen evaluation window")
+            if prev is not None and b.start_utc < prev.end_utc:
+                raise HarnessDataError(f"{symbol} bars are not strictly ordered / overlap at {b.start_utc.isoformat()}")
+            d = b.session_date
+            if d not in self._sessions:
+                sb = cal.session_bounds(d, require_verified=True)
+                if sb is None:
+                    raise HarnessDataError(f"{symbol} bar on {d} is not in a verified {exchange} session")
+                self._sessions[d] = (sb[0].astimezone(UTC), sb[1].astimezone(UTC))
+            o, c = self._sessions[d]
+            if not (o <= b.start_utc and b.end_utc <= c):
+                raise HarnessDataError(f"{symbol} bar at {b.start_utc.isoformat()} is outside the regular session")
+            prev = b
+        self.symbol, self.exchange, self.timeframe, self.adjustment = symbol, exchange, timeframe, adjustment
+        self.step = TIMEFRAME_STEP[timeframe]
+        self.bars: Tuple[HarnessBar, ...] = tuple(rows)
+
+    def session_bounds(self, d: date) -> Tuple[datetime, datetime]:
+        return self._sessions[d]
+
+    def __len__(self) -> int:
+        return len(self.bars)
+
+    def fingerprint(self) -> str:
+        h = hashlib.sha256()
+        h.update(json.dumps([self.symbol, self.exchange, self.timeframe, self.adjustment]).encode())
+        for b in self.bars:
+            h.update(json.dumps(b.fingerprint_row()).encode())
+        return h.hexdigest()
+
+
+def dataset_fingerprint(series: Sequence[BarSeries]) -> str:
+    return hashlib.sha256(json.dumps(sorted((s.symbol, s.fingerprint()) for s in series)).encode()).hexdigest()
+
+
+class CausalBarView:
+    """Read-only view of bars[0..index]; any access beyond the decision bar raises LookaheadError."""
+
+    __slots__ = ("_series", "_index")
+
+    def __init__(self, series: BarSeries, index: int) -> None:
+        if not 0 <= index < len(series):
+            raise IndexError("decision index out of range")
+        self._series, self._index = series, index
+
+    @property
+    def symbol(self) -> str:
+        return self._series.symbol
+
+    @property
+    def index(self) -> int:
+        return self._index
+
+    @property
+    def current(self) -> HarnessBar:
+        return self._series.bars[self._index]
+
+    def __len__(self) -> int:
+        return self._index + 1
+
+    def __getitem__(self, i: int) -> HarnessBar:
+        if not isinstance(i, int) or isinstance(i, bool):
+            raise TypeError("integer index required (slices are not supported; use history())")
+        j = i if i >= 0 else self._index + 1 + i
+        if j > self._index:
+            raise LookaheadError(f"bar {j} is after the decision bar {self._index}")
+        if j < 0:
+            raise IndexError("index before the first bar")
+        return self._series.bars[j]
+
+    def history(self, n: int) -> Tuple[HarnessBar, ...]:
+        """The last n bars up to and including the decision bar (fewer at the start of the series)."""
+        if n < 1:
+            raise ValueError("n must be >= 1")
+        return self._series.bars[max(0, self._index + 1 - n): self._index + 1]
+
+    def session_bars(self) -> Tuple[HarnessBar, ...]:
+        """Bars of the current session up to and including the decision bar."""
+        d = self.current.session_date
+        out: List[HarnessBar] = []
+        for j in range(self._index, -1, -1):
+            b = self._series.bars[j]
+            if b.session_date != d:
+                break
+            out.append(b)
+        return tuple(reversed(out))
+
+    def session_open_utc(self) -> datetime:
+        return self._series.session_bounds(self.current.session_date)[0]
