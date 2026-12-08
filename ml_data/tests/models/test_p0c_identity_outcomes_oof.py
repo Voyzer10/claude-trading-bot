@@ -333,6 +333,7 @@ def test_p0c_multi_instrument_multi_horizon_and_validated_gate_e2e(tmp_path: Pat
         run_id="multi-p0c-run",
         output_dir=str(tmp_path / "ml_multi"),
         holdout_ledger_path=str(tmp_path / "test_p0c_holdout_ledger.sqlite3"),
+        isolated_test_ledger=True,
         validation_artifact=art_path,
     )
     assert rep.diagnostic_mode is False

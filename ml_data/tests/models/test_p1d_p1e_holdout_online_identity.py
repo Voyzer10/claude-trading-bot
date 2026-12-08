@@ -107,6 +107,7 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
         output_dir=str(tmp_path / "out1"),
         validation_artifact=art_path,
         holdout_ledger_path=shared_ledger,
+        isolated_test_ledger=True,
     )
     assert rep1.holdout_evaluated is True
     assert rep1.holdout_metrics is not None
@@ -131,6 +132,7 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
             output_dir=str(tmp_path / "out2"),
             validation_artifact=art_path,
             holdout_ledger_path=shared_ledger,
+            isolated_test_ledger=True,
         )
 
     # Supplying an overlapping test/holdout label stream into online learner fails closed
@@ -151,6 +153,7 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
             output_dir=str(tmp_path / "out_overlap"),
             validation_artifact=art_path,
             holdout_ledger_path=str(tmp_path / "ledger_overlap.sqlite3"),
+            isolated_test_ledger=True,
             post_evaluation_stream=[overlap_rec],
         )
 
@@ -199,6 +202,7 @@ def test_p1d_holdout_evaluated_once_and_online_learner_blocked_from_eval_labels(
         output_dir=str(tmp_path / "out_post"),
         validation_artifact=art_path,
         holdout_ledger_path=str(tmp_path / "ledger_post.sqlite3"),
+        isolated_test_ledger=True,
         post_evaluation_stream=post_labels,
         post_evaluation_snapshots=post_snaps,
     )

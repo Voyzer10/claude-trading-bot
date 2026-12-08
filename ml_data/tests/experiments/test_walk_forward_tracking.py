@@ -70,7 +70,7 @@ def pipeline_kwargs(tmp_path: Path, out: str = "out") -> Dict[str, Any]:
     return dict(candles_5m=bars_5m, candles_15m=bars_15m, candles_1h=bars_1h, label_config=lcfg,
                 execution_contract=contract, protocol_config=vcfg, thresholds=thresholds, policy_artifact=policy,
                 dataset_id="multi_p0c_pilot", run_id="wf-smoke", output_dir=str(tmp_path / out),
-                holdout_ledger_path=str(tmp_path / f"{out}_holdout_ledger.sqlite3"),
+                holdout_ledger_path=str(tmp_path / f"{out}_holdout_ledger.sqlite3"), isolated_test_ledger=True,
                 validation_artifact=art_path)
 
 

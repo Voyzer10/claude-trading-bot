@@ -340,6 +340,7 @@ def test_p1h_calibration_honesty_proxy_benchmark_and_provenance(tmp_path: Path) 
         thresholds=thresholds, policy_artifact=policy_art, dataset_id="multi_p0c_pilot",
         run_id="p1h-run", output_dir=str(tmp_path / "p1h_out"),
         holdout_ledger_path=str(tmp_path / "test_p1h_holdout_ledger.sqlite3"),
+        isolated_test_ledger=True,
         validation_artifact=art_path,
     )
     assert rep.calibration_status == "CALIBRATED_TEMPERATURE_SCALING"

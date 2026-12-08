@@ -15,6 +15,61 @@ CANONICAL_HOLDOUT_LEDGER_PATH: _Path = (
     _Path(__file__).resolve().parents[2] / "local_market_data" / "holdout_evaluation_ledger.sqlite3"
 )
 
+HOLDOUT_LEDGER_KIND_CANONICAL = "CANONICAL"
+HOLDOUT_LEDGER_KIND_ISOLATED_TEST = "ISOLATED_TEST"
+HOLDOUT_LEDGER_KIND_DIAGNOSTIC = "DIAGNOSTIC"
+
+
+def _is_canonical_holdout_ledger(path: "_Path") -> bool:
+    """True when ``path`` designates CANONICAL_HOLDOUT_LEDGER_PATH (symlinks, ``..`` and case on Windows normalised)."""
+    return os.path.normcase(str(_Path(path).resolve())) == os.path.normcase(str(CANONICAL_HOLDOUT_LEDGER_PATH.resolve()))
+
+
+def classify_holdout_ledger(
+    holdout_ledger_path: Optional[str],
+    *,
+    unsafe_diagnostic_mode: bool,
+    isolated_test_ledger: bool,
+) -> str:
+    """Fail-closed single-use holdout ledger routing (Stage 0 S0-R02).
+
+    * non-diagnostic, non-isolated (canonical) runs MUST use CANONICAL_HOLDOUT_LEDGER_PATH: a fresh path would
+      silently restart the evaluate-once guarantee;
+    * ``isolated_test_ledger=True`` is an explicit synthetic-test opt-in and may NEVER target the canonical path;
+    * ``unsafe_diagnostic_mode`` may never target the canonical path.
+    """
+    if not isinstance(isolated_test_ledger, bool):
+        raise ValidationProtocolError(
+            f"isolated_test_ledger must be a bool, got {type(isolated_test_ledger).__name__}"
+        )
+    if not isinstance(unsafe_diagnostic_mode, bool):
+        raise ValidationProtocolError(
+            f"unsafe_diagnostic_mode must be a bool, got {type(unsafe_diagnostic_mode).__name__}"
+        )
+    if holdout_ledger_path is None or not str(holdout_ledger_path).strip():
+        raise ValidationProtocolError(
+            "Final holdout evaluation requires an explicit persistent holdout_ledger_path "
+            "(per-output_dir fallback disabled; pass CANONICAL_HOLDOUT_LEDGER_PATH for canonical evaluation "
+            "or an explicit isolated tmp_path ledger with isolated_test_ledger=True for synthetic tests)"
+        )
+    canonical = _is_canonical_holdout_ledger(_Path(holdout_ledger_path))
+    if unsafe_diagnostic_mode:
+        if canonical:
+            raise ValidationProtocolError("unsafe_diagnostic_mode cannot write to CANONICAL_HOLDOUT_LEDGER_PATH")
+        return HOLDOUT_LEDGER_KIND_DIAGNOSTIC
+    if isolated_test_ledger:
+        if canonical:
+            raise ValidationProtocolError(
+                "isolated_test_ledger=True cannot target CANONICAL_HOLDOUT_LEDGER_PATH"
+            )
+        return HOLDOUT_LEDGER_KIND_ISOLATED_TEST
+    if not canonical:
+        raise ValidationProtocolError(
+            "Non-diagnostic final holdout evaluation must use CANONICAL_HOLDOUT_LEDGER_PATH; a different ledger path "
+            "would restart the evaluate-once guarantee (pass isolated_test_ledger=True only for synthetic tests)"
+        )
+    return HOLDOUT_LEDGER_KIND_CANONICAL
+
 from ..charts.hashing import sha256_of_payload
 from ..features.builder import FeatureSnapshot, build_point_in_time_features
 from ..labels import LabelConfig
@@ -371,6 +426,7 @@ def _run_end_to_end_ml_research_pipeline_core(
     evaluate_final_holdout: Optional[bool] = None,
     sealed_holdout_count: Optional[int] = None,
     holdout_ledger_path: Optional[str] = None,
+    isolated_test_ledger: bool = False,
     post_evaluation_stream: Sequence[LabelRecord] = (),
     post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),
     calibrate_on_validation: bool = True,
@@ -487,6 +543,19 @@ def _run_end_to_end_ml_research_pipeline_core(
     if not snapshots:
         raise ValidationProtocolError(
             "Zero valid warmed-up FeatureSnapshots remain after feature-mask and warm-up filtering"
+        )
+
+    # S0-R02: route (and fail closed on) the single-use holdout ledger after the training gate and BEFORE any
+    # labelling, model fitting, artifact or ledger write.
+    if not isinstance(isolated_test_ledger, bool):
+        raise ValidationProtocolError(
+            f"isolated_test_ledger must be a bool, got {type(isolated_test_ledger).__name__}"
+        )
+    if effective_eval_holdout:
+        classify_holdout_ledger(
+            holdout_ledger_path,
+            unsafe_diagnostic_mode=unsafe_diagnostic_mode,
+            isolated_test_ledger=isolated_test_ledger,
         )
 
     snap_by_key: Dict[Tuple[str, datetime], FeatureSnapshot] = {}
@@ -854,6 +923,7 @@ def _run_end_to_end_ml_research_pipeline_core(
     )
 
     holdout_evaluated = False
+    holdout_ledger_kind: Optional[str] = None
     holdout_metrics: Optional[ValidationMetrics] = None
     holdout_decision: Optional[AcceptanceDecision] = None
     if effective_eval_holdout:
@@ -909,17 +979,12 @@ def _run_end_to_end_ml_research_pipeline_core(
             )
         holdout_bind = bind_holdout_samples_to_plan(holdout_samples, plan)
         holdout_metrics = compute_validation_metrics(holdout_samples, binding_report=holdout_bind)
-        if holdout_ledger_path is None or not str(holdout_ledger_path).strip():
-            raise ValidationProtocolError(
-                "Final holdout evaluation requires an explicit persistent holdout_ledger_path "
-                "(per-output_dir fallback disabled; pass CANONICAL_HOLDOUT_LEDGER_PATH for canonical evaluation "
-                "or an explicit isolated tmp_path ledger for synthetic tests)"
-            )
+        holdout_ledger_kind = classify_holdout_ledger(
+            holdout_ledger_path,
+            unsafe_diagnostic_mode=unsafe_diagnostic_mode,
+            isolated_test_ledger=isolated_test_ledger,
+        )
         ledger_p = _Path(holdout_ledger_path)
-        if unsafe_diagnostic_mode and ledger_p.resolve() == CANONICAL_HOLDOUT_LEDGER_PATH.resolve():
-            raise ValidationProtocolError(
-                "unsafe_diagnostic_mode cannot write to CANONICAL_HOLDOUT_LEDGER_PATH"
-            )
         holdout_decision = HoldoutEvaluationLedger(ledger_p).evaluate_once(
             plan=plan,
             holdout_samples=holdout_samples,
@@ -996,6 +1061,7 @@ def _run_end_to_end_ml_research_pipeline_core(
         "run_id": run_id,
         "diagnostic_mode": unsafe_diagnostic_mode,
         "training_gate_verified": not unsafe_diagnostic_mode,
+        "holdout_ledger_kind": holdout_ledger_kind,
         "validation_artifact_sha256": verified_art.artifact_sha256 if verified_art else None,
         "target_horizons": list(horizons_present),
         "outcome_labeling_mode": outcome_labeling_mode,
@@ -1200,6 +1266,7 @@ def run_end_to_end_ml_research_pipeline(
     evaluate_final_holdout: Optional[bool] = None,
     sealed_holdout_count: Optional[int] = None,
     holdout_ledger_path: Optional[str] = None,
+    isolated_test_ledger: bool = False,
     post_evaluation_stream: Sequence[LabelRecord] = (),
     post_evaluation_snapshots: Sequence[FeatureSnapshot] = (),
     calibrate_on_validation: bool = True,
