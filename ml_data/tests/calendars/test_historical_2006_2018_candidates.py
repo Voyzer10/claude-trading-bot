@@ -1,6 +1,9 @@
 """S0-R05: 2006-2018 XNYS/XNAS candidate calendars — cross-checks and fail-closed preservation.
 
-Offline only. The candidates are NOT promoted: verified 2019+ specs and verified_years stay byte-identical.
+Offline only. The candidate specs themselves stay PARTIALLY_VERIFIED (rule-engine cross-check objects). Since the
+2026-12-08 owner-approved promotion, evidence-complete years (XNYS 2006-2018, XNAS 2013-2018) are registered as separate
+VERIFIED_OFFICIAL specs in verified_schedules with archived-source SHA-256 provenance; XNAS 2006-2012 stay fail-closed.
+Verified 2019+ specs stay byte-identical.
 """
 from __future__ import annotations
 
@@ -133,25 +136,62 @@ def test_candidates_are_not_promotable(key) -> None:
     assert H.promotion_blockers(spec)
 
 
-def test_no_candidate_year_counts_as_verified() -> None:
+PROMOTED = {"XNYS": frozenset(range(2006, 2019)), "XNAS": frozenset(range(2013, 2019))}
+FAIL_CLOSED = {cid: frozenset(YEARS) - PROMOTED[cid] for cid in PROMOTED}
+
+
+def test_no_candidate_spec_counts_as_verified() -> None:
     assert H.candidate_verified_years() == frozenset()
-    for cid in ("XNYS", "XNAS"):
-        vy = USEquityCalendarAdapter(calendar_id=cid).inner.verified_years
-        assert not (set(vy) & set(YEARS))
+
+
+@pytest.mark.parametrize("cid", ["XNYS", "XNAS"])
+def test_promoted_historical_years_exact(cid: str) -> None:
+    vy = USEquityCalendarAdapter(calendar_id=cid).inner.verified_years
+    assert set(vy) & set(YEARS) == PROMOTED[cid]
 
 
 @pytest.mark.parametrize("cid", ["XNYS", "XNAS"])
 @pytest.mark.parametrize("year", YEARS)
-def test_require_verified_still_fails_closed_for_2006_2018(cid: str, year: int) -> None:
+def test_require_verified_promoted_or_fail_closed_2006_2018(cid: str, year: int) -> None:
+    inner = USEquityCalendarAdapter(calendar_id=cid).inner
     d = H.candidate_trading_days(year)[40]
-    with pytest.raises(USCalendarError):
-        USEquityCalendarAdapter(calendar_id=cid).inner.session_bounds(d, require_verified=True)
+    if year in FAIL_CLOSED[cid]:
+        with pytest.raises(USCalendarError):
+            inner.session_bounds(d, require_verified=True)
+        return
+    # Promoted: every verified trading day equals the candidate table (incl. 13:00 early closes and closures).
+    day = date(year, 1, 1)
+    while day.year == year:
+        cand = H.candidate_session_bounds_utc(day)
+        got = inner.session_bounds(day, require_verified=True)
+        if cand is None:
+            assert got is None, day
+        else:
+            assert got is not None and (got[0].astimezone(UTC), got[1].astimezone(UTC)) == cand, day
+        day += timedelta(days=1)
 
 
-def test_candidates_not_registered_as_verified_specs() -> None:
-    for m in ("us_equity", "nasdaq"):
-        for y in YEARS:
-            assert (m, y) not in VERIFIED_CALENDAR_SPECS
+@pytest.mark.parametrize("market,cid", [("us_equity", "XNYS"), ("nasdaq", "XNAS")])
+def test_promoted_specs_have_full_provenance(market: str, cid: str) -> None:
+    for y in YEARS:
+        spec = VERIFIED_CALENDAR_SPECS.get((market, y))
+        if y not in PROMOTED[cid]:
+            assert spec is None
+            continue
+        assert spec.verification_status == "VERIFIED_OFFICIAL"
+        assert H.promotion_blockers(spec) == []
+        assert len(spec.source_sha256s) == len(spec.source_evidence_ids) > 0
+        assert all(len(h) == 64 for h in spec.source_sha256s)
+        assert spec.holidays == H.US_EQUITY_HOLIDAYS_2006_2018[y]
+        assert spec.early_closes == H.US_EQUITY_EARLY_CLOSES_2006_2018[y]
+        assert dict(spec.exceptional_closures) == {k: v for k, v in H.EXCEPTIONAL_CLOSURES.items() if int(k[:4]) == y}
+
+
+def test_unscheduled_2009_07_02_extension_recorded_not_applied() -> None:
+    spec = VERIFIED_CALENDAR_SPECS[("us_equity", 2009)]
+    assert spec.special_sessions == {"2009-07-02": ("09:30", "16:15")}
+    b = USEquityCalendarAdapter(calendar_id="XNYS").inner.session_bounds(date(2009, 7, 2), require_verified=True)
+    assert (b[1].hour, b[1].minute) == (16, 0)  # scheduled close kept
 
 
 def test_verified_2019_2025_us_specs_unchanged() -> None:

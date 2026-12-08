@@ -7,6 +7,13 @@ from dataclasses import asdict, dataclass
 from datetime import date, time as dt_time
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
+from .historical_us_equity_provenance import HISTORICAL_VERIFIED_PROVENANCE, STRICT_VERIFICATION_SHA256
+from .us_equity_2006_2018_tables import (
+    EXCEPTIONAL_CLOSURES as _HIST_EXCEPTIONAL_CLOSURES,
+    US_EQUITY_EARLY_CLOSES_2006_2018 as _HIST_EARLY_CLOSES,
+    US_EQUITY_HOLIDAYS_2006_2018 as _HIST_HOLIDAYS,
+)
+
 
 VERIFICATION_STATUSES = frozenset({
     "VERIFIED_OFFICIAL",
@@ -324,7 +331,57 @@ CME_EARLY_CLOSES: Dict[int, Dict[str, str]] = {
     },
 }
 
+# ------------------------------------------------------------------ XNYS 2006-2018 / XNAS 2013-2018 (promoted 2026-12-08)
+# Only years whose strict evidence verification is complete (every holiday, 13:00 early close and unscheduled closure
+# supported by an archived official exchange document, SHA-256 recorded, zero contradictions). XNAS 2006-2012 stay
+# fail-closed (early-close notices not archived). Evidence package: local_market_data/stage2_prep_calendar_backup_gate2c_draft_v1.
+HISTORICAL_VERIFIED_YEARS: Dict[str, FrozenSet[int]] = {
+    m: frozenset(y for (mk, y) in HISTORICAL_VERIFIED_PROVENANCE if mk == m) for m in ("us_equity", "nasdaq")
+}
+# Unscheduled same-day extension (not a scheduled session change; scheduled 09:30-16:00 bounds are kept).
+_HIST_SPECIAL_SESSIONS: Dict[Tuple[str, int], Dict[str, Tuple[str, str]]] = {
+    ("us_equity", 2009): {"2009-07-02": ("09:30", "16:15")},
+}
+_HIST_NOTES: Dict[Tuple[str, int], str] = {
+    ("us_equity", 2006): "2006-12-27: unscheduled NYSE trading halt at 15:56 ET (NYSE closings history); scheduled bounds kept.",
+    ("us_equity", 2009): "2009-07-02: NYSE closed at 16:15 ET to execute orders impacted by system irregularities (unscheduled); scheduled bounds kept.",
+}
+
+
+def _historical_spec(market: str, yr: int) -> VerifiedCalendarSpec:
+    prov = HISTORICAL_VERIFIED_PROVENANCE[(market, yr)]
+    is_nasdaq = market == "nasdaq"
+    exc = tuple((k, v) for k, v in sorted(_HIST_EXCEPTIONAL_CLOSURES.items()) if int(k[:4]) == yr)
+    return VerifiedCalendarSpec(
+        calendar_id="XNAS" if is_nasdaq else "XNYS",
+        market="US",
+        venue="NASDAQ" if is_nasdaq else "NYSE",
+        product_group="US_EQUITIES_OPTIONS",
+        timezone="America/New_York",
+        year=yr,
+        sessions={"regular": "09:30-16:00", "early_close_regular": "09:30-13:00"},
+        holidays=_HIST_HOLIDAYS[yr],
+        early_closes=dict(_HIST_EARLY_CLOSES[yr]),
+        special_sessions=dict(_HIST_SPECIAL_SESSIONS.get((market, yr), {})),
+        source_url=prov["source_urls"][0],
+        source_document_reference=(
+            f"Archived official {'Nasdaq' if is_nasdaq else 'NYSE'} calendar documents ({len(prov['evidence_ids'])} sources; "
+            f"strict verification sha256 {STRICT_VERIFICATION_SHA256[:16]})"
+        ),
+        source_published_at=prov["published_at"],
+        retrieved_at="2026-12-08T00:00:00Z",
+        verified_at="2026-12-08T00:00:00Z",
+        calendar_version=f"{yr}.1-historical",
+        verification_status="VERIFIED_OFFICIAL",
+        notes=_HIST_NOTES.get((market, yr), "Promoted from strict evidence verification; owner-approved 2026-12-08."),
+        source_evidence_ids=tuple(prov["evidence_ids"]),
+        source_sha256s=tuple(prov["sha256s"]),
+        exceptional_closures=exc,
+    )
+
+
 VERIFIED_CALENDAR_SPECS: Dict[Tuple[str, Optional[int]], VerifiedCalendarSpec] = {
+    **{key: _historical_spec(*key) for key in sorted(HISTORICAL_VERIFIED_PROVENANCE)},
     **_NSE_JSON_SPECS,
     ("india", 2027): VerifiedCalendarSpec(
         calendar_id="XNSE",
@@ -459,24 +516,32 @@ def build_verified_us_equity_calendar(calendar_id: str = "XNYS"):
     is_nasdaq = calendar_id.strip().upper() == "XNAS"
     if is_nasdaq:
         years = tuple(range(2019, 2028))
+        hist = tuple(sorted(HISTORICAL_VERIFIED_YEARS["nasdaq"]))
         hols = frozenset(date.fromisoformat(d) for y in years for d in NASDAQ_HOLIDAYS[y])
+        hols |= frozenset(date.fromisoformat(d) for y in hist for d in _HIST_HOLIDAYS[y])
         ec = {
             date.fromisoformat(d): dt_time.fromisoformat(t)
             for y in years
             for d, t in NASDAQ_EARLY_CLOSES[y].items()
         }
+        ec.update({date.fromisoformat(d): dt_time.fromisoformat(t) for y in hist for d, t in _HIST_EARLY_CLOSES[y].items()})
         # Independently verified 2019-2026 via NasdaqTrader alerts, Nasdaq PDFs/pages & SEC SR-NASDAQ-2021-093; 2027 remains PARTIALLY_VERIFIED.
-        ver_years = frozenset(range(2019, 2027))
+        # 2013-2018 promoted 2026-12-08 from archived Nasdaq trader alerts / calendar pages (strict evidence verification).
+        ver_years = frozenset(range(2019, 2027)) | frozenset(hist)
         return USCalendar(holidays=hols, early_closes=ec, verified_years=ver_years)
 
     years = tuple(range(2019, 2029))
+    hist = tuple(sorted(HISTORICAL_VERIFIED_YEARS["us_equity"]))
     hols = frozenset(date.fromisoformat(d) for y in years for d in NYSE_HOLIDAYS[y])
+    hols |= frozenset(date.fromisoformat(d) for y in hist for d in _HIST_HOLIDAYS[y])
     ec = {
         date.fromisoformat(d): dt_time.fromisoformat(t)
         for y in years
         for d, t in NYSE_EARLY_CLOSES[y].items()
     }
-    return USCalendar(holidays=hols, early_closes=ec, verified_years=frozenset(years))
+    ec.update({date.fromisoformat(d): dt_time.fromisoformat(t) for y in hist for d, t in _HIST_EARLY_CLOSES[y].items()})
+    # 2006-2018 promoted 2026-12-08 from archived NYSE / ICE documents (strict evidence verification).
+    return USCalendar(holidays=hols, early_closes=ec, verified_years=frozenset(years) | frozenset(hist))
 
 
 def build_verified_cme_globex_calendar():

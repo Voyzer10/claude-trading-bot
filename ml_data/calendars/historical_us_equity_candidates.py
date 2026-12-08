@@ -1,12 +1,9 @@
 """Candidate (NOT verified) XNYS / XNAS regular-session calendars for 2006-2018 (Stage 0 S0-R05).
 
-Status: ``PARTIALLY_VERIFIED`` candidates. They are deliberately NOT registered in
-``verified_schedules.VERIFIED_CALENDAR_SPECS`` and NOT added to any ``USCalendar.verified_years``, so
-``session_bounds(require_verified=True)`` keeps failing closed for 2006-2018 until promotion.
-
-Why not verified: every verified 2019+ spec in this repository carries primary-source provenance (exchange notices,
-publication dates, and for XNAS SHA-256 hashes of archived source documents). That evidence for 2006-2018 cannot be
-captured offline; capturing it needs a separately authorised source-retrieval step (no market data involved).
+Status: ``PARTIALLY_VERIFIED`` candidates. The candidate spec objects themselves are never registered as verified.
+Since the 2026-12-08 owner-approved promotion, years whose primary-source evidence is complete (XNYS 2006-2018,
+XNAS 2013-2018) are registered separately in ``verified_schedules`` with archived-source SHA-256 provenance
+(``historical_us_equity_provenance``); XNAS 2006-2012 stay fail-closed (early-close notices not archived).
 
 What *is* established here, offline and reproducibly:
 1. an explicit per-year table (holidays, 13:00 ET early closes, unscheduled closures);
@@ -31,60 +28,12 @@ REGULAR_OPEN = dt_time(9, 30)
 REGULAR_CLOSE = dt_time(16, 0)
 EARLY_CLOSE = dt_time(13, 0)
 
-# Unscheduled full-day closures (both NYSE and Nasdaq were closed). Primary sources still to be captured.
-EXCEPTIONAL_CLOSURES: Dict[str, str] = {
-    "2007-01-02": "National Day of Mourning for former President Gerald R. Ford",
-    "2012-10-29": "Hurricane Sandy (weather closure, day 1)",
-    "2012-10-30": "Hurricane Sandy (weather closure, day 2)",
-    "2018-12-05": "National Day of Mourning for former President George H. W. Bush",
-}
-
-# ---------------------------------------------------------------- (1) explicit table
-US_EQUITY_HOLIDAYS_2006_2018: Dict[int, Tuple[str, ...]] = {
-    2006: ("2006-01-02", "2006-01-16", "2006-02-20", "2006-04-14", "2006-05-29", "2006-07-04", "2006-09-04",
-           "2006-11-23", "2006-12-25"),
-    2007: ("2007-01-01", "2007-01-02", "2007-01-15", "2007-02-19", "2007-04-06", "2007-05-28", "2007-07-04",
-           "2007-09-03", "2007-11-22", "2007-12-25"),
-    2008: ("2008-01-01", "2008-01-21", "2008-02-18", "2008-03-21", "2008-05-26", "2008-07-04", "2008-09-01",
-           "2008-11-27", "2008-12-25"),
-    2009: ("2009-01-01", "2009-01-19", "2009-02-16", "2009-04-10", "2009-05-25", "2009-07-03", "2009-09-07",
-           "2009-11-26", "2009-12-25"),
-    2010: ("2010-01-01", "2010-01-18", "2010-02-15", "2010-04-02", "2010-05-31", "2010-07-05", "2010-09-06",
-           "2010-11-25", "2010-12-24"),
-    # 2011-01-01 fell on a Saturday: NYSE did not observe it on Friday 2010-12-31.
-    2011: ("2011-01-17", "2011-02-21", "2011-04-22", "2011-05-30", "2011-07-04", "2011-09-05", "2011-11-24",
-           "2011-12-26"),
-    2012: ("2012-01-02", "2012-01-16", "2012-02-20", "2012-04-06", "2012-05-28", "2012-07-04", "2012-09-03",
-           "2012-10-29", "2012-10-30", "2012-11-22", "2012-12-25"),
-    2013: ("2013-01-01", "2013-01-21", "2013-02-18", "2013-03-29", "2013-05-27", "2013-07-04", "2013-09-02",
-           "2013-11-28", "2013-12-25"),
-    2014: ("2014-01-01", "2014-01-20", "2014-02-17", "2014-04-18", "2014-05-26", "2014-07-04", "2014-09-01",
-           "2014-11-27", "2014-12-25"),
-    2015: ("2015-01-01", "2015-01-19", "2015-02-16", "2015-04-03", "2015-05-25", "2015-07-03", "2015-09-07",
-           "2015-11-26", "2015-12-25"),
-    2016: ("2016-01-01", "2016-01-18", "2016-02-15", "2016-03-25", "2016-05-30", "2016-07-04", "2016-09-05",
-           "2016-11-24", "2016-12-26"),
-    2017: ("2017-01-02", "2017-01-16", "2017-02-20", "2017-04-14", "2017-05-29", "2017-07-04", "2017-09-04",
-           "2017-11-23", "2017-12-25"),
-    2018: ("2018-01-01", "2018-01-15", "2018-02-19", "2018-03-30", "2018-05-28", "2018-07-04", "2018-09-03",
-           "2018-11-22", "2018-12-05", "2018-12-25"),
-}
-
-US_EQUITY_EARLY_CLOSES_2006_2018: Dict[int, Dict[str, str]] = {
-    2006: {"2006-07-03": "13:00", "2006-11-24": "13:00"},
-    2007: {"2007-07-03": "13:00", "2007-11-23": "13:00", "2007-12-24": "13:00"},
-    2008: {"2008-07-03": "13:00", "2008-11-28": "13:00", "2008-12-24": "13:00"},
-    2009: {"2009-11-27": "13:00", "2009-12-24": "13:00"},
-    2010: {"2010-11-26": "13:00"},
-    2011: {"2011-11-25": "13:00"},
-    2012: {"2012-07-03": "13:00", "2012-11-23": "13:00", "2012-12-24": "13:00"},
-    2013: {"2013-07-03": "13:00", "2013-11-29": "13:00", "2013-12-24": "13:00"},
-    2014: {"2014-07-03": "13:00", "2014-11-28": "13:00", "2014-12-24": "13:00"},
-    2015: {"2015-11-27": "13:00", "2015-12-24": "13:00"},
-    2016: {"2016-11-25": "13:00"},
-    2017: {"2017-07-03": "13:00", "2017-11-24": "13:00"},
-    2018: {"2018-07-03": "13:00", "2018-11-23": "13:00", "2018-12-24": "13:00"},
-}
+# (1) explicit table + unscheduled closures live in a data-only module shared with verified_schedules.
+from .us_equity_2006_2018_tables import (  # noqa: E402
+    EXCEPTIONAL_CLOSURES,
+    US_EQUITY_EARLY_CLOSES_2006_2018,
+    US_EQUITY_HOLIDAYS_2006_2018,
+)
 
 
 # ---------------------------------------------------------------- (2) independent rule engine
