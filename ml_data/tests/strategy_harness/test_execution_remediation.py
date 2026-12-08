@@ -555,9 +555,12 @@ def test_f05_data_completeness_outside_limit_blocks_acceptance():
 
 def test_f05_run_reports_completeness_and_fails_closed_without_threshold(tmp_path):
     s = fake_series()
+    # V2 remediation R1-02 / OD-2: the threshold is now mandatory at freeze, so a spec without it fails closed one
+    # step earlier (it cannot be frozen, hence cannot run). The acceptance-level fail-closed reason for an undeclared
+    # threshold is still covered by test_f05_missing_threshold_or_record_fails_closed (defence in depth).
+    with pytest.raises(SpecValidationError, match="max_incomplete_outcome_rate"):
+        freeze_spec(make_spec(timeout_bars=12, acceptance=replace(RULE, max_incomplete_outcome_rate=None)), frozen_by="test")
     r, _ = run_out(tmp_path, make_spec(timeout_bars=12), SessionBarStrategy(), s, "a")
-    assert r["acceptance"]["verdict"] == "REJECTED"
-    assert r["acceptance"]["fail_closed_reasons"] == ["MAX_INCOMPLETE_OUTCOME_RATE_NOT_DECLARED_IN_FROZEN_SPEC"]
     a = r["accounting"]
     for key in ("completeness_all_evaluation", "completeness_oos_test_windows"):
         c = a[key]

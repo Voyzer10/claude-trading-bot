@@ -500,8 +500,9 @@ def test_od1_resolution_by_security_venue_and_effective_date():
     amb = TickSizeSchedule("A", "1", "t", (
         TickSizeRule(("X",), date(2016, 1, 1), None, (TickBand(D("0"), D("0.01")),), primary_venues=("XNAS",)),
         TickSizeRule(("X",), date(2016, 1, 1), None, (TickBand(D("0"), D("0.05")),), primary_venues=("XNAS", "XNYS"))))
-    amb.validate()
-    assert amb.tick_for("X", DAY, D("5"), "XNAS") is None                                 # ambiguous -> fail closed
+    with pytest.raises(SpecValidationError, match="overlapping tick rules for 'X' on venue XNAS"):
+        amb.validate()                                    # R1-09: overlap checked per individual venue
+    assert amb.tick_for("X", DAY, D("5"), "XNAS") is None  # unvalidated: ambiguity still fails closed (defence in depth)
 
 
 # ====================================================================== OD-2 frozen acceptance contract / real-data gate
@@ -519,10 +520,12 @@ def test_od2_fields_change_the_frozen_hash():
 
 def test_od2_real_data_run_fails_closed_without_every_frozen_contract(tmp_path):
     s = [BarSeries("AAPL", "XNYS", "5m", "raw", vseries().bars, data_end_exclusive_utc=END25, provenance=REAL_PROV)]
-    for k, (acc, sched) in enumerate(((make_spec().acceptance, _verified()), (RULE, EXEC.tick_schedule))):
-        spec = make_spec(data=REAL_DATA, acceptance=acc, execution=_exec(tick_schedule=sched), version=f"9.{k}")
-        with pytest.raises(HarnessRunError, match="real-data run refused"):
-            run_out(tmp_path, spec, SessionBarStrategy(version=f"9.{k}"), s, f"x{k}")
+    with pytest.raises(SpecValidationError, match="max_incomplete_outcome_rate is mandatory"):   # R1-02: at freeze
+        freeze_spec(make_spec(data=REAL_DATA, acceptance=replace(RULE, max_incomplete_outcome_rate=None),
+                              execution=_exec(tick_schedule=_verified())), frozen_by="test")
+    spec = make_spec(data=REAL_DATA, acceptance=RULE, execution=_exec(tick_schedule=EXEC.tick_schedule), version="9.1")
+    with pytest.raises(HarnessRunError, match="real-data run refused"):
+        run_out(tmp_path, spec, SessionBarStrategy(version="9.1"), s, "x1")
     ok = make_spec(data=REAL_DATA, acceptance=RULE, execution=_exec(tick_schedule=_verified()), version="9.9")
     r, _ = run_out(tmp_path, ok, SessionBarStrategy(version="9.9"), s, "ok")
     assert r["acceptance"]["fail_closed_reasons"] == []

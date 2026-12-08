@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 from ..us.config import NY_TZ
@@ -198,6 +199,31 @@ def dataset_fingerprint(series: Sequence[BarSeries]) -> str:
 SNAPSHOT_CHUNK = 64
 
 
+def _init_snapshot(s: "BarSnapshot", chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> None:
+    """Module-level initialiser (R1-10): refuses a second initialisation, so no method of a finished snapshot can
+    rebind its contents."""
+    try:
+        object.__getattribute__(s, "_n")
+    except AttributeError:
+        pass
+    else:
+        raise AttributeError("BarSnapshot is immutable")
+    object.__setattr__(s, "_chunks", chunks)
+    object.__setattr__(s, "_tail", tail)
+    object.__setattr__(s, "_n", len(chunks) * SNAPSHOT_CHUNK + len(tail))
+
+
+def session_bounds_lookup(series: "BarSeries") -> Callable[[date], Tuple[datetime, datetime]]:
+    """A session-bounds function for causal views (R1-06): a plain function over a read-only copy of the series'
+    calendar session bounds (known in advance; not market data). Unlike the bound method ``series.session_bounds`` it
+    holds no reference to the ``BarSeries`` or its bars."""
+    table = MappingProxyType(dict(series._sessions))
+
+    def session_bounds(d: date) -> Tuple[datetime, datetime]:
+        return table[d]
+    return session_bounds
+
+
 class BarSnapshot:
     """Immutable snapshot of a bar-history prefix (M-02).
 
@@ -213,18 +239,13 @@ class BarSnapshot:
         chunks, tail = tuple(tuple(c) for c in chunks), tuple(tail)
         if any(len(c) != SNAPSHOT_CHUNK for c in chunks) or len(tail) >= SNAPSHOT_CHUNK:
             raise ValueError("malformed bar snapshot")
-        self._set(chunks, tail)
-
-    def _set(self, chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> None:
-        object.__setattr__(self, "_chunks", chunks)
-        object.__setattr__(self, "_tail", tail)
-        object.__setattr__(self, "_n", len(chunks) * SNAPSHOT_CHUNK + len(tail))
+        _init_snapshot(self, chunks, tail)
 
     @classmethod
     def _trusted(cls, chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> "BarSnapshot":
         """O(1) construction from VisibleHistory, whose tuples are already immutable and well-formed."""
         s = object.__new__(cls)
-        s._set(chunks, tail)
+        _init_snapshot(s, chunks, tail)
         return s
 
     @classmethod
@@ -287,7 +308,8 @@ class CausalBarView:
     """Read-only view of one symbol's bars up to and including the decision bar; access beyond it raises.
 
     The view holds an immutable ``BarSnapshot`` (M-02) of the bars visible when it was created, the decision index
-    and the calendar's session bounds (known in advance, not market data); no ``BarSeries`` reference. Inside
+    and a plain session-bounds function over a read-only copy of the calendar's session bounds (known in advance, not
+    market data; ``session_bounds_lookup``); no ``BarSeries`` reference, direct or via a bound method (R1-06). Inside
     ``run_frozen_hypothesis`` the snapshot contains only bars that started at or before the global decision timestamp,
     so neither private-attribute access nor a view retained across calls can reach a later bar (F-01), and a retained
     view never changes. Attribute assignment raises. ``CausalBarView(series, index)`` remains available for direct
@@ -299,7 +321,7 @@ class CausalBarView:
     def __init__(self, series: BarSeries, index: int) -> None:
         if not 0 <= index < len(series):
             raise IndexError("decision index out of range")
-        self.__init(BarSnapshot.of(series.bars[: index + 1]), index, series.symbol, series.session_bounds)
+        self.__init(BarSnapshot.of(series.bars[: index + 1]), index, series.symbol, session_bounds_lookup(series))
 
     def __init(self, snap: BarSnapshot, index: int, symbol: str, sessions: Callable[[date], Tuple[datetime, datetime]]) -> None:
         object.__setattr__(self, "_CausalBarView__bars", snap)
@@ -313,6 +335,8 @@ class CausalBarView:
         """Harness-internal constructor over an immutable snapshot of the bars visible at the decision time."""
         if not isinstance(visible, BarSnapshot):
             raise TypeError("an immutable BarSnapshot is required")
+        if getattr(sessions, "__self__", None) is not None:   # R1-06: a bound method would expose its owner (series)
+            raise TypeError("sessions must be a plain function (use session_bounds_lookup), not a bound method")
         if not 0 <= index < len(visible):
             raise IndexError("decision index out of range")
         v = object.__new__(cls)

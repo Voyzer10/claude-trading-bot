@@ -94,6 +94,10 @@ class ExitRule:
             raise SpecValidationError("exit.timeout_bars must be a positive int or None")
         if not isinstance(self.session_flat_local, dt_time):
             raise SpecValidationError("exit.session_flat_local must be a datetime.time")
+        if self.session_flat_local.tzinfo is not None or self.session_flat_local.microsecond != 0:
+            # F-07 / R1-11: the cutoff is a naive New York wall-clock time in whole seconds, so the recorded flat
+            # delay (whole seconds) is exact
+            raise SpecValidationError("exit.session_flat_local must be a naive time with whole seconds")
         if self.same_bar_stop_and_target != "STOP_FIRST":
             raise SpecValidationError("exit.same_bar_stop_and_target must be STOP_FIRST")
 
@@ -276,11 +280,11 @@ class AcceptanceRule:
     fold_min_eligible: int
     fold_positive_numerator: int         # positive folds >= ceil(num/den * eligible)
     fold_positive_denominator: int
-    # F-05: maximum share of reserved outcomes whose result is unknown, in [0, 1]:
+    # F-05 / OD-2: maximum share of reserved outcomes whose result is unknown, in [0, 1]:
     #   (entry-unresolved + unresolved-after-entry) / (initiated + entry-unresolved), over the OOS test windows.
-    # None = not declared: the acceptance verdict then fails closed (REJECTED with a fail-closed reason). There is
-    # deliberately no default value.
-    max_incomplete_outcome_rate: Optional[Decimal] = None
+    # Mandatory in every frozen spec (R1-02): no default; None or an invalid value is refused at validate/freeze.
+    # (acceptance.evaluate still fails closed on None as defence in depth for unvalidated callers.)
+    max_incomplete_outcome_rate: Decimal
 
     def validate(self, cost_ids: Tuple[str, ...]) -> None:
         _txt(self.rule_version, "acceptance.rule_version")
@@ -294,8 +298,10 @@ class AcceptanceRule:
         _dec(self.ci_z, "acceptance.ci_z", min_value=Decimal("1"))
         if not (0 < self.fold_positive_numerator <= self.fold_positive_denominator):
             raise SpecValidationError("acceptance fold fraction must be in (0, 1]")
-        r = _dec(self.max_incomplete_outcome_rate, "acceptance.max_incomplete_outcome_rate", min_value=Decimal(0),
-                 allow_none=True)
+        if self.max_incomplete_outcome_rate is None:
+            raise SpecValidationError("acceptance.max_incomplete_outcome_rate is mandatory in a frozen spec (OD-2); "
+                                      "no default exists")
+        r = _dec(self.max_incomplete_outcome_rate, "acceptance.max_incomplete_outcome_rate", min_value=Decimal(0))
         if r is not None and r > 1:
             raise SpecValidationError("acceptance.max_incomplete_outcome_rate must be <= 1")
 
@@ -316,6 +322,12 @@ TICK_VERIFIED = "VERIFIED_PRIMARY_SOURCE"
 TICK_VERIFICATION_STATUSES = (TICK_VERIFIED, "UNVERIFIED", "SYNTHETIC_TEST")
 TICK_SCOPES = ("ORDERS_AND_QUOTATIONS",)
 MAX_GRID_ITERATIONS_FLOOR = 2
+# OD-1 / R1-08: a minimum increment below $0.01 for prices >= $1.00 (e.g. the amended $0.005 regime) may not be
+# effective on any session before this date (owner brief: "never activate the $0.005 regime before November 2027").
+# This is a structural guard taken from the owner's instruction, not a verified compliance date; a schedule that
+# needs a sub-penny band at >= $1 must start on or after it.
+SUB_PENNY_AT_OR_ABOVE_ONE_DOLLAR_NOT_BEFORE = date(2027, 11, 1)
+ONE_CENT = Decimal("0.01")
 
 
 @dataclass(frozen=True)
@@ -420,16 +432,24 @@ class TickSizeSchedule:
                 if prev is not None and b.min_price <= prev:
                     raise SpecValidationError("tick bands must have strictly increasing min_price")
                 prev = b.min_price
-        # rules of the same specificity may not overlap for any symbol (no ambiguous tick)
-        keyed: Dict[Tuple[str, Tuple[str, ...]], list] = {}
+            for k, b in enumerate(r.bands):   # R1-08: no sub-penny increment at >= $1 before the guard date
+                upper = r.bands[k + 1].min_price if k + 1 < len(r.bands) else None
+                if b.tick < ONE_CENT and (upper is None or upper > 1) and r.start < SUB_PENNY_AT_OR_ABOVE_ONE_DOLLAR_NOT_BEFORE:
+                    raise SpecValidationError(
+                        f"tick rule starting {r.start.isoformat()} has a sub-penny increment {b.tick} for prices >= $1; "
+                        f"not allowed before {SUB_PENNY_AT_OR_ABOVE_ONE_DOLLAR_NOT_BEFORE.isoformat()}")
+        # rules of the same specificity may not overlap for any symbol and venue (no ambiguous tick). R1-09: keyed per
+        # individual venue, so ("XNAS", "XNYS") and ("XNYS", "XNAS") rules overlapping in time are refused here.
+        keyed: Dict[Tuple[str, Optional[str]], list] = {}
         for r in self.rules:
             for sym in r.symbols:
-                keyed.setdefault((sym, r.primary_venues), []).append(r)
-        for sym, rs in keyed.items():
+                for v in (r.primary_venues or (None,)):
+                    keyed.setdefault((sym, v), []).append(r)
+        for (sym, v), rs in keyed.items():
             rs = sorted(rs, key=lambda r: r.start)
             for a, b in zip(rs, rs[1:]):
                 if a.end is None or a.end >= b.start:
-                    raise SpecValidationError(f"overlapping tick rules for {sym!r}")
+                    raise SpecValidationError(f"overlapping tick rules for {sym!r} on venue {v or 'any'}")
 
     def is_verified_for_real_data(self) -> bool:
         """True only if the schedule and every rule are backed by a verified primary source (OD-1)."""
@@ -467,7 +487,7 @@ class TickSizeSchedule:
 
 @dataclass(frozen=True)
 class ExecutionConstraints:
-    """Frozen execution constraints of execution model V2 (remediation F-04 and F-06).
+    """Frozen execution constraints of execution models V2 (remediation F-04 and F-06) and V3 (F-07..F-09).
 
     * ``tick_schedule``: authoritative/versioned tick sizes; unknown -> fail closed.
     * minimum stop distance = max(min_stop_distance_ticks * tick at the reference price, min_stop_distance_price);
@@ -526,6 +546,11 @@ class ExecutionConstraints:
                              "are not simulated; bar volume is not proof of queue priority or full execution",
             "stop": "stop-market: adverse opening gap -> fill at the open; intrabar touch -> fill at the stop price; "
                     "same-bar stop and target -> stop first",
+            "exit_precedence": "per bar, in this order: adverse opening gap through the stop (STOP_GAP); intrabar stop "
+                               "touch (STOP); opening gap through the target (TARGET_GAP); intrabar target touch "
+                               "(TARGET); TIMEOUT; SESSION_FLAT. A bar that opens through the target and also trades "
+                               "through the stop is booked as STOP at the stop price (STOP_FIRST), although the open "
+                               "printed first: a deliberately conservative choice that can understate results",
             "target": "resting limit at the target: fill at the limit price only, never at a better gapped open",
             "timed_exit": "TIMEOUT fills at the close of the bar fixed at entry (no information from that bar decides it)",
             "session_flat": "the first bar whose close is at or after the requested cutoff; exit recorded at that bar's "

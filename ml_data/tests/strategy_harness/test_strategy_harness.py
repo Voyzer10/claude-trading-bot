@@ -107,7 +107,9 @@ def make_spec(**kw) -> StrategySpec:
         acceptance=AcceptanceRule(rule_version="test-acceptance-1", primary_cost_profile="P1", stress_cost_profile="P2", min_trades=30,
                                   min_mean_net_r_primary=D("0.05"), min_mean_net_r_stress=D("0"),
                                   require_day_ci_lo_positive=True, require_symbol_ci_lo_positive=False, ci_z=D("1.96"),
-                                  fold_min_trades=5, fold_min_eligible=2, fold_positive_numerator=2, fold_positive_denominator=3),
+                                  fold_min_trades=5, fold_min_eligible=2, fold_positive_numerator=2, fold_positive_denominator=3,
+                                  # OD-2 (R1-02): mandatory; synthetic test-fixture value, not an owner policy
+                                  max_incomplete_outcome_rate=D("1")),
         execution_model_id=EXECUTION_MODEL_ID,
         execution=EXEC,
         parameters=(("session_bar_index", "3"),),
@@ -170,8 +172,8 @@ def test_spec_validates_and_hash_is_stable():
     dict(hypothesis=""),
     dict(parameters=(("a", "1"), ("a", "2"))),
     dict(splits=SplitPlan(date(2024, 1, 1), date(2026, 3, 1), 20, 10, 30, 30, 1)),
-    dict(acceptance=AcceptanceRule("v1", "P9", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3)),
-    dict(acceptance=AcceptanceRule("", "P1", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3)),
+    dict(acceptance=AcceptanceRule("v1", "P9", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3, D("1"))),
+    dict(acceptance=AcceptanceRule("", "P1", "P2", 30, D("0"), D("0"), True, False, D("1.96"), 5, 2, 2, 3, D("1"))),
     dict(strategy_id="H5_CONTINUATION_BOS"),
 ])
 def test_spec_rejects_missing_or_unsupported_assumptions(mut):

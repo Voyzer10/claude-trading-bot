@@ -22,7 +22,10 @@ Each bar from the entry bar on (V3 frozen policies, see ``ExecutionConstraints``
   open (STOP_GAP, fill time = bar open); an intrabar touch fills at the stop (STOP, fill time unknown within the bar);
 * resting target limit (LIMIT_AT_TARGET_NO_PRICE_IMPROVEMENT): a gap through the target (TARGET_GAP) or a touch
   (TARGET) fills at the target limit price, never at a better gapped open (F-08);
-* same-bar stop and target -> STOP (conservative); fills are all-or-none simplified (no partial fills modelled);
+* same-bar stop and target -> STOP (conservative); fills are all-or-none simplified (no partial fills modelled).
+  Per-bar precedence (R1-12, disclosed in every report): STOP_GAP, STOP (intrabar touch), TARGET_GAP, TARGET, TIMEOUT,
+  SESSION_FLAT. A bar that opens through the target and also trades through the stop is booked as STOP at the stop,
+  although the open printed first (STOP_FIRST applied conservatively; it can understate results);
 * TIMEOUT after ``timeout_bars`` bars held, at the close of that predetermined bar;
 * SESSION_FLAT (FIRST_BAR_CLOSE_AT_OR_AFTER_CUTOFF, F-07): the requested cutoff is min(session_flat_local, regular
   close) in UTC; the exit is the close of the first bar whose end is at or after it (``latest_exit_bound_utc``, the
@@ -144,9 +147,12 @@ def round_to_grid(schedule, symbol: str, session_date, price: Decimal, rounding:
     boundary was crossed and the grids are not commensurate) the price is rounded again on the new grid, always in
     the same direction. Because rounding is monotone, each non-final step moves into a different band, so the loop
     ends within len(bands) + 1 steps; the bound is enforced anyway. Returns (reason, None) or (None, price):
-    TICK_SIZE_UNKNOWN (no tick for a price on the path), PRICE_NOT_POSITIVE_AFTER_ROUNDING, TICK_GRID_NONCONVERGENT."""
-    if isinstance(price, bool) or not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
-        return "PRICE_NOT_POSITIVE_AFTER_ROUNDING", None
+    PRICE_NOT_A_FINITE_DECIMAL (input is not a finite Decimal), PRICE_NOT_POSITIVE (input <= 0), TICK_SIZE_UNKNOWN
+    (no tick for a price on the path), PRICE_NOT_POSITIVE_AFTER_ROUNDING, TICK_GRID_NONCONVERGENT."""
+    if isinstance(price, bool) or not isinstance(price, Decimal) or not price.is_finite():
+        return "PRICE_NOT_A_FINITE_DECIMAL", None   # R1-13: distinct from a rounding result
+    if price <= 0:
+        return "PRICE_NOT_POSITIVE", None
     rule = schedule.rule_for(symbol, session_date, venue)
     limit = max_iter if max_iter is not None else (len(rule.bands) + 1 if rule is not None else 1)
     p = price

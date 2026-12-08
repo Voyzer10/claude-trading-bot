@@ -38,7 +38,8 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .acceptance import Q, completeness_record, evaluate
-from .data import TIMEFRAME_STEP, BarSeries, CausalBarView, HarnessDataError, HoldoutDataError, VisibleHistory, dataset_fingerprint
+from .data import (TIMEFRAME_STEP, BarSeries, CausalBarView, HarnessDataError, HoldoutDataError, VisibleHistory,
+                   dataset_fingerprint, session_bounds_lookup)
 from .execution import TradeOutcome, decision_time_check, latest_exit_bound_utc, simulate_candidate
 from .metrics import r_metrics
 from .registry import HypothesisRegistry
@@ -116,6 +117,14 @@ def _check_inputs(frozen: FrozenSpec, series: Sequence[BarSeries], eval_end_excl
         for b in s.bars:   # F-07: bars must lie on the session-open grid so the flat bound is exact
             if (b.start_utc - s.session_bounds(b.session_date)[0]) % s.step:
                 raise HarnessDataError(f"{s.symbol} bar at {b.start_utc.isoformat()} is not aligned to the session-open grid")
+        for sd in sorted({b.session_date for b in s.bars}):   # F-07 / R1-05: SESSION_FLAT must be able to fire
+            bounds = s.session_bounds(sd)
+            bound = latest_exit_bound_utc(bounds, spec, sd, s.step)
+            if (bound - bounds[0]) % s.step or bound <= bounds[0]:
+                raise HarnessDataError(
+                    f"{s.symbol}: timeframe {s.timeframe} cannot reach the session-flat bound {bound.isoformat()} on "
+                    f"{sd.isoformat()} (session {bounds[0].isoformat()}..{bounds[1].isoformat()}): it is not a bar close "
+                    f"on the session-open grid; this (timeframe, session) combination is refused (fail closed)")
         sched = spec.execution.tick_schedule
         uncovered = sorted({b.session_date for b in s.bars if sched.rule_for(s.symbol, b.session_date, s.exchange) is None})
         if uncovered:
@@ -143,7 +152,10 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         raise HarnessRunError("no input series")
     eval_start, eval_end_excl = evaluation_bounds_utc(spec.splits)
     completeness = _check_inputs(frozen, series, eval_end_excl)
-    if not spec.data.allow_synthetic:   # OD-1 / OD-2: a real-data run needs every frozen contract, or fails closed
+    # OD-1 / OD-2 (R1-01): a run is a real-data run when the spec forbids synthetic data OR any supplied series is not
+    # synthetic, whatever allow_synthetic says; it then needs every frozen contract, or fails closed.
+    real_data = (not spec.data.allow_synthetic) or any(not s.provenance.is_synthetic for s in series)
+    if real_data:
         missing = []
         if spec.acceptance.max_incomplete_outcome_rate is None:
             missing.append("acceptance.max_incomplete_outcome_rate")
@@ -157,6 +169,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                          "cost_model_version": COST_MODEL_VERSION, "execution_model": EXECUTION_MODEL_ID,
                          "strategy": [strategy.strategy_id, strategy.version]}))
     by_symbol = {s.symbol: s for s in series}
+    sessions_of = {s.symbol: session_bounds_lookup(s) for s in series}   # R1-06: no BarSeries reference in views
 
     # 3+4. time-major generation and decision-time admission (F-01, F-02, F-03)
     step = TIMEFRAME_STEP[spec.data.timeframe]
@@ -175,15 +188,19 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
     reservations: Dict[str, Tuple[Optional[datetime], bool]] = {}   # symbol -> (release time, state unresolved)
     emitted_n = before_start = batches = max_reserved = 0
     tie_key = TIE_BREAK_KEYS[spec.execution.tie_break_policy]
-    records: List[Dict[str, Any]] = []        # F-11: one record per generated candidate
+    records: List[Dict[str, Any]] = []        # F-11: one working record per generated candidate (run-internal)
     rec_of: Dict[str, Dict[str, Any]] = {}
+    final: Dict[str, MappingProxyType] = {}   # R1-14: frozen at its terminal state; nothing can change it afterwards
 
     def view_of(sym: str) -> CausalBarView:   # M-02: an immutable snapshot of what is visible now
         snap = visible[sym].snapshot()
-        return CausalBarView._over_visible(sym, snap, len(snap) - 1, by_symbol[sym].session_bounds)
+        return CausalBarView._over_visible(sym, snap, len(snap) - 1, sessions_of[sym])
 
     def finish(rec: Dict[str, Any], state: str, reason: str, **kw: Any) -> None:
+        if rec["candidate_id"] in final:
+            raise HarnessRunError(f"decision record {rec['candidate_id']} already has a terminal state")
         rec.update(terminal_state=state, reason_code=reason, reason_text=REASON_TEXT.get(reason, reason), **kw)
+        final[rec["candidate_id"]] = _freeze_record(rec)
 
     for T in timestamps:
         in_batch = []
@@ -313,24 +330,10 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         return {k: (None if v is None else str(v.quantize(Q))) if (isinstance(v, Decimal) or k.endswith("rate")) else v
                 for k, v in c.items()}
 
-    rec_counts = Counter(r["terminal_state"] for r in records)
-    rec_reasons = Counter(r["reason_code"] for r in records if r["terminal_state"] == "REJECTED_BEFORE_SIMULATION")
-    admitted = sum(1 for r in records if r["admission_status"] == "ADMITTED")
-    rej_total = sum(1 for r in records if r["admission_status"] == "REJECTED")
-    decision_summary = {
-        "total_candidates_generated": len(records), "admitted_candidates": admitted, "rejected_candidates": rej_total,
-        "rejected_before_evaluation_start": rec_counts["REJECTED_BEFORE_EVALUATION_START"],
-        "rejected_before_simulation": rec_counts["REJECTED_BEFORE_SIMULATION"],
-        "rejected_for_portfolio_capacity": rec_reasons["MAX_CONCURRENT_POSITIONS"],
-        "rejected_for_universe": rec_reasons["NOT_IN_UNIVERSE_AT_SIGNAL"],
-        "reserved": sum(1 for r in records if r["reservation_status"] == "RESERVED"),
-        "simulated": sum(1 for r in records if r["simulation_status"] == "SIMULATED"),
-        "cancelled_before_entry": rec_counts["CANCELLED_BEFORE_ENTRY"], "entry_unresolved": rec_counts["ENTRY_UNRESOLVED"],
-        "entries_resolved": rec_counts["CLOSED"] + rec_counts["UNRESOLVED_AFTER_ENTRY"],
-        "trades_completed": rec_counts["CLOSED"], "trades_incomplete": rec_counts["UNRESOLVED_AFTER_ENTRY"],
-        "terminal_states": dict(sorted(rec_counts.items())),
-    }
-    ds = decision_summary
+    frozen_records = [final.get(r["candidate_id"]) for r in records]
+    if any(r is None for r in frozen_records):
+        raise HarnessRunError("a generated candidate has no terminal decision record")
+    decision_summary = summarize_decisions(frozen_records)   # type: ignore[arg-type]
     accounting = {
         "candidates_emitted": emitted_n,
         "candidates_before_evaluation_start": before_start,
@@ -348,18 +351,9 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         "candidate_decision_summary": decision_summary,
     }
     recon = {
-        "records == emitted": len(records) == emitted_n,
-        "generated == admitted + rejected": ds["total_candidates_generated"] == ds["admitted_candidates"] + ds["rejected_candidates"],
-        "rejected == before_start + before_simulation": ds["rejected_candidates"] == ds["rejected_before_evaluation_start"] + ds["rejected_before_simulation"],
-        "admitted == reserved == simulated == outcomes": ds["admitted_candidates"] == ds["reserved"] == ds["simulated"] == len(outcomes),
-        "simulated == cancelled + entry_unresolved + entries_resolved": ds["simulated"] == ds["cancelled_before_entry"] + ds["entry_unresolved"] + ds["entries_resolved"],
-        "entries_resolved == completed + incomplete": ds["entries_resolved"] == ds["trades_completed"] + ds["trades_incomplete"],
-        "record reasons == rejected counts": dict(rec_reasons) == dict(rejected),
-        "record before_start == before_start": ds["rejected_before_evaluation_start"] == before_start,
-        "candidate ids unique": len({r["candidate_id"] for r in records}) == len(records),
-        "every record terminal": all("terminal_state" in r for r in records),
-        "outcome ids map to admitted records": sorted(o.candidate_id for o in outcomes) == sorted(  # type: ignore[type-var]
-            r["candidate_id"] for r in records if r["admission_status"] == "ADMITTED"),
+        **decision_record_identities(frozen_records, [o.to_dict() for o in outcomes],   # type: ignore[arg-type]
+                                     rejected_counts=dict(rejected), emitted=emitted_n, before_start=before_start,
+                                     lifecycle_counts=accounting["lifecycle"], executed_trades=len(trades)),
         "in_window == rejected + accepted": in_window == sum(rejected.values()) + len(outcomes),
         "accepted == executed + excluded + incomplete": len(outcomes) == len(trades)
         + sum(accounting["excluded_by_execution_model"].values()) + sum(accounting["incomplete"].values()),
@@ -451,7 +445,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         "performance": {"all_evaluation_trades": perf(trades_by_exit), "oos_test_windows": perf(oos_by_exit)},
         "acceptance": acceptance, "diagnostics": diagnostics, "validation_checks": validation_checks,
         "execution_assumptions": spec.execution.disclosure(), "limitations": LIMITATIONS,
-        "candidate_decisions": records,
+        "candidate_decisions": [_record_json(r) for r in frozen_records],
         "multiple_testing_disclosure": None,
         "boundaries": {"sealed_partition_from_utc": DEVELOPMENT_CUTOFF_UTC.isoformat(), "holdout_accessed": False,
                        "network": False, "training": False},
@@ -462,6 +456,90 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
     if out_dir is not None:
         _write_evidence(Path(out_dir), report, outcomes)
     return report
+
+
+TERMINAL_STATES = ("REJECTED_BEFORE_EVALUATION_START", "REJECTED_BEFORE_SIMULATION", "CLOSED", "CANCELLED_BEFORE_ENTRY",
+                   "ENTRY_UNRESOLVED", "UNRESOLVED_AFTER_ENTRY")
+_OUTCOME_STATUS = {"CLOSED": "TRADE", "CANCELLED_BEFORE_ENTRY": "EXCLUDED", "ENTRY_UNRESOLVED": "INCOMPLETE",
+                   "UNRESOLVED_AFTER_ENTRY": "INCOMPLETE"}
+
+
+def _freeze_record(rec: Dict[str, Any]) -> MappingProxyType:
+    """Read-only copy of a finished decision record (R1-14); nested values are frozen too."""
+    def fz(v: Any) -> Any:
+        return MappingProxyType({k: fz(x) for k, x in v.items()}) if isinstance(v, dict) else v
+    return fz(dict(rec))
+
+
+def _record_json(r: Any) -> Dict[str, Any]:
+    return {k: (_record_json(v) if isinstance(v, MappingProxyType) else v) for k, v in r.items()}
+
+
+def summarize_decisions(records: Sequence[Any]) -> Dict[str, Any]:
+    """F-11 summary computed from the decision records only."""
+    rec_counts = Counter(r["terminal_state"] for r in records)
+    rec_reasons = Counter(r["reason_code"] for r in records if r["terminal_state"] == "REJECTED_BEFORE_SIMULATION")
+    return {
+        "total_candidates_generated": len(records),
+        "admitted_candidates": sum(1 for r in records if r["admission_status"] == "ADMITTED"),
+        "rejected_candidates": sum(1 for r in records if r["admission_status"] == "REJECTED"),
+        "rejected_before_evaluation_start": rec_counts["REJECTED_BEFORE_EVALUATION_START"],
+        "rejected_before_simulation": rec_counts["REJECTED_BEFORE_SIMULATION"],
+        "rejected_for_portfolio_capacity": rec_reasons["MAX_CONCURRENT_POSITIONS"],
+        "rejected_for_universe": rec_reasons["NOT_IN_UNIVERSE_AT_SIGNAL"],
+        "reserved": sum(1 for r in records if r["reservation_status"] == "RESERVED"),
+        "simulated": sum(1 for r in records if r["simulation_status"] == "SIMULATED"),
+        "cancelled_before_entry": rec_counts["CANCELLED_BEFORE_ENTRY"], "entry_unresolved": rec_counts["ENTRY_UNRESOLVED"],
+        "entries_resolved": rec_counts["CLOSED"] + rec_counts["UNRESOLVED_AFTER_ENTRY"],
+        "trades_completed": rec_counts["CLOSED"], "trades_incomplete": rec_counts["UNRESOLVED_AFTER_ENTRY"],
+        "terminal_states": dict(sorted(rec_counts.items())),
+    }
+
+
+def decision_record_identities(records: Sequence[Any], outcomes: Sequence[Dict[str, Any]], *,
+                               rejected_counts: Dict[str, int], emitted: int, before_start: int,
+                               lifecycle_counts: Dict[str, int], executed_trades: int) -> Dict[str, bool]:
+    """F-11 reconciliation (R1-04). Records and outcomes are produced on different code paths (the record by the
+    admission loop, the outcome by the execution model), so every identity below compares two independent sources:
+    record counts against the run counters, and each record against its own outcome, joined by candidate_id."""
+    ds = summarize_decisions(records)
+    rec_counts = Counter(r["terminal_state"] for r in records)
+    rec_reasons = Counter(r["reason_code"] for r in records if r["terminal_state"] == "REJECTED_BEFORE_SIMULATION")
+    by_id = {r["candidate_id"]: r for r in records}
+    out_by_id: Dict[str, Dict[str, Any]] = {}
+    dup_outcome = False
+    for o in outcomes:
+        dup_outcome |= o.get("candidate_id") in out_by_id
+        out_by_id[o.get("candidate_id")] = o   # type: ignore[index]
+    admitted_ids = {r["candidate_id"] for r in records if r["admission_status"] == "ADMITTED"}
+
+    def joined_ok(r: Any) -> bool:
+        o = out_by_id.get(r["candidate_id"])
+        if r["admission_status"] != "ADMITTED":
+            return o is None and r["terminal_state"] in ("REJECTED_BEFORE_EVALUATION_START", "REJECTED_BEFORE_SIMULATION") \
+                and r["reservation_status"] == "NOT_RESERVED" and r["simulation_status"] == "NOT_SIMULATED"
+        return (o is not None and r["terminal_state"] == o["lifecycle"] and r["reason_code"] == o["reason"]
+                and _OUTCOME_STATUS.get(r["terminal_state"]) == o["status"] and r["symbol"] == o["symbol"]
+                and r["signal_bar_start_utc"] == o["signal_bar_start_utc"] and r["direction"] == o["direction"]
+                and r["slot_release_utc"] == o["slot_release_utc"] and r["reservation_status"] == "RESERVED"
+                and r["simulation_status"] == "SIMULATED")
+
+    return {
+        "records == emitted": len(records) == emitted,
+        "candidate ids unique": len(by_id) == len(records),
+        "candidate sequence is 0..n-1": [r["candidate_sequence"] for r in records] == list(range(len(records))),
+        "every record terminal with a known state": all(r.get("terminal_state") in TERMINAL_STATES for r in records),
+        "generated == admitted + rejected": ds["total_candidates_generated"] == ds["admitted_candidates"] + ds["rejected_candidates"],
+        "rejected == before_start + before_simulation": ds["rejected_candidates"] == ds["rejected_before_evaluation_start"] + ds["rejected_before_simulation"],
+        "record before_start == run before_start": ds["rejected_before_evaluation_start"] == before_start,
+        "record rejection reasons == run rejection counters": dict(rec_reasons) == dict(rejected_counts),
+        "one outcome per admitted record (ids)": not dup_outcome and set(out_by_id) == admitted_ids and len(outcomes) == len(admitted_ids),
+        "each record matches its own outcome (state, reason, status, identity, release)": all(joined_ok(r) for r in records),
+        "record lifecycle counts == outcome lifecycle accounting": {k: v for k, v in rec_counts.items() if k in _OUTCOME_STATUS}
+        == {k: v for k, v in lifecycle_counts.items() if v},
+        "record trades_completed == executed_trades": ds["trades_completed"] == executed_trades,
+        "simulated == cancelled + entry_unresolved + entries_resolved": ds["simulated"] == ds["cancelled_before_entry"] + ds["entry_unresolved"] + ds["entries_resolved"],
+    }
 
 
 def _write_evidence(out_dir: Path, report: Dict[str, Any], outcomes: Sequence[TradeOutcome]) -> None:
