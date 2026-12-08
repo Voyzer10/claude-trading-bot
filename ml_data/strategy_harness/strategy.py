@@ -60,8 +60,11 @@ class DecisionBatch:
     """Everything a cross-sectional strategy may use at global timestamp ``bar_start_utc``.
 
     ``views``: symbols with a decision bar starting exactly at ``bar_start_utc`` (warm-up met), in symbol order;
-    candidates may be emitted only for these. ``latest``: the latest visible bar of every symbol that has any (its
-    bar may be older if the symbol has no bar at this timestamp). ``decision_time_utc`` is the decision bars' close.
+    candidates may be emitted only for these. ``latest``: the latest visible bar of every *decision-eligible* symbol,
+    i.e. every symbol whose visible history already meets ``data.min_history_bars`` (M-03); its bar may be older if
+    the symbol has no bar at this timestamp. A symbol still in warm-up appears in neither mapping, so no strategy path
+    can bypass the warm-up contract. Both mappings are read-only and every view is an immutable snapshot (M-02).
+    ``decision_time_utc`` is the decision bars' close.
     """
     bar_start_utc: datetime
     decision_time_utc: datetime

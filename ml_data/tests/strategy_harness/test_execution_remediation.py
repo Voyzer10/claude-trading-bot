@@ -118,8 +118,9 @@ def t_at(i, start=OPEN):
 
 # ====================================================================== versions
 def test_execution_model_and_harness_versions_bumped():
-    assert EXECUTION_MODEL_ID == "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V2"
-    assert HARNESS_VERSION == "strategy-harness-1.2.0"
+    # version pin updated by execution remediation V2 (execution model V3: F-08 changes the target-gap fill price)
+    assert EXECUTION_MODEL_ID == "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V3"
+    assert HARNESS_VERSION == "strategy-harness-1.3.0"
     assert LIFECYCLES == ("CLOSED", "CANCELLED_BEFORE_ENTRY", "ENTRY_UNRESOLVED", "UNRESOLVED_AFTER_ENTRY")
 
 

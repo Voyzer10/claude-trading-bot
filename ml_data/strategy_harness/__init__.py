@@ -5,7 +5,7 @@ bar-level execution model; chronological walk-forward splits; frozen acceptance;
 no network access, no training and refuses the sealed 2026+ partition and closed hypotheses (H5).
 """
 from .acceptance import clustered_ci, completeness_record, evaluate
-from .data import BarSeries, CausalBarView, DatasetProvenance, HarnessBar, HarnessDataError, HoldoutDataError, LookaheadError, dataset_fingerprint
+from .data import BarSeries, BarSnapshot, CausalBarView, DatasetProvenance, HarnessBar, HarnessDataError, HoldoutDataError, LookaheadError, dataset_fingerprint
 from .execution import (
     LIFECYCLES,
     TradeOutcome,
@@ -13,6 +13,7 @@ from .execution import (
     latest_exit_bound_utc,
     min_stop_distance,
     prepare_stop,
+    round_to_grid,
     simulate_candidate,
 )
 from .metrics import r_metrics
@@ -41,6 +42,7 @@ from .spec import (
     TickBand,
     TickSizeRule,
     TickSizeSchedule,
+    TickSource,
     UniverseMember,
     UniverseSpec,
     freeze_spec,
@@ -61,4 +63,6 @@ __all__ = [
     "LIFECYCLES", "CrossSectionalStrategy", "DecisionBatch", "ExecutionConstraints", "TickBand", "TickSizeRule",
     "TickSizeSchedule", "completeness_record", "decision_time_check", "latest_exit_bound_utc", "min_stop_distance",
     "prepare_stop",
+    # execution remediation V2 (F-07..F-11, M-01..M-03, OD-1)
+    "BarSnapshot", "TickSource", "round_to_grid",
 ]

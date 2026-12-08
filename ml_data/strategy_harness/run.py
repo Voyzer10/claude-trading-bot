@@ -7,7 +7,7 @@ Flow (fail closed at every step):
 3. time-major processing (F-01): for each global bar-start timestamp T (ascending), every symbol's bar starting at
    T is first made visible, then the strategy is asked for candidates (single-symbol: one deep copy per symbol;
    cross-sectional: one ``DecisionBatch`` per T). Nothing that starts after T is reachable by any strategy object;
-4. admission at decision time T+step (F-02/F-03), in a declared order (symbol ascending; finding F-09 open):
+4. admission at decision time T+step (F-02/F-03), in the frozen ``execution.tie_break_policy`` order (F-09):
    release reservations whose release time <= T+step; per candidate check universe, the symbol's reservation,
    decision-time execution checks (session, flat, tick, stop side and minimum distance at the signal close) and the
    portfolio cap counting every active reservation including those made earlier in the same batch; then reserve.
@@ -15,7 +15,11 @@ Flow (fail closed at every step):
    CANCELLED_BEFORE_ENTRY -> the entry bar start (the decision time, so only later decisions can reuse it);
    ENTRY_UNRESOLVED / UNRESOLVED_AFTER_ENTRY -> the latest possible exit of that session under this model;
 5. outcomes, gross and net metrics (completed trades only, nothing imputed), completeness, frozen acceptance,
-   validation checks; every count must reconcile and the exposure cap is re-verified after the run.
+   validation checks; every count must reconcile and the exposure cap is re-verified after the run;
+6. every generated candidate gets exactly one deterministic decision record (F-11) in ``report.candidate_decisions``.
+
+Strategies see immutable snapshots (M-02); ``DecisionBatch.latest`` holds only warm-up-eligible symbols (M-03).
+Metrics are per-trade R only; there is no capital or risk-budget model (F-10), disclosed in ``report.limitations``.
 
 run_id = sha256(spec hash, dataset fingerprint, harness/cost/execution versions, strategy id/version). The report has
 no wall-clock values, so the same frozen spec on the same data yields a byte-identical report.
@@ -34,7 +38,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .acceptance import Q, completeness_record, evaluate
-from .data import TIMEFRAME_STEP, BarSeries, CausalBarView, HarnessDataError, HoldoutDataError, dataset_fingerprint
+from .data import TIMEFRAME_STEP, BarSeries, CausalBarView, HarnessDataError, HoldoutDataError, VisibleHistory, dataset_fingerprint
 from .execution import TradeOutcome, decision_time_check, latest_exit_bound_utc, simulate_candidate
 from .metrics import r_metrics
 from .registry import HypothesisRegistry
@@ -43,7 +47,31 @@ from .splits import evaluation_bounds_utc, fold_id, fold_of, plan_folds
 from .strategy import Candidate, CrossSectionalStrategy, DecisionBatch, Strategy
 
 UNRESOLVED = ("ENTRY_UNRESOLVED", "UNRESOLVED_AFTER_ENTRY")
-TIE_BREAK = "SYMBOL_ASCENDING"
+# F-09: implementations of the frozen tie-break policies (spec.TIE_BREAK_POLICIES). The key uses only the candidate's
+# own decision-time identity, never performance, outcomes or later prices. One candidate per symbol per batch is
+# enforced, so (symbol) is a total order within a batch.
+TIE_BREAK_KEYS = {"SYMBOL_ASCENDING": lambda c: c.symbol}
+LIMITATIONS = {
+    "F-10_capital_model": "NOT MODELLED. Outcomes are per-trade R (gross and net) with outcome counts and a position-count "
+                          "cap. No portfolio equity curve, compounded return, capital-based drawdown, CAGR or portfolio "
+                          "risk-compliance claim may be derived from this report.",
+    "partial_fills": "NOT MODELLED. All-or-none simplified fills; bar volume is not proof of queue priority or full size.",
+}
+REASON_TEXT = {
+    "BEFORE_EVALUATION_START": "signal before the frozen evaluation window",
+    "NOT_IN_UNIVERSE_AT_SIGNAL": "symbol not a universe member on the signal session",
+    "POSITION_OPEN": "symbol already holds a reservation",
+    "POSITION_STATE_UNKNOWN": "symbol holds an unresolved reservation",
+    "MAX_CONCURRENT_POSITIONS": "portfolio position cap reached at decision time",
+    "FIRST_BAR_OF_SESSION": "first bar of the session excluded by the spec",
+    "NO_ENTRY_BAR_IN_SESSION": "no further bar in the session by the calendar",
+    "ENTRY_AT_OR_AFTER_SESSION_FLAT": "entry bar would end after the session flat cutoff",
+    "TICK_SIZE_UNKNOWN": "tick size unknown for symbol/date/price",
+    "STOP_NOT_ON_TICK": "stop not on the tick grid",
+    "STOP_INVALID_AFTER_ROUNDING": "stop invalid after tick rounding",
+    "STOP_ON_WRONG_SIDE_AT_SIGNAL": "stop not on the protective side of the signal close",
+    "STOP_DISTANCE_BELOW_MINIMUM_AT_SIGNAL": "stop closer than the frozen minimum at the signal close",
+}
 
 
 class HarnessRunError(RuntimeError):
@@ -85,8 +113,11 @@ def _check_inputs(frozen: FrozenSpec, series: Sequence[BarSeries], eval_end_excl
         mf = s.missing_fraction()
         if mf > d.max_missing_bar_fraction:
             raise HarnessDataError(f"{s.symbol}: missing-bar fraction {mf:.6f} exceeds the frozen limit {d.max_missing_bar_fraction}")
+        for b in s.bars:   # F-07: bars must lie on the session-open grid so the flat bound is exact
+            if (b.start_utc - s.session_bounds(b.session_date)[0]) % s.step:
+                raise HarnessDataError(f"{s.symbol} bar at {b.start_utc.isoformat()} is not aligned to the session-open grid")
         sched = spec.execution.tick_schedule
-        uncovered = sorted({b.session_date for b in s.bars if sched.rule_for(s.symbol, b.session_date) is None})
+        uncovered = sorted({b.session_date for b in s.bars if sched.rule_for(s.symbol, b.session_date, s.exchange) is None})
         if uncovered:
             raise HarnessDataError(f"{s.symbol}: tick-size schedule {sched.schedule_id} does not cover session "
                                    f"{uncovered[0].isoformat()} (tick size unknown; fail closed)")
@@ -112,6 +143,14 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         raise HarnessRunError("no input series")
     eval_start, eval_end_excl = evaluation_bounds_utc(spec.splits)
     completeness = _check_inputs(frozen, series, eval_end_excl)
+    if not spec.data.allow_synthetic:   # OD-1 / OD-2: a real-data run needs every frozen contract, or fails closed
+        missing = []
+        if spec.acceptance.max_incomplete_outcome_rate is None:
+            missing.append("acceptance.max_incomplete_outcome_rate")
+        if not spec.execution.tick_schedule.is_verified_for_real_data():
+            missing.append("execution.tick_schedule verified by a primary source")
+        if missing:
+            raise HarnessRunError(f"real-data run refused; frozen contract incomplete: {missing}")
     folds = plan_folds(spec.splits)
     data_fp = dataset_fingerprint(series)
     run_id = _sha(_json({"spec_sha256": frozen.sha256, "dataset_fingerprint": data_fp, "harness_version": HARNESS_VERSION,
@@ -126,7 +165,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         owners = {sym: copy.deepcopy(strategy) for sym in syms} if mode == "SINGLE_SYMBOL" else {"*": copy.deepcopy(strategy)}
     except Exception as e:  # noqa: BLE001
         raise HarnessRunError(f"strategy instance could not be created by deep copy: {e!r}") from e
-    visible: Dict[str, List[Any]] = {sym: [] for sym in syms}
+    visible: Dict[str, VisibleHistory] = {sym: VisibleHistory() for sym in syms}
     ptr = {sym: 0 for sym in syms}
     timestamps = sorted({b.start_utc for x in series for b in x.bars})
     warmup = spec.data.min_history_bars
@@ -135,9 +174,16 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
     outcomes: List[TradeOutcome] = []
     reservations: Dict[str, Tuple[Optional[datetime], bool]] = {}   # symbol -> (release time, state unresolved)
     emitted_n = before_start = batches = max_reserved = 0
+    tie_key = TIE_BREAK_KEYS[spec.execution.tie_break_policy]
+    records: List[Dict[str, Any]] = []        # F-11: one record per generated candidate
+    rec_of: Dict[str, Dict[str, Any]] = {}
 
-    def view_of(sym: str) -> CausalBarView:
-        return CausalBarView._over_visible(sym, visible[sym], len(visible[sym]) - 1, by_symbol[sym].session_bounds)
+    def view_of(sym: str) -> CausalBarView:   # M-02: an immutable snapshot of what is visible now
+        snap = visible[sym].snapshot()
+        return CausalBarView._over_visible(sym, snap, len(snap) - 1, by_symbol[sym].session_bounds)
+
+    def finish(rec: Dict[str, Any], state: str, reason: str, **kw: Any) -> None:
+        rec.update(terminal_state=state, reason_code=reason, reason_text=REASON_TEXT.get(reason, reason), **kw)
 
     for T in timestamps:
         in_batch = []
@@ -149,7 +195,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                 ptr[sym] = k + 1
                 in_batch.append(sym)
         decision_time = T + step
-        views = {sym: view_of(sym) for sym in in_batch if len(visible[sym]) >= warmup}
+        views = {sym: view_of(sym) for sym in in_batch if len(visible[sym]) >= warmup}   # warm-up eligible only
         cands: List[Tuple[str, int, Candidate]] = []
         if mode == "SINGLE_SYMBOL":
             for sym in sorted(views):
@@ -161,7 +207,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                 cands.append((sym, views[sym].index, c))
         elif views:
             batches += 1
-            latest = {sym: view_of(sym) for sym in syms if visible[sym]}
+            latest = {sym: view_of(sym) for sym in syms if len(visible[sym]) >= warmup}      # M-03: eligible only
             res = owners["*"].on_batch(DecisionBatch(T, decision_time, MappingProxyType(views), MappingProxyType(latest)), spec)
             if res is None or isinstance(res, (str, bytes)) or not isinstance(res, (list, tuple)):
                 raise HarnessRunError("on_batch must return a list or tuple of Candidates")
@@ -173,35 +219,53 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
                     raise HarnessRunError(f"{c.symbol}: more than one candidate in one batch")
                 seen_syms.add(c.symbol)
                 cands.append((c.symbol, views[c.symbol].index, c))
-        cands.sort(key=lambda e: e[0])   # declared tie-break: symbol ascending (F-09 open)
+        cands.sort(key=lambda e: tie_key(e[2]))   # frozen tie-break policy (F-09)
         emitted_n += len(cands)
+        for pos, (sym, i, c) in enumerate(cands):
+            cid = "cand-" + _sha(_json([frozen.sha256, sym, c.signal_bar_start_utc.isoformat()]))[:24]
+            rec = {"candidate_id": cid, "candidate_sequence": len(records), "decision_batch_id": f"batch-{T.isoformat()}",
+                   "tie_break_policy": spec.execution.tie_break_policy, "tie_break_position": pos,
+                   "strategy_id": spec.strategy_id, "strategy_version": spec.version, "spec_sha256": frozen.sha256,
+                   "execution_model_id": EXECUTION_MODEL_ID, "symbol": sym, "direction": c.direction,
+                   "signal_bar_start_utc": T.isoformat(), "decision_time_utc": decision_time.isoformat(),
+                   "warmup_eligible": True, "universe_member_at_signal": None, "capacity_at_decision": None,
+                   "reservation_status": "NOT_RESERVED", "admission_status": "REJECTED", "simulation_status": "NOT_SIMULATED",
+                   "slot_release_utc": None}
+            records.append(rec)
+            rec_of[cid] = rec
         if T < eval_start:
             before_start += len(cands)
+            for rec in records[len(records) - len(cands):]:
+                finish(rec, "REJECTED_BEFORE_EVALUATION_START", "BEFORE_EVALUATION_START")
             continue
+        batch_recs = records[len(records) - len(cands):]
         for k in [k for k, (rel, _) in reservations.items() if rel is not None and rel <= decision_time]:
             del reservations[k]
-        reserved_now: List[Tuple[str, int, Candidate]] = []
-        for sym, i, c in cands:   # phase A: decide with signal-time information only, reserve
-            sig = visible[sym][i]
-            if not spec.universe.is_member(sym, sig.session_date):
-                rejected["NOT_IN_UNIVERSE_AT_SIGNAL"] += 1
-                continue
-            if sym in reservations:
-                rejected["POSITION_STATE_UNKNOWN" if reservations[sym][1] else "POSITION_OPEN"] += 1
-                continue
-            reason, _stop = decision_time_check(sig, c, spec, by_symbol[sym].session_bounds(sig.session_date))
+        reserved_now: List[Tuple[str, int, Candidate, Dict[str, Any]]] = []
+        for (sym, i, c), rec in zip(cands, batch_recs):   # phase A: decide with signal-time information only, reserve
+            sig = by_symbol[sym].bars[i]
+            member = spec.universe.is_member(sym, sig.session_date)
+            rec["universe_member_at_signal"] = member
+            rec["capacity_at_decision"] = {"active_reservations": len(reservations), "cap": cap}
+            if not member:
+                reason = "NOT_IN_UNIVERSE_AT_SIGNAL"
+            elif sym in reservations:
+                reason = "POSITION_STATE_UNKNOWN" if reservations[sym][1] else "POSITION_OPEN"
+            else:
+                reason, _stop = decision_time_check(sig, c, spec, by_symbol[sym].session_bounds(sig.session_date))
+                if reason is None and cap is not None and len(reservations) >= cap:
+                    reason = "MAX_CONCURRENT_POSITIONS"
             if reason is not None:
                 rejected[reason] += 1
-                continue
-            if cap is not None and len(reservations) >= cap:
-                rejected["MAX_CONCURRENT_POSITIONS"] += 1
+                finish(rec, "REJECTED_BEFORE_SIMULATION", reason)
                 continue
             reservations[sym] = (None, False)
-            reserved_now.append((sym, i, c))
+            rec.update(reservation_status="RESERVED", admission_status="ADMITTED")
+            reserved_now.append((sym, i, c, rec))
         max_reserved = max(max_reserved, len(reservations))
         if cap is not None and len(reservations) > cap:
             raise HarnessRunError("exposure invariant violated: reservations exceed the portfolio cap")
-        for sym, i, c in reserved_now:   # phase B: simulate; the outcome only sets the release time
+        for sym, i, c, rec in reserved_now:   # phase B: simulate; the outcome only sets the release time
             s_ = by_symbol[sym]
             sig = s_.bars[i]
             o = simulate_candidate(s_, i, c, spec)
@@ -212,9 +276,11 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
             else:
                 release = latest_exit_bound_utc(s_.session_bounds(sig.session_date), spec, sig.session_date, step)
             f = fold_of(sig.end_utc, folds)
-            o = replace(o, fold_id=None if f is None else fold_id(f), slot_release_utc=release)
+            o = replace(o, fold_id=None if f is None else fold_id(f), slot_release_utc=release, candidate_id=rec["candidate_id"])
             reservations[sym] = (release, o.lifecycle in UNRESOLVED)
             outcomes.append(o)
+            rec["simulation_status"] = "SIMULATED"
+            finish(rec, o.lifecycle, o.reason, slot_release_utc=release.isoformat())
     unresolved_open_at_end = sum(1 for rel, unk in reservations.values() if unk and rel is not None and rel > timestamps[-1] + step) \
         if timestamps else 0
 
@@ -247,6 +313,24 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         return {k: (None if v is None else str(v.quantize(Q))) if (isinstance(v, Decimal) or k.endswith("rate")) else v
                 for k, v in c.items()}
 
+    rec_counts = Counter(r["terminal_state"] for r in records)
+    rec_reasons = Counter(r["reason_code"] for r in records if r["terminal_state"] == "REJECTED_BEFORE_SIMULATION")
+    admitted = sum(1 for r in records if r["admission_status"] == "ADMITTED")
+    rej_total = sum(1 for r in records if r["admission_status"] == "REJECTED")
+    decision_summary = {
+        "total_candidates_generated": len(records), "admitted_candidates": admitted, "rejected_candidates": rej_total,
+        "rejected_before_evaluation_start": rec_counts["REJECTED_BEFORE_EVALUATION_START"],
+        "rejected_before_simulation": rec_counts["REJECTED_BEFORE_SIMULATION"],
+        "rejected_for_portfolio_capacity": rec_reasons["MAX_CONCURRENT_POSITIONS"],
+        "rejected_for_universe": rec_reasons["NOT_IN_UNIVERSE_AT_SIGNAL"],
+        "reserved": sum(1 for r in records if r["reservation_status"] == "RESERVED"),
+        "simulated": sum(1 for r in records if r["simulation_status"] == "SIMULATED"),
+        "cancelled_before_entry": rec_counts["CANCELLED_BEFORE_ENTRY"], "entry_unresolved": rec_counts["ENTRY_UNRESOLVED"],
+        "entries_resolved": rec_counts["CLOSED"] + rec_counts["UNRESOLVED_AFTER_ENTRY"],
+        "trades_completed": rec_counts["CLOSED"], "trades_incomplete": rec_counts["UNRESOLVED_AFTER_ENTRY"],
+        "terminal_states": dict(sorted(rec_counts.items())),
+    }
+    ds = decision_summary
     accounting = {
         "candidates_emitted": emitted_n,
         "candidates_before_evaluation_start": before_start,
@@ -261,8 +345,21 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         "completeness_all_evaluation": comp_json(comp_all),
         "completeness_oos_test_windows": comp_json(comp_oos),
         "unresolved_exposure_open_at_data_end": unresolved_open_at_end,
+        "candidate_decision_summary": decision_summary,
     }
     recon = {
+        "records == emitted": len(records) == emitted_n,
+        "generated == admitted + rejected": ds["total_candidates_generated"] == ds["admitted_candidates"] + ds["rejected_candidates"],
+        "rejected == before_start + before_simulation": ds["rejected_candidates"] == ds["rejected_before_evaluation_start"] + ds["rejected_before_simulation"],
+        "admitted == reserved == simulated == outcomes": ds["admitted_candidates"] == ds["reserved"] == ds["simulated"] == len(outcomes),
+        "simulated == cancelled + entry_unresolved + entries_resolved": ds["simulated"] == ds["cancelled_before_entry"] + ds["entry_unresolved"] + ds["entries_resolved"],
+        "entries_resolved == completed + incomplete": ds["entries_resolved"] == ds["trades_completed"] + ds["trades_incomplete"],
+        "record reasons == rejected counts": dict(rec_reasons) == dict(rejected),
+        "record before_start == before_start": ds["rejected_before_evaluation_start"] == before_start,
+        "candidate ids unique": len({r["candidate_id"] for r in records}) == len(records),
+        "every record terminal": all("terminal_state" in r for r in records),
+        "outcome ids map to admitted records": sorted(o.candidate_id for o in outcomes) == sorted(  # type: ignore[type-var]
+            r["candidate_id"] for r in records if r["admission_status"] == "ADMITTED"),
         "in_window == rejected + accepted": in_window == sum(rejected.values()) + len(outcomes),
         "accepted == executed + excluded + incomplete": len(outcomes) == len(trades)
         + sum(accounting["excluded_by_execution_model"].values()) + sum(accounting["incomplete"].values()),
@@ -297,7 +394,7 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         "incomplete_by_fold": dict(sorted(Counter(o.fold_id for o in oos_outcomes if o.lifecycle in UNRESOLVED).items())),
         "strategy_mode": mode,
         "cross_sectional_batches": batches,
-        "portfolio_policy": {"tie_break": TIE_BREAK, "tie_break_declared_in_frozen_spec": False,
+        "portfolio_policy": {"tie_break": spec.execution.tie_break_policy, "tie_break_declared_in_frozen_spec": True,
                              "slot_reserved_at": "DECISION_TIME_SIGNAL_BAR_CLOSE",
                              "release": {"CLOSED": "exit_utc", "CANCELLED_BEFORE_ENTRY": "entry_bar_start",
                                          "ENTRY_UNRESOLVED": "latest_possible_session_exit",
@@ -331,6 +428,8 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         {"check": "slots_reserved_at_decision_time", "pass": True},
         {"check": "exposure_within_portfolio_cap_post_hoc", "pass": exposure_ok},
         {"check": "tick_schedule_covers_every_session", "pass": True},
+        {"check": "bars_aligned_to_session_open_grid", "pass": True},
+        {"check": "one_decision_record_per_candidate", "pass": True},
         {"check": "candidates_bound_to_decision_bar", "pass": True},
         {"check": "counts_reconcile", "pass": True, "detail": recon},
     ]
@@ -351,6 +450,8 @@ def run_frozen_hypothesis(frozen: FrozenSpec, strategy: Strategy, series: Sequen
         "accounting": accounting,
         "performance": {"all_evaluation_trades": perf(trades_by_exit), "oos_test_windows": perf(oos_by_exit)},
         "acceptance": acceptance, "diagnostics": diagnostics, "validation_checks": validation_checks,
+        "execution_assumptions": spec.execution.disclosure(), "limitations": LIMITATIONS,
+        "candidate_decisions": records,
         "multiple_testing_disclosure": None,
         "boundaries": {"sealed_partition_from_utc": DEVELOPMENT_CUTOFF_UTC.isoformat(), "holdout_accessed": False,
                        "network": False, "training": False},

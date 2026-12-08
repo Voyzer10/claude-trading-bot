@@ -15,11 +15,13 @@ from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 UTC = timezone.utc
-HARNESS_VERSION = "strategy-harness-1.2.0"
+HARNESS_VERSION = "strategy-harness-1.3.0"
 COST_MODEL_VERSION = "harness-cost-bps-components-1.0.0"
 # V2 (execution remediation F-01..F-06): tick-validated stops, minimum stop distance, no fills on zero-volume bars,
 # decision-time slot reservation and unresolved exposure held to the session-flat bound.
-EXECUTION_MODEL_ID = "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V2"
+# V3 (execution remediation V2: F-07, F-08, F-09, F-11, M-01..M-03): frozen flat-time, stop/target fill, fill-quantity,
+# signal-exit, timed-exit and tie-break policies; target limit fills without price improvement; per-candidate records.
+EXECUTION_MODEL_ID = "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V3"
 DEVELOPMENT_CUTOFF_UTC = datetime(2026, 1, 1, tzinfo=UTC)
 
 # Hypotheses whose tested specification is closed; the harness refuses to run them again.
@@ -301,7 +303,45 @@ class AcceptanceRule:
 STOP_ROUNDING_POLICIES = ("REJECT_OFF_TICK", "ROUND_AWAY_FROM_ENTRY")
 ZERO_VOLUME_POLICIES = ("NO_FILL_ON_ZERO_VOLUME",)
 UNRESOLVED_RELEASE_POLICIES = ("LATEST_POSSIBLE_SESSION_EXIT",)
+# execution model V3 policies (each is the only implemented value; anything else is refused, never approximated)
+TIE_BREAK_POLICIES = ("SYMBOL_ASCENDING",)
+FLAT_TIME_POLICIES = ("FIRST_BAR_CLOSE_AT_OR_AFTER_CUTOFF",)
+STOP_FILL_POLICIES = ("STOP_MARKET_ADVERSE_GAP_AT_OPEN_ELSE_AT_STOP",)
+TARGET_FILL_POLICIES = ("LIMIT_AT_TARGET_NO_PRICE_IMPROVEMENT",)
+FILL_QUANTITY_POLICIES = ("ALL_OR_NONE_SIMPLIFIED_NO_PARTIAL_FILLS",)
+SIGNAL_EXIT_POLICIES = ("NOT_SUPPORTED",)
+TIMED_EXIT_POLICIES = ("CLOSE_OF_PREDETERMINED_BAR",)
 WILDCARD_SYMBOL = "*"
+TICK_VERIFIED = "VERIFIED_PRIMARY_SOURCE"
+TICK_VERIFICATION_STATUSES = (TICK_VERIFIED, "UNVERIFIED", "SYNTHETIC_TEST")
+TICK_SCOPES = ("ORDERS_AND_QUOTATIONS",)
+MAX_GRID_ITERATIONS_FLOOR = 2
+
+
+@dataclass(frozen=True)
+class TickSource:
+    """Provenance of tick-size rules (OD-1). Only a VERIFIED_PRIMARY_SOURCE source with an evidence hash can support a
+    real-data (non-synthetic) run."""
+    source_id: str
+    organization: str
+    document: str                        # primary-source URL or document identifier
+    publication_date: Optional[date]
+    effective_date_evidence: str
+    evidence_sha256: str                 # sha256 of the archived primary-source document ("" if not archived)
+    verification_status: str
+    limitations: str
+
+    def validate(self) -> None:
+        for n in ("source_id", "organization", "document", "effective_date_evidence", "limitations"):
+            _txt(getattr(self, n), f"tick source {n}")
+        if self.verification_status not in TICK_VERIFICATION_STATUSES:
+            raise SpecValidationError(f"tick source verification_status must be one of {TICK_VERIFICATION_STATUSES}")
+        if self.publication_date is not None and not isinstance(self.publication_date, date):
+            raise SpecValidationError("tick source publication_date must be a date or None")
+        if self.verification_status == TICK_VERIFIED:
+            h = self.evidence_sha256
+            if self.publication_date is None or not isinstance(h, str) or len(h) != 64 or any(c not in "0123456789abcdef" for c in h):
+                raise SpecValidationError("a verified tick source needs a publication date and a 64-hex evidence_sha256")
 
 
 @dataclass(frozen=True)
@@ -319,10 +359,16 @@ class TickSizeRule:
     start: date
     end: Optional[date]
     bands: Tuple[TickBand, ...]
+    # OD-1 provenance and scope. The defaults describe an unsourced rule; a real-data run refuses unsourced rules.
+    primary_venues: Tuple[str, ...] = ()           # empty = any listing venue; else the rule applies only to these
+    instrument_class: str = "NMS_STOCK"
+    scope: str = "ORDERS_AND_QUOTATIONS"          # minimum order/quotation increment, NOT trade-print precision
+    source_id: Optional[str] = None
+    exclusions: str = ""
 
-    def covers(self, symbol: str, day: date) -> bool:
+    def covers(self, symbol: str, day: date, venue: Optional[str] = None) -> bool:
         return (symbol in self.symbols or self.symbols == (WILDCARD_SYMBOL,)) and self.start <= day and (
-            self.end is None or day <= self.end)
+            self.end is None or day <= self.end) and (not self.primary_venues or venue in self.primary_venues)
 
 
 @dataclass(frozen=True)
@@ -333,14 +379,30 @@ class TickSizeSchedule:
     version: str
     source: str
     rules: Tuple[TickSizeRule, ...]
+    sources: Tuple[TickSource, ...] = ()
+    verification_status: str = "UNVERIFIED"      # fail-closed default: a real-data run refuses an unverified schedule
 
     def validate(self) -> None:
         _txt(self.schedule_id, "tick_schedule.schedule_id")
         _txt(self.version, "tick_schedule.version")
         _txt(self.source, "tick_schedule.source")
+        if self.verification_status not in TICK_VERIFICATION_STATUSES:
+            raise SpecValidationError(f"tick_schedule.verification_status must be one of {TICK_VERIFICATION_STATUSES}")
         if not self.rules:
             raise SpecValidationError("tick_schedule.rules must not be empty")
+        src_ids = [x.source_id for x in self.sources]
+        if len(set(src_ids)) != len(src_ids):
+            raise SpecValidationError("duplicate tick source ids")
+        for x in self.sources:
+            x.validate()
         for r in self.rules:
+            if r.scope not in TICK_SCOPES:
+                raise SpecValidationError(f"tick rule scope must be one of {TICK_SCOPES}")
+            _txt(r.instrument_class, "tick rule instrument_class")
+            if any(not isinstance(v, str) or not v.strip() for v in r.primary_venues):
+                raise SpecValidationError("tick rule primary_venues must be non-empty strings")
+            if r.source_id is not None and r.source_id not in src_ids:
+                raise SpecValidationError(f"tick rule refers to unknown source {r.source_id!r}")
             if not r.symbols or any(not isinstance(x, str) or not x.strip() for x in r.symbols):
                 raise SpecValidationError("tick rule symbols must be non-empty strings")
             if WILDCARD_SYMBOL in r.symbols and r.symbols != (WILDCARD_SYMBOL,):
@@ -359,26 +421,41 @@ class TickSizeSchedule:
                     raise SpecValidationError("tick bands must have strictly increasing min_price")
                 prev = b.min_price
         # rules of the same specificity may not overlap for any symbol (no ambiguous tick)
-        keyed: Dict[str, list] = {}
+        keyed: Dict[Tuple[str, Tuple[str, ...]], list] = {}
         for r in self.rules:
             for sym in r.symbols:
-                keyed.setdefault(sym, []).append(r)
+                keyed.setdefault((sym, r.primary_venues), []).append(r)
         for sym, rs in keyed.items():
             rs = sorted(rs, key=lambda r: r.start)
             for a, b in zip(rs, rs[1:]):
                 if a.end is None or a.end >= b.start:
                     raise SpecValidationError(f"overlapping tick rules for {sym!r}")
 
-    def rule_for(self, symbol: str, day: date) -> Optional[TickSizeRule]:
-        explicit = [r for r in self.rules if symbol in r.symbols and r.covers(symbol, day)]
-        if explicit:
-            return explicit[0]
-        wild = [r for r in self.rules if r.symbols == (WILDCARD_SYMBOL,) and r.covers(symbol, day)]
-        return wild[0] if wild else None
+    def is_verified_for_real_data(self) -> bool:
+        """True only if the schedule and every rule are backed by a verified primary source (OD-1)."""
+        if self.verification_status != TICK_VERIFIED:
+            return False
+        ok = {x.source_id for x in self.sources if x.verification_status == TICK_VERIFIED}
+        return all(r.source_id in ok for r in self.rules)
 
-    def tick_for(self, symbol: str, day: date, price: Decimal) -> Optional[Decimal]:
+    def rule_for(self, symbol: str, day: date, venue: Optional[str] = None) -> Optional[TickSizeRule]:
+        """Resolution by security identity, venue and effective date (never by today's rule). Precedence: explicit
+        symbol before wildcard; within each, a venue-specific rule before a venue-agnostic one. Two matches at the
+        same precedence level are ambiguous -> None (fail closed)."""
+        for explicit in (True, False):
+            for venue_specific in (True, False):
+                m = [r for r in self.rules
+                     if (symbol in r.symbols if explicit else r.symbols == (WILDCARD_SYMBOL,))
+                     and bool(r.primary_venues) == venue_specific and r.covers(symbol, day, venue)]
+                if len(m) == 1:
+                    return m[0]
+                if len(m) > 1:
+                    return None
+        return None
+
+    def tick_for(self, symbol: str, day: date, price: Decimal, venue: Optional[str] = None) -> Optional[Decimal]:
         """Tick at ``price`` for ``symbol`` on session ``day``; None when unknown (caller fails closed)."""
-        r = self.rule_for(symbol, day)
+        r = self.rule_for(symbol, day, venue)
         if r is None or not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
             return None
         tick = None
@@ -406,6 +483,15 @@ class ExecutionConstraints:
     stop_rounding: str
     zero_volume_policy: str
     unresolved_exposure_release: str
+    # execution model V3 (all mandatory, no defaults)
+    tie_break_policy: str                # F-09: order of same-timestamp candidates for reservation
+    flat_time_policy: str                # F-07
+    stop_fill_policy: str                # F-08 A
+    target_fill_policy: str              # F-08 B
+    fill_quantity_policy: str            # F-08 C
+    partial_fills_required: bool         # F-08 C: True is refused (the model cannot simulate partial fills)
+    signal_exit_policy: str              # F-08 D: strategy signal exits are not supported
+    timed_exit_fill_policy: str          # F-08 D: TIMEOUT fills at the close of the bar fixed at entry
 
     def validate(self) -> None:
         if not isinstance(self.tick_schedule, TickSizeSchedule):
@@ -423,6 +509,31 @@ class ExecutionConstraints:
             raise SpecValidationError(f"execution.zero_volume_policy must be one of {ZERO_VOLUME_POLICIES}")
         if self.unresolved_exposure_release not in UNRESOLVED_RELEASE_POLICIES:
             raise SpecValidationError(f"execution.unresolved_exposure_release must be one of {UNRESOLVED_RELEASE_POLICIES}")
+        for name, allowed in (("tie_break_policy", TIE_BREAK_POLICIES), ("flat_time_policy", FLAT_TIME_POLICIES),
+                              ("stop_fill_policy", STOP_FILL_POLICIES), ("target_fill_policy", TARGET_FILL_POLICIES),
+                              ("fill_quantity_policy", FILL_QUANTITY_POLICIES), ("signal_exit_policy", SIGNAL_EXIT_POLICIES),
+                              ("timed_exit_fill_policy", TIMED_EXIT_POLICIES)):
+            if getattr(self, name) not in allowed:
+                raise SpecValidationError(f"execution.{name} must be one of {allowed}")
+        if self.partial_fills_required is not False:
+            raise SpecValidationError("execution.partial_fills_required: partial fills cannot be simulated by this model "
+                                      "(no order-book / queue model); a spec requiring them is refused")
+
+    def disclosure(self) -> Dict[str, str]:
+        """Exact execution assumptions, recorded in every run report (F-08)."""
+        return {
+            "fill_quantity": "ALL_OR_NONE simplified: a fill, when modelled, is for the whole position; partial fills "
+                             "are not simulated; bar volume is not proof of queue priority or full execution",
+            "stop": "stop-market: adverse opening gap -> fill at the open; intrabar touch -> fill at the stop price; "
+                    "same-bar stop and target -> stop first",
+            "target": "resting limit at the target: fill at the limit price only, never at a better gapped open",
+            "timed_exit": "TIMEOUT fills at the close of the bar fixed at entry (no information from that bar decides it)",
+            "session_flat": "the first bar whose close is at or after the requested cutoff; exit recorded at that bar's "
+                            "close with the delay disclosed",
+            "zero_volume": "no fill on a zero-volume bar (entry cancelled; exit unresolved)",
+            "signal_exits": "not supported",
+            "tie_break": self.tie_break_policy,
+        }
 
 
 @dataclass(frozen=True)

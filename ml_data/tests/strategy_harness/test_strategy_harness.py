@@ -78,7 +78,13 @@ SYNTH_TICKS = TickSizeSchedule("SYNTHETIC_TEST_TICKS", "1", "synthetic test fixt
                                (TickSizeRule(("*",), date(2016, 1, 1), None, (TickBand(D("0"), D("0.0001")), TickBand(D("1"), D("0.01")))),))
 EXEC = ExecutionConstraints(tick_schedule=SYNTH_TICKS, min_stop_distance_ticks=1, min_stop_distance_price=None,
                             stop_rounding="REJECT_OFF_TICK", zero_volume_policy="NO_FILL_ON_ZERO_VOLUME",
-                            unresolved_exposure_release="LATEST_POSSIBLE_SESSION_EXIT")
+                            unresolved_exposure_release="LATEST_POSSIBLE_SESSION_EXIT",
+                            # execution model V3 fixture extension: the only implemented (frozen, mandatory) policies
+                            tie_break_policy="SYMBOL_ASCENDING", flat_time_policy="FIRST_BAR_CLOSE_AT_OR_AFTER_CUTOFF",
+                            stop_fill_policy="STOP_MARKET_ADVERSE_GAP_AT_OPEN_ELSE_AT_STOP",
+                            target_fill_policy="LIMIT_AT_TARGET_NO_PRICE_IMPROVEMENT",
+                            fill_quantity_policy="ALL_OR_NONE_SIMPLIFIED_NO_PARTIAL_FILLS", partial_fills_required=False,
+                            signal_exit_policy="NOT_SUPPORTED", timed_exit_fill_policy="CLOSE_OF_PREDETERMINED_BAR")
 
 
 def make_spec(**kw) -> StrategySpec:

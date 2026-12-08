@@ -195,15 +195,103 @@ def dataset_fingerprint(series: Sequence[BarSeries]) -> str:
     return hashlib.sha256(json.dumps(sorted((s.symbol, s.fingerprint()) for s in series)).encode()).hexdigest()
 
 
+SNAPSHOT_CHUNK = 64
+
+
+class BarSnapshot:
+    """Immutable snapshot of a bar-history prefix (M-02).
+
+    Full chunks of ``SNAPSHOT_CHUNK`` bars are immutable tuples shared by every later snapshot; only the partial tail
+    (< SNAPSHOT_CHUNK bars) is private to the snapshot. Creating a snapshot after each append therefore costs
+    O(SNAPSHOT_CHUNK) amortised (plus O(n / SNAPSHOT_CHUNK) once per completed chunk), indexing is O(1), and a
+    retained snapshot never changes or grows. Any attribute assignment raises.
+    """
+
+    __slots__ = ("_chunks", "_tail", "_n")
+
+    def __init__(self, chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> None:
+        chunks, tail = tuple(tuple(c) for c in chunks), tuple(tail)
+        if any(len(c) != SNAPSHOT_CHUNK for c in chunks) or len(tail) >= SNAPSHOT_CHUNK:
+            raise ValueError("malformed bar snapshot")
+        self._set(chunks, tail)
+
+    def _set(self, chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> None:
+        object.__setattr__(self, "_chunks", chunks)
+        object.__setattr__(self, "_tail", tail)
+        object.__setattr__(self, "_n", len(chunks) * SNAPSHOT_CHUNK + len(tail))
+
+    @classmethod
+    def _trusted(cls, chunks: Tuple[Tuple[HarnessBar, ...], ...], tail: Tuple[HarnessBar, ...]) -> "BarSnapshot":
+        """O(1) construction from VisibleHistory, whose tuples are already immutable and well-formed."""
+        s = object.__new__(cls)
+        s._set(chunks, tail)
+        return s
+
+    @classmethod
+    def of(cls, bars: Sequence[HarnessBar]) -> "BarSnapshot":
+        bars = tuple(bars)
+        k = len(bars) // SNAPSHOT_CHUNK * SNAPSHOT_CHUNK
+        return cls(tuple(bars[i:i + SNAPSHOT_CHUNK] for i in range(0, k, SNAPSHOT_CHUNK)), bars[k:])
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("BarSnapshot is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("BarSnapshot is immutable")
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, j: int) -> HarnessBar:
+        if not isinstance(j, int) or isinstance(j, bool):
+            raise TypeError("integer index required")
+        if j < 0:
+            j += self._n
+        if not 0 <= j < self._n:
+            raise IndexError("snapshot index out of range")
+        full = len(self._chunks) * SNAPSHOT_CHUNK
+        return self._chunks[j // SNAPSHOT_CHUNK][j % SNAPSHOT_CHUNK] if j < full else self._tail[j - full]
+
+    def range(self, a: int, b: int) -> Tuple[HarnessBar, ...]:
+        a, b = max(0, a), min(self._n, b)
+        return tuple(self[j] for j in range(a, b))
+
+
+class VisibleHistory:
+    """Run-internal, append-only per-symbol history from which immutable snapshots are taken."""
+
+    __slots__ = ("_chunks", "_tail", "_snap")
+
+    def __init__(self) -> None:
+        self._chunks: Tuple[Tuple[HarnessBar, ...], ...] = ()
+        self._tail: Tuple[HarnessBar, ...] = ()
+        self._snap: Any = None
+
+    def append(self, bar: HarnessBar) -> None:
+        self._tail = self._tail + (bar,)
+        if len(self._tail) == SNAPSHOT_CHUNK:
+            self._chunks = self._chunks + (self._tail,)
+            self._tail = ()
+        self._snap = None
+
+    def __len__(self) -> int:
+        return len(self._chunks) * SNAPSHOT_CHUNK + len(self._tail)
+
+    def snapshot(self) -> BarSnapshot:
+        if self._snap is None:
+            self._snap = BarSnapshot._trusted(self._chunks, self._tail)
+        return self._snap
+
+
 class CausalBarView:
     """Read-only view of one symbol's bars up to and including the decision bar; access beyond it raises.
 
-    The view holds no reference to the ``BarSeries``: only a bar sequence, the decision index and the calendar's
-    session bounds (known in advance, not market data). Inside ``run_frozen_hypothesis`` that bar sequence is the
-    run's per-symbol *visible* list, which at any strategy call contains only bars that have started at or before the
-    current global decision timestamp, so not even private-attribute access or a view retained across calls can
-    reach a future bar (F-01). ``CausalBarView(series, index)`` remains available for direct use; it bounds reads by
-    ``index``.
+    The view holds an immutable ``BarSnapshot`` (M-02) of the bars visible when it was created, the decision index
+    and the calendar's session bounds (known in advance, not market data); no ``BarSeries`` reference. Inside
+    ``run_frozen_hypothesis`` the snapshot contains only bars that started at or before the global decision timestamp,
+    so neither private-attribute access nor a view retained across calls can reach a later bar (F-01), and a retained
+    view never changes. Attribute assignment raises. ``CausalBarView(series, index)`` remains available for direct
+    use; it snapshots ``series.bars[:index + 1]``.
     """
 
     __slots__ = ("__bars", "__index", "__symbol", "__sessions")
@@ -211,20 +299,31 @@ class CausalBarView:
     def __init__(self, series: BarSeries, index: int) -> None:
         if not 0 <= index < len(series):
             raise IndexError("decision index out of range")
-        self.__bars: Sequence[HarnessBar] = series.bars
-        self.__index = index
-        self.__symbol = series.symbol
-        self.__sessions = series.session_bounds
+        self.__init(BarSnapshot.of(series.bars[: index + 1]), index, series.symbol, series.session_bounds)
+
+    def __init(self, snap: BarSnapshot, index: int, symbol: str, sessions: Callable[[date], Tuple[datetime, datetime]]) -> None:
+        object.__setattr__(self, "_CausalBarView__bars", snap)
+        object.__setattr__(self, "_CausalBarView__index", index)
+        object.__setattr__(self, "_CausalBarView__symbol", symbol)
+        object.__setattr__(self, "_CausalBarView__sessions", sessions)
 
     @classmethod
-    def _over_visible(cls, symbol: str, visible: Sequence[HarnessBar], index: int,
+    def _over_visible(cls, symbol: str, visible: BarSnapshot, index: int,
                       sessions: Callable[[date], Tuple[datetime, datetime]]) -> "CausalBarView":
-        """Harness-internal constructor over a list that only ever holds bars up to the global decision time."""
+        """Harness-internal constructor over an immutable snapshot of the bars visible at the decision time."""
+        if not isinstance(visible, BarSnapshot):
+            raise TypeError("an immutable BarSnapshot is required")
         if not 0 <= index < len(visible):
             raise IndexError("decision index out of range")
         v = object.__new__(cls)
-        v.__bars, v.__index, v.__symbol, v.__sessions = visible, index, symbol, sessions
+        v.__init(visible, index, symbol, sessions)
         return v
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("CausalBarView is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("CausalBarView is read-only")
 
     @property
     def symbol(self) -> str:
@@ -255,7 +354,7 @@ class CausalBarView:
         """The last n bars up to and including the decision bar (fewer at the start of the series)."""
         if n < 1:
             raise ValueError("n must be >= 1")
-        return tuple(self.__bars[max(0, self.__index + 1 - n): self.__index + 1])
+        return self.__bars.range(self.__index + 1 - n, self.__index + 1)
 
     def session_bars(self) -> Tuple[HarnessBar, ...]:
         """Bars of the current session up to and including the decision bar."""
