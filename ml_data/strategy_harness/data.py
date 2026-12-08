@@ -11,7 +11,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 from ..us.config import NY_TZ
 from .spec import DEVELOPMENT_CUTOFF_UTC
@@ -196,56 +196,77 @@ def dataset_fingerprint(series: Sequence[BarSeries]) -> str:
 
 
 class CausalBarView:
-    """Read-only view of bars[0..index]; any access beyond the decision bar raises LookaheadError."""
+    """Read-only view of one symbol's bars up to and including the decision bar; access beyond it raises.
 
-    __slots__ = ("_series", "_index")
+    The view holds no reference to the ``BarSeries``: only a bar sequence, the decision index and the calendar's
+    session bounds (known in advance, not market data). Inside ``run_frozen_hypothesis`` that bar sequence is the
+    run's per-symbol *visible* list, which at any strategy call contains only bars that have started at or before the
+    current global decision timestamp, so not even private-attribute access or a view retained across calls can
+    reach a future bar (F-01). ``CausalBarView(series, index)`` remains available for direct use; it bounds reads by
+    ``index``.
+    """
+
+    __slots__ = ("__bars", "__index", "__symbol", "__sessions")
 
     def __init__(self, series: BarSeries, index: int) -> None:
         if not 0 <= index < len(series):
             raise IndexError("decision index out of range")
-        self._series, self._index = series, index
+        self.__bars: Sequence[HarnessBar] = series.bars
+        self.__index = index
+        self.__symbol = series.symbol
+        self.__sessions = series.session_bounds
+
+    @classmethod
+    def _over_visible(cls, symbol: str, visible: Sequence[HarnessBar], index: int,
+                      sessions: Callable[[date], Tuple[datetime, datetime]]) -> "CausalBarView":
+        """Harness-internal constructor over a list that only ever holds bars up to the global decision time."""
+        if not 0 <= index < len(visible):
+            raise IndexError("decision index out of range")
+        v = object.__new__(cls)
+        v.__bars, v.__index, v.__symbol, v.__sessions = visible, index, symbol, sessions
+        return v
 
     @property
     def symbol(self) -> str:
-        return self._series.symbol
+        return self.__symbol
 
     @property
     def index(self) -> int:
-        return self._index
+        return self.__index
 
     @property
     def current(self) -> HarnessBar:
-        return self._series.bars[self._index]
+        return self.__bars[self.__index]
 
     def __len__(self) -> int:
-        return self._index + 1
+        return self.__index + 1
 
     def __getitem__(self, i: int) -> HarnessBar:
         if not isinstance(i, int) or isinstance(i, bool):
             raise TypeError("integer index required (slices are not supported; use history())")
-        j = i if i >= 0 else self._index + 1 + i
-        if j > self._index:
-            raise LookaheadError(f"bar {j} is after the decision bar {self._index}")
+        j = i if i >= 0 else self.__index + 1 + i
+        if j > self.__index:
+            raise LookaheadError(f"bar {j} is after the decision bar {self.__index}")
         if j < 0:
             raise IndexError("index before the first bar")
-        return self._series.bars[j]
+        return self.__bars[j]
 
     def history(self, n: int) -> Tuple[HarnessBar, ...]:
         """The last n bars up to and including the decision bar (fewer at the start of the series)."""
         if n < 1:
             raise ValueError("n must be >= 1")
-        return self._series.bars[max(0, self._index + 1 - n): self._index + 1]
+        return tuple(self.__bars[max(0, self.__index + 1 - n): self.__index + 1])
 
     def session_bars(self) -> Tuple[HarnessBar, ...]:
         """Bars of the current session up to and including the decision bar."""
         d = self.current.session_date
         out: List[HarnessBar] = []
-        for j in range(self._index, -1, -1):
-            b = self._series.bars[j]
+        for j in range(self.__index, -1, -1):
+            b = self.__bars[j]
             if b.session_date != d:
                 break
             out.append(b)
         return tuple(reversed(out))
 
     def session_open_utc(self) -> datetime:
-        return self._series.session_bounds(self.current.session_date)[0]
+        return self.__sessions(self.current.session_date)[0]

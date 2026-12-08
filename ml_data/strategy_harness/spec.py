@@ -15,9 +15,11 @@ from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 UTC = timezone.utc
-HARNESS_VERSION = "strategy-harness-1.1.0"
+HARNESS_VERSION = "strategy-harness-1.2.0"
 COST_MODEL_VERSION = "harness-cost-bps-components-1.0.0"
-EXECUTION_MODEL_ID = "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V1"
+# V2 (execution remediation F-01..F-06): tick-validated stops, minimum stop distance, no fills on zero-volume bars,
+# decision-time slot reservation and unresolved exposure held to the session-flat bound.
+EXECUTION_MODEL_ID = "HARNESS_NEXT_OPEN_STOP_TARGET_TIMEOUT_FLAT_V2"
 DEVELOPMENT_CUTOFF_UTC = datetime(2026, 1, 1, tzinfo=UTC)
 
 # Hypotheses whose tested specification is closed; the harness refuses to run them again.
@@ -272,6 +274,11 @@ class AcceptanceRule:
     fold_min_eligible: int
     fold_positive_numerator: int         # positive folds >= ceil(num/den * eligible)
     fold_positive_denominator: int
+    # F-05: maximum share of reserved outcomes whose result is unknown, in [0, 1]:
+    #   (entry-unresolved + unresolved-after-entry) / (initiated + entry-unresolved), over the OOS test windows.
+    # None = not declared: the acceptance verdict then fails closed (REJECTED with a fail-closed reason). There is
+    # deliberately no default value.
+    max_incomplete_outcome_rate: Optional[Decimal] = None
 
     def validate(self, cost_ids: Tuple[str, ...]) -> None:
         _txt(self.rule_version, "acceptance.rule_version")
@@ -285,6 +292,137 @@ class AcceptanceRule:
         _dec(self.ci_z, "acceptance.ci_z", min_value=Decimal("1"))
         if not (0 < self.fold_positive_numerator <= self.fold_positive_denominator):
             raise SpecValidationError("acceptance fold fraction must be in (0, 1]")
+        r = _dec(self.max_incomplete_outcome_rate, "acceptance.max_incomplete_outcome_rate", min_value=Decimal(0),
+                 allow_none=True)
+        if r is not None and r > 1:
+            raise SpecValidationError("acceptance.max_incomplete_outcome_rate must be <= 1")
+
+
+STOP_ROUNDING_POLICIES = ("REJECT_OFF_TICK", "ROUND_AWAY_FROM_ENTRY")
+ZERO_VOLUME_POLICIES = ("NO_FILL_ON_ZERO_VOLUME",)
+UNRESOLVED_RELEASE_POLICIES = ("LATEST_POSSIBLE_SESSION_EXIT",)
+WILDCARD_SYMBOL = "*"
+
+
+@dataclass(frozen=True)
+class TickBand:
+    """Tick size ``tick`` applies to prices >= ``min_price`` (up to the next band's ``min_price``)."""
+    min_price: Decimal
+    tick: Decimal
+
+
+@dataclass(frozen=True)
+class TickSizeRule:
+    """Tick bands for ``symbols`` (explicit symbols, or exactly ("*",) for every symbol) on sessions start..end
+    (inclusive; end None = open-ended). An explicit symbol rule takes precedence over a "*" rule."""
+    symbols: Tuple[str, ...]
+    start: date
+    end: Optional[date]
+    bands: Tuple[TickBand, ...]
+
+    def covers(self, symbol: str, day: date) -> bool:
+        return (symbol in self.symbols or self.symbols == (WILDCARD_SYMBOL,)) and self.start <= day and (
+            self.end is None or day <= self.end)
+
+
+@dataclass(frozen=True)
+class TickSizeSchedule:
+    """Versioned instrument tick-size schedule. The harness ships no default: the frozen spec must declare one with
+    its source; any (symbol, session, price) it does not cover is TICK_SIZE_UNKNOWN (fail closed)."""
+    schedule_id: str
+    version: str
+    source: str
+    rules: Tuple[TickSizeRule, ...]
+
+    def validate(self) -> None:
+        _txt(self.schedule_id, "tick_schedule.schedule_id")
+        _txt(self.version, "tick_schedule.version")
+        _txt(self.source, "tick_schedule.source")
+        if not self.rules:
+            raise SpecValidationError("tick_schedule.rules must not be empty")
+        for r in self.rules:
+            if not r.symbols or any(not isinstance(x, str) or not x.strip() for x in r.symbols):
+                raise SpecValidationError("tick rule symbols must be non-empty strings")
+            if WILDCARD_SYMBOL in r.symbols and r.symbols != (WILDCARD_SYMBOL,):
+                raise SpecValidationError('a wildcard tick rule must have symbols == ("*",)')
+            if not isinstance(r.start, date) or (r.end is not None and (not isinstance(r.end, date) or r.end < r.start)):
+                raise SpecValidationError("invalid tick rule date interval")
+            if not r.bands:
+                raise SpecValidationError("tick rule needs at least one band")
+            prev = None
+            for b in r.bands:
+                _dec(b.min_price, "tick band min_price", min_value=Decimal(0))
+                _dec(b.tick, "tick band tick")
+                if b.tick <= 0:
+                    raise SpecValidationError("tick must be > 0")
+                if prev is not None and b.min_price <= prev:
+                    raise SpecValidationError("tick bands must have strictly increasing min_price")
+                prev = b.min_price
+        # rules of the same specificity may not overlap for any symbol (no ambiguous tick)
+        keyed: Dict[str, list] = {}
+        for r in self.rules:
+            for sym in r.symbols:
+                keyed.setdefault(sym, []).append(r)
+        for sym, rs in keyed.items():
+            rs = sorted(rs, key=lambda r: r.start)
+            for a, b in zip(rs, rs[1:]):
+                if a.end is None or a.end >= b.start:
+                    raise SpecValidationError(f"overlapping tick rules for {sym!r}")
+
+    def rule_for(self, symbol: str, day: date) -> Optional[TickSizeRule]:
+        explicit = [r for r in self.rules if symbol in r.symbols and r.covers(symbol, day)]
+        if explicit:
+            return explicit[0]
+        wild = [r for r in self.rules if r.symbols == (WILDCARD_SYMBOL,) and r.covers(symbol, day)]
+        return wild[0] if wild else None
+
+    def tick_for(self, symbol: str, day: date, price: Decimal) -> Optional[Decimal]:
+        """Tick at ``price`` for ``symbol`` on session ``day``; None when unknown (caller fails closed)."""
+        r = self.rule_for(symbol, day)
+        if r is None or not isinstance(price, Decimal) or not price.is_finite() or price <= 0:
+            return None
+        tick = None
+        for b in r.bands:
+            if price >= b.min_price:
+                tick = b.tick
+        return tick
+
+
+@dataclass(frozen=True)
+class ExecutionConstraints:
+    """Frozen execution constraints of execution model V2 (remediation F-04 and F-06).
+
+    * ``tick_schedule``: authoritative/versioned tick sizes; unknown -> fail closed.
+    * minimum stop distance = max(min_stop_distance_ticks * tick at the reference price, min_stop_distance_price);
+      checked at the signal (reference = signal close) and at the fill (reference = entry price).
+    * ``stop_rounding``: REJECT_OFF_TICK excludes a stop that is not on the tick grid; ROUND_AWAY_FROM_ENTRY rounds
+      it away from the entry (long: down, short: up), so the rounded risk is never smaller than requested.
+    * ``zero_volume_policy``: NO_FILL_ON_ZERO_VOLUME is the only implemented policy (no fills on zero-volume bars).
+    * ``unresolved_exposure_release``: LATEST_POSSIBLE_SESSION_EXIT is the only implemented policy.
+    """
+    tick_schedule: TickSizeSchedule
+    min_stop_distance_ticks: int
+    min_stop_distance_price: Optional[Decimal]
+    stop_rounding: str
+    zero_volume_policy: str
+    unresolved_exposure_release: str
+
+    def validate(self) -> None:
+        if not isinstance(self.tick_schedule, TickSizeSchedule):
+            raise SpecValidationError("execution.tick_schedule must be a TickSizeSchedule")
+        self.tick_schedule.validate()
+        m = self.min_stop_distance_ticks
+        if isinstance(m, bool) or not isinstance(m, int) or m < 1:
+            raise SpecValidationError("execution.min_stop_distance_ticks must be an int >= 1")
+        p = _dec(self.min_stop_distance_price, "execution.min_stop_distance_price", min_value=Decimal(0), allow_none=True)
+        if p is not None and p <= 0:
+            raise SpecValidationError("execution.min_stop_distance_price must be > 0 when declared")
+        if self.stop_rounding not in STOP_ROUNDING_POLICIES:
+            raise SpecValidationError(f"execution.stop_rounding must be one of {STOP_ROUNDING_POLICIES}")
+        if self.zero_volume_policy not in ZERO_VOLUME_POLICIES:
+            raise SpecValidationError(f"execution.zero_volume_policy must be one of {ZERO_VOLUME_POLICIES}")
+        if self.unresolved_exposure_release not in UNRESOLVED_RELEASE_POLICIES:
+            raise SpecValidationError(f"execution.unresolved_exposure_release must be one of {UNRESOLVED_RELEASE_POLICIES}")
 
 
 @dataclass(frozen=True)
@@ -304,6 +442,7 @@ class StrategySpec:
     splits: SplitPlan
     acceptance: AcceptanceRule
     execution_model_id: str
+    execution: ExecutionConstraints
     parameters: Tuple[Tuple[str, str], ...] = field(default_factory=tuple)   # frozen strategy parameters (strings)
 
     def validate(self) -> None:
@@ -314,8 +453,10 @@ class StrategySpec:
             raise SpecValidationError(f"{self.strategy_id} is {CLOSED_HYPOTHESES[self.strategy_id]}; a new hypothesis needs a new id")
         if self.execution_model_id != EXECUTION_MODEL_ID:
             raise SpecValidationError(f"execution_model_id must declare {EXECUTION_MODEL_ID!r}")
+        if not isinstance(self.execution, ExecutionConstraints):
+            raise SpecValidationError("execution constraints (tick schedule, minimum stop distance) are required")
         for part in (self.entry, self.stop, self.exit, self.risk, self.sizing, self.session, self.data, self.universe,
-                     self.splits):
+                     self.splits, self.execution):
             part.validate()
         if not self.costs:
             raise SpecValidationError("at least one cost assumption is required")

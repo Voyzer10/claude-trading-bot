@@ -4,9 +4,17 @@ Frozen, versioned hypothesis specs; a provider-independent strategy interface ov
 bar-level execution model; chronological walk-forward splits; frozen acceptance; deterministic reports. It performs
 no network access, no training and refuses the sealed 2026+ partition and closed hypotheses (H5).
 """
-from .acceptance import clustered_ci, evaluate
+from .acceptance import clustered_ci, completeness_record, evaluate
 from .data import BarSeries, CausalBarView, DatasetProvenance, HarnessBar, HarnessDataError, HoldoutDataError, LookaheadError, dataset_fingerprint
-from .execution import TradeOutcome, simulate_candidate
+from .execution import (
+    LIFECYCLES,
+    TradeOutcome,
+    decision_time_check,
+    latest_exit_bound_utc,
+    min_stop_distance,
+    prepare_stop,
+    simulate_candidate,
+)
 from .metrics import r_metrics
 from .registry import HypothesisRegistry, RegistryError
 from .run import HarnessRunError, run_frozen_hypothesis
@@ -20,6 +28,7 @@ from .spec import (
     CostClassification,
     DataRequirements,
     EntryRule,
+    ExecutionConstraints,
     ExitRule,
     FrozenSpec,
     RiskRule,
@@ -29,12 +38,15 @@ from .spec import (
     SplitPlan,
     StopRule,
     StrategySpec,
+    TickBand,
+    TickSizeRule,
+    TickSizeSchedule,
     UniverseMember,
     UniverseSpec,
     freeze_spec,
 )
 from .splits import SplitContractError, evaluation_bounds_utc, fold_id, fold_of, plan_folds, validate_fold_windows
-from .strategy import Candidate, CandidateError, Strategy
+from .strategy import Candidate, CandidateError, CrossSectionalStrategy, DecisionBatch, Strategy
 
 __all__ = [
     "COST_MODEL_VERSION", "DatasetProvenance", "SplitContractError", "UniverseMember", "UniverseSpec", "fold_id", "r_metrics",
@@ -45,4 +57,8 @@ __all__ = [
     "RegistryError", "RiskRule", "SessionRule", "SizingRule", "SpecValidationError", "SplitPlan", "StopRule", "Strategy",
     "StrategySpec", "TradeOutcome", "clustered_ci", "dataset_fingerprint", "evaluate", "evaluation_bounds_utc", "fold_of",
     "freeze_spec", "plan_folds", "run_frozen_hypothesis", "simulate_candidate",
+    # execution remediation (F-01..F-06)
+    "LIFECYCLES", "CrossSectionalStrategy", "DecisionBatch", "ExecutionConstraints", "TickBand", "TickSizeRule",
+    "TickSizeSchedule", "completeness_record", "decision_time_check", "latest_exit_bound_utc", "min_stop_distance",
+    "prepare_stop",
 ]

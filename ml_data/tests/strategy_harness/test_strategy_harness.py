@@ -24,6 +24,7 @@ from ml_data.strategy_harness import (
     DataRequirements,
     DatasetProvenance,
     EntryRule,
+    ExecutionConstraints,
     ExitRule,
     HarnessBar,
     HarnessDataError,
@@ -40,6 +41,9 @@ from ml_data.strategy_harness import (
     StopRule,
     StrategySpec,
     SplitContractError,
+    TickBand,
+    TickSizeRule,
+    TickSizeSchedule,
     UniverseMember,
     UniverseSpec,
     clustered_ci,
@@ -68,6 +72,13 @@ PROV = DatasetProvenance(dataset_id="synthetic-test", dataset_version="1", provi
                          retrieval_run_ids=("in-memory",), quality_status="SYNTHETIC_TEST", storage_rights="NOT_CONFIRMED",
                          is_synthetic=True)
 END25 = datetime(2025, 1, 1, tzinfo=UTC)
+# Execution remediation fixture extension: execution model V2 requires a frozen tick schedule and minimum stop distance.
+# Synthetic schedule for synthetic bars only (not an authoritative instrument spec): 0.0001 below 1.00, 0.01 at/above.
+SYNTH_TICKS = TickSizeSchedule("SYNTHETIC_TEST_TICKS", "1", "synthetic test fixture (not authoritative)",
+                               (TickSizeRule(("*",), date(2016, 1, 1), None, (TickBand(D("0"), D("0.0001")), TickBand(D("1"), D("0.01")))),))
+EXEC = ExecutionConstraints(tick_schedule=SYNTH_TICKS, min_stop_distance_ticks=1, min_stop_distance_price=None,
+                            stop_rounding="REJECT_OFF_TICK", zero_volume_policy="NO_FILL_ON_ZERO_VOLUME",
+                            unresolved_exposure_release="LATEST_POSSIBLE_SESSION_EXIT")
 
 
 def make_spec(**kw) -> StrategySpec:
@@ -92,6 +103,7 @@ def make_spec(**kw) -> StrategySpec:
                                   require_day_ci_lo_positive=True, require_symbol_ci_lo_positive=False, ci_z=D("1.96"),
                                   fold_min_trades=5, fold_min_eligible=2, fold_positive_numerator=2, fold_positive_denominator=3),
         execution_model_id=EXECUTION_MODEL_ID,
+        execution=EXEC,
         parameters=(("session_bar_index", "3"),),
     )
     base.update(kw)
