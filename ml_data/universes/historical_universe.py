@@ -587,8 +587,7 @@ class HistoricalUniverse:
             if s.security_id in by_id:
                 raise DuplicateSecurityError(f"duplicate security_id {s.security_id}")
             require_historical_source(s.source_id, allow_test=self.allow_test_sources)
-            if s.source_published_utc >= DEVELOPMENT_CUTOFF_UTC:
-                raise HoldoutAccessError(f"security {s.security_id} was published inside the sealed 2026+ partition")
+            # (2026+ publication dates are already refused by DiscoveredSecurity itself)
             by_id[s.security_id] = s
             for k, v in s.identifiers:
                 key = (k, v, s.instrument_class.value, s.share_class.upper())

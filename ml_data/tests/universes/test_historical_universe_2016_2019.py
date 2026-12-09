@@ -1067,8 +1067,8 @@ def test_class_change_is_not_reverted_by_later_events():
     pref = ListingHistoryEvent(a.security_id, ListingEventType.SUSPENDED, ts(2018, 3, 1), ts(2018, 3, 1), "PRF0",
                                "XNAS", SRC, "s96", V, security_class=hu.SecurityClass.PREFERRED)
     u = HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "PRF9"), chg, sym, pref])
-    for t in (ts(2017, 6, 1), ts(2018, 6, 1), ts(2019, 6, 3)):
-        s = u.snapshot(t)
+    for t in (ts(2017, 6, 1), ts(2018, 2, 1), ts(2018, 6, 1), ts(2019, 6, 3)):   # 2018-02: after the COMMON-stamped
+        s = u.snapshot(t)                                                         # symbol change (mutant M101)
         assert s["members"] == [] and "point-in-time class PREFERRED" in s["unresolved"][0]["reason"]
     _assert_export_matches_snapshots(u, a.security_id, _DAYS)
 
@@ -1170,3 +1170,37 @@ def test_first_listed_ignores_listings_on_other_venues():
                  ev(a, ListingEventType.LISTED, ts(2018, 3, 1), "VEN9", rid="x18")])
     c = u.category_counts()
     assert [c[f"first_listed_{y}"]["observed_in_loaded_evidence"] for y in (2016, 2017, 2018, 2019)] == [0, 0, 1, 0]
+
+
+
+def test_export_is_retrospective_for_late_published_renames():
+    """M100: a rename effective 2018-02-27 but published 2018-06-01 still switches the exported symbol at its
+    effective time (bars are labelled with complete knowledge; snapshots stay point-in-time)."""
+    a = sec("0000000106")
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2012, 5, 18), "OLDR"),
+                 ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 2, 27), "NEWR", pub=ts(2018, 6, 1),
+                    previous_symbol="OLDR")])
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)
+    assert [(i.symbol, i.valid_from_utc, i.valid_to_utc) for i in ids] == [
+        ("NEWR", ts(2018, 2, 27), hu.TARGET_END_EXCLUSIVE_UTC), ("OLDR", hu.TARGET_START_UTC, ts(2018, 2, 27))]
+    assert members(u.snapshot(ts(2018, 3, 15))) == [(a.security_id, "OLDR", "XNAS")]      # PIT: not yet known
+    assert all(":retrospective" in i.source for i in ids)
+
+
+def test_suspension_keeps_one_contiguous_export_interval():
+    """M110"""
+    a = sec("0000000107")
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2012, 5, 18), "SUSP"),
+                 ev(a, ListingEventType.SUSPENDED, ts(2017, 3, 1), "SUSP"),
+                 ev(a, ListingEventType.RESUMED, ts(2017, 3, 8), "SUSP")])
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)
+    assert [(i.symbol, i.valid_from_utc, i.valid_to_utc) for i in ids] == [
+        ("SUSP", hu.TARGET_START_UTC, hu.TARGET_END_EXCLUSIVE_UTC)]
+
+
+def test_pit_hash_covers_security_attributes():
+    """M105"""
+    a = sec("0000000108")
+    b = replace(a, classification_state=CoverageState.PARTIAL)
+    assert (HU([a], []).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"]
+            != HU([b], []).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"])
