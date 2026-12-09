@@ -1058,17 +1058,22 @@ def test_unknown_class_listing_events_are_members_consistently():
 
 
 def test_class_change_is_not_reverted_by_later_events():
-    """R3-02: after CLASS_CHANGE to PREFERRED, a later ordinary event (stamped with the discovered class by
-    listing_event, or carrying PREFERRED) never makes it a common-stock member again."""
+    """R3-02 / R4-02: after CLASS_CHANGE to PREFERRED, ordinary events must carry the class in force (PREFERRED) or
+    UNKNOWN; a COMMON-stamped event effective after the change is refused at load. Ordinary events never move the
+    class, and the security stays unresolved until a CLASS_CHANGE back."""
     a = sec("0000000096")
     chg = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2017, 1, 3), "PRF9",
                               "XNAS", SRC, "c96", V, security_class=hu.SecurityClass.PREFERRED)
-    sym = ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 1, 3), "PRF0", previous_symbol="PRF9")
-    pref = ListingHistoryEvent(a.security_id, ListingEventType.SUSPENDED, ts(2018, 3, 1), ts(2018, 3, 1), "PRF0",
-                               "XNAS", SRC, "s96", V, security_class=hu.SecurityClass.PREFERRED)
-    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "PRF9"), chg, sym, pref])
-    for t in (ts(2017, 6, 1), ts(2018, 2, 1), ts(2018, 6, 1), ts(2019, 6, 3)):   # 2018-02: after the COMMON-stamped
-        s = u.snapshot(t)                                                         # symbol change (mutant M101)
+    common_stamped = ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 1, 3), "PRF0", previous_symbol="PRF9")
+    with pytest.raises(RequestValidationError):
+        HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "PRF9"), chg, common_stamped])
+    sym = ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 1, 3), "PRF0", previous_symbol="PRF9",
+             security_class=hu.SecurityClass.PREFERRED)
+    unk = ListingHistoryEvent(a.security_id, ListingEventType.SUSPENDED, ts(2018, 3, 1), ts(2018, 3, 1), "PRF0",
+                              "XNAS", SRC, "s96", V)
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "PRF9"), chg, sym, unk])
+    for t in (ts(2017, 6, 1), ts(2018, 2, 1), ts(2018, 6, 1), ts(2019, 6, 3)):
+        s = u.snapshot(t)
         assert s["members"] == [] and "point-in-time class PREFERRED" in s["unresolved"][0]["reason"]
     _assert_export_matches_snapshots(u, a.security_id, _DAYS)
 
@@ -1116,16 +1121,22 @@ def test_holdout_dates_in_coverage_and_securities_are_refused():
         sec("0000000101", published=hu.DEVELOPMENT_CUTOFF_UTC)
 
 
-def test_roster_known_through_an_early_event_and_merger_timing():
-    """Y01: a security first recorded 2018 but with an event published 2015 is known in 2016.
-    Y11: a merger published 2017 but effective 2018 does not affect 2017."""
-    a, acq = sec("0000000102", published=ts(2018, 3, 1)), sec("0000000103", venue="XNYS")
-    u = HU([a, acq], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "EAR9"),
+def test_roster_is_known_only_from_its_own_record_and_merger_timing():
+    """R4-05: a security first recorded 2018 is not known in 2016 even though an event about it was published 2015
+    (its class/classification come from the 2018 record). Y11: a merger published 2017 but effective 2018 does not
+    affect 2017."""
+    late = sec("0000000102", published=ts(2018, 3, 1))
+    u0 = HU([late], [ev(late, ListingEventType.LISTED, ts(2015, 3, 2), "EAR9")])
+    s16 = u0.snapshot(ts(2016, 6, 1))
+    assert all(late.security_id not in {r["security_id"] for r in s16[k]}
+               for k in ("members", "excluded", "unresolved", "pre_listing", "inactive"))
+    assert members(u0.snapshot(ts(2018, 3, 2))) == [(late.security_id, "EAR9", "XNAS")]
+    a, acq = sec("0000000109"), sec("0000000103", venue="XNYS")
+    u = HU([a, acq], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "MRT9"),
                       ev(acq, ListingEventType.LISTED, ts(2010, 1, 4), "AQ39", ex="XNYS"),
-                      ev(a, ListingEventType.MERGER_COMPLETED, ts(2018, 1, 3), "EAR9", pub=ts(2017, 3, 1),
+                      ev(a, ListingEventType.MERGER_COMPLETED, ts(2018, 1, 3), "MRT9", pub=ts(2017, 3, 1),
                          counterparty_security_id=acq.security_id)])
-    assert (a.security_id, "EAR9", "XNAS") in members(u.snapshot(ts(2016, 6, 1)))
-    assert (a.security_id, "EAR9", "XNAS") in members(u.snapshot(ts(2017, 6, 1)))
+    assert (a.security_id, "MRT9", "XNAS") in members(u.snapshot(ts(2017, 6, 1)))
     assert a.security_id in {r["security_id"] for r in u.snapshot(ts(2018, 6, 1))["unresolved"]}
 
 
@@ -1204,3 +1215,140 @@ def test_pit_hash_covers_security_attributes():
     b = replace(a, classification_state=CoverageState.PARTIAL)
     assert (HU([a], []).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"]
             != HU([b], []).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"])
+
+
+# ------------------------------------------------------------------------------ iteration-05 regressions (R4-*)
+def test_ambiguity_is_checked_on_the_exported_intervals():
+    """R4-01 (a): B's listing of XYZ (effective 2016-06, published 2017-02) overlaps A's XYZ until 2017-01-03 in the
+    retrospective export -> refused. (b): A delisted 2016-06-01 (published 2017-03) and B reusing XYZ from 2017-01-03
+    are disjoint retrospectively -> accepted, export disjoint, resolver resolves each period."""
+    a, b = sec("0000000110"), sec("0000000111")
+    with pytest.raises(AmbiguousMappingError):
+        HU([a, b], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "XYZ"),
+                    ev(a, ListingEventType.SYMBOL_CHANGE, ts(2017, 1, 3), "ABC", previous_symbol="XYZ"),
+                    ev(b, ListingEventType.LISTED, ts(2016, 6, 1), "XYZ", pub=ts(2017, 2, 1))])
+    u = HU([a, b], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "XYZ"),
+                    ev(a, ListingEventType.DELISTED, ts(2016, 6, 1), "XYZ", pub=ts(2017, 3, 1)),
+                    ev(b, ListingEventType.LISTED, ts(2017, 1, 3), "XYZ")])
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)
+    assert [(i.security_id, i.valid_from_utc, i.valid_to_utc) for i in ids] == [
+        (a.security_id, hu.TARGET_START_UTC, ts(2016, 6, 1)), (b.security_id, ts(2017, 1, 3), hu.TARGET_END_EXCLUSIVE_UTC)]
+    res = StaticIdentityResolver(ids)
+    assert res.resolve("XYZ", ts(2016, 3, 1), ts(2016, 3, 2)).security_id == a.security_id
+    assert res.resolve("XYZ", ts(2018, 3, 1), ts(2018, 3, 2)).security_id == b.security_id
+
+
+def test_touching_ticker_intervals_are_not_ambiguous():
+    """Z09: A renames away from TCH at 2017-01-03 and B lists TCH at exactly 2017-01-03."""
+    a, b = sec("0000000112"), sec("0000000113")
+    u = HU([a, b], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "TCH"),
+                    ev(a, ListingEventType.SYMBOL_CHANGE, ts(2017, 1, 3), "TCX", previous_symbol="TCH"),
+                    ev(b, ListingEventType.LISTED, ts(2017, 1, 3), "TCH")])
+    assert len(u.symbol_identities(mapping_version="m1", allow_test_export=True)) == 3
+
+
+def test_class_check_is_time_aware():
+    """R4-02 C3: a 2012 event stamped PREFERRED is refused even if a 2019 CLASS_CHANGE goes to PREFERRED.
+    C2: a CLASS_CHANGE to the class already in force is refused. Z04: a CLASS_CHANGE to UNKNOWN fails closed.
+    R4-04: a CLASS_CHANGE back to COMMON makes it a member again."""
+    a = sec("0000000114")
+    pref_2012 = ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "TAC9", security_class=hu.SecurityClass.PREFERRED)
+    chg_2019 = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2019, 1, 3), ts(2019, 1, 3),
+                                   "TAC9", "XNAS", SRC, "c114", V, security_class=hu.SecurityClass.PREFERRED)
+    with pytest.raises(RequestValidationError):
+        HU([a], [pref_2012, chg_2019])
+    noop = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2017, 1, 3), "TAC9",
+                               "XNAS", SRC, "n114", V, security_class=hu.SecurityClass.COMMON)
+    with pytest.raises(RequestValidationError):
+        HU([a], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "TAC9"), noop])
+    to_unk = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2017, 1, 3), "TAC9",
+                                 "XNAS", SRC, "u114", V, security_class=hu.SecurityClass.UNKNOWN)
+    back = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2018, 1, 3), ts(2018, 1, 3), "TAC9",
+                               "XNAS", SRC, "b114", V, security_class=hu.SecurityClass.COMMON)
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "TAC9"), to_unk, back])
+    assert "point-in-time class UNKNOWN" in u.snapshot(ts(2017, 6, 1))["unresolved"][0]["reason"]
+    assert members(u.snapshot(ts(2018, 6, 1))) == [(a.security_id, "TAC9", "XNAS")]
+    _assert_export_matches_snapshots(u, a.security_id, _DAYS)
+
+
+def test_late_published_class_change_does_not_leak_backwards():
+    """Z03: CLASS_CHANGE effective 2017-01-03 but published 2018-01-03."""
+    a = sec("0000000115")
+    chg = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2018, 1, 3), "LPC9",
+                              "XNAS", SRC, "c115", V, security_class=hu.SecurityClass.PREFERRED)
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "LPC9"), chg])
+    assert members(u.snapshot(ts(2017, 6, 1))) == [(a.security_id, "LPC9", "XNAS")]
+    assert u.snapshot(ts(2018, 6, 1))["members"] == []
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)     # retrospective: ends at effective
+    assert [(i.valid_from_utc, i.valid_to_utc) for i in ids] == [(hu.TARGET_START_UTC, ts(2017, 1, 3))]
+
+
+def test_real_security_with_test_source_events_is_not_exported():
+    """Z06"""
+    real = replace(sec("0000000116"), source_id="sec_edgar_submissions", test_fixture=False)
+    u = HU([real], [ev(real, ListingEventType.LISTED, ts(2012, 1, 4), "RTS9")])
+    assert u.symbol_identities(mapping_version="m1") == []
+    assert len(u.symbol_identities(mapping_version="m1", allow_test_export=True)) == 1
+
+
+def test_hash_boundaries_and_coverage_content():
+    """Z07, Z08, Z11: an event or a security record published exactly at t is part of t; coverage content (not just
+    its source id) is hashed."""
+    a = sec("0000000117")
+    t = ts(2017, 1, 3)
+    base = [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), "HBD9")]
+    extra = base + [ev(a, ListingEventType.SUSPENDED, ts(2016, 6, 1), "HBD9", pub=t)]
+    assert HU([a], base).snapshot(t)["pit_knowledge_sha256"] != HU([a], extra).snapshot(t)["pit_knowledge_sha256"]
+    at_t = sec("0000000118", published=t)
+    assert at_t.security_id in {r["security_id"] for r in HU([at_t], []).snapshot(t)["unresolved"]}
+    c1 = ListingCoverage("sec_edgar_submissions", ("XNAS",), date(2016, 1, 1), date(2016, 12, 31),
+                         CoverageStatus.PARTIAL, "x")
+    h1 = HU([a], base, coverage=[c1]).snapshot(t)["pit_knowledge_sha256"]
+    h2 = HU([a], base, coverage=[replace(c1, end=date(2017, 12, 31))]).snapshot(t)["pit_knowledge_sha256"]
+    assert h1 != h2
+    with pytest.raises(RequestValidationError):
+        HU([a], base, coverage=[replace(c1, start=date(2018, 1, 1))])           # start after end
+
+
+def test_first_listing_date_holdout():
+    """Z10"""
+    with pytest.raises(HoldoutAccessError):
+        sec("0000000119", first_listing_date=date(2026, 2, 2))
+
+
+def test_only_a_later_listing_closes_the_merger_gate():
+    """Z05, Z13: RESUMED, EXCHANGE_CHANGE, or a LISTED at the merger instant do not close the gate."""
+    acq = sec("0000000120", venue="XNYS")
+    for i, (kind, extra_kw, when) in enumerate([(ListingEventType.RESUMED, {}, ts(2017, 6, 1)),
+                                                (ListingEventType.EXCHANGE_CHANGE,
+                                                 {"ex": "XNYS", "previous_exchange_mic": "XNAS"}, ts(2017, 6, 1)),
+                                                (ListingEventType.LISTED, {}, ts(2017, 1, 3))]):
+        a = sec(f"00000001{30 + i}")
+        evs = [ev(a, ListingEventType.LISTED, ts(2012, 1, 4), f"MG{i}"),
+               ev(acq, ListingEventType.LISTED, ts(2010, 1, 4), "AQ59", ex="XNYS"),
+               ev(a, ListingEventType.MERGER_COMPLETED, ts(2017, 1, 3), f"MG{i}",
+                  counterparty_security_id=acq.security_id),
+               ev(a, kind, when, f"MG{i}", rid=f"x{i}", **extra_kw)]
+        s = HU([a, acq], evs).snapshot(ts(2018, 1, 3))
+        assert a.security_id in {r["security_id"] for r in s["unresolved"]}, kind
+
+
+def test_adr_count_uses_the_snapshot_classifier():
+    """R4-05, Z17: a suspended ADR counts; an ADR that is unresolved in every snapshot (PREFERRED from before the
+    window, or merged without delisting before the window) does not."""
+    ok = sec("0000000140", cls=InstrumentClass.ADR, venue="XNYS")
+    pref = sec("0000000141", cls=InstrumentClass.ADR, venue="XNYS")
+    acq = sec("0000000142", venue="XNYS")
+    merged = sec("0000000143", cls=InstrumentClass.ADR, venue="XNYS")
+    chg = ListingHistoryEvent(pref.security_id, ListingEventType.CLASS_CHANGE, ts(2014, 1, 3), ts(2014, 1, 3), "PRA9",
+                              "XNYS", SRC, "c141", V, security_class=hu.SecurityClass.PREFERRED)
+    u = HU([ok, pref, acq, merged], [
+        ev(ok, ListingEventType.LISTED, ts(2012, 1, 4), "OKA9", ex="XNYS"),
+        ev(ok, ListingEventType.SUSPENDED, ts(2015, 6, 1), "OKA9", ex="XNYS"),
+        ev(pref, ListingEventType.LISTED, ts(2012, 1, 4), "PRA9", ex="XNYS"), chg,
+        ev(acq, ListingEventType.LISTED, ts(2010, 1, 4), "AQ69", ex="XNYS"),
+        ev(merged, ListingEventType.LISTED, ts(2012, 1, 4), "MGA9", ex="XNYS"),
+        ev(merged, ListingEventType.MERGER_COMPLETED, ts(2015, 1, 5), "MGA9", ex="XNYS",
+           counterparty_security_id=acq.security_id)])
+    c = u.category_counts()["adrs_active_2016_2019"]
+    assert c["observed_in_loaded_evidence"] == 1 and c["basis"].startswith("POINT-IN-TIME")

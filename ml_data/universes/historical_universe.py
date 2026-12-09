@@ -538,7 +538,8 @@ def listing_event(security: DiscoveredSecurity, event_type: ListingEventType, ti
                   exchange_mic: str, source_id: str, source_record_id: str, verification_status: Any,
                   previous_symbol: Optional[str] = None, previous_exchange_mic: Optional[str] = None,
                   counterparty_security_id: Optional[str] = None,
-                  limitations: Tuple[str, ...] = (), allow_test_source: bool = False) -> ListingHistoryEvent:
+                  limitations: Tuple[str, ...] = (), allow_test_source: bool = False,
+                  security_class: Optional[SecurityClass] = None) -> ListingHistoryEvent:
     """Build a reviewed ``ListingHistoryEvent`` from a discovered security. Snapshot/unregistered sources refused."""
     require_historical_source(source_id, allow_test=allow_test_source)
     extra = []
@@ -551,7 +552,8 @@ def listing_event(security: DiscoveredSecurity, event_type: ListingEventType, ti
         published_utc=timing.published_utc, symbol=symbol, exchange_mic=exchange_mic, source_id=source_id,
         source_record_id=source_record_id, verification_status=verification_status, previous_symbol=previous_symbol,
         previous_exchange_mic=previous_exchange_mic,
-        security_class=_LISTING_CLASS.get(security.instrument_class, SecurityClass.UNKNOWN),
+        security_class=(security_class if security_class is not None
+                        else _LISTING_CLASS.get(security.instrument_class, SecurityClass.UNKNOWN)),
         counterparty_security_id=counterparty_security_id, limitations=tuple(limitations) + tuple(extra))
 
 
@@ -596,24 +598,40 @@ class HistoricalUniverse:
                         f"identifier {k}={v} ({s.instrument_class.value}/{s.share_class}) maps to both "
                         f"{anchors[key]} and {s.security_id}")
                 anchors[key] = s.security_id
-        changed: Dict[str, set] = {}
+        changes: Dict[str, List[Tuple[datetime, SecurityClass]]] = {}
         for e in events:
             if e.event_type is ListingEventType.CLASS_CHANGE:
-                changed.setdefault(e.security_id, set()).add(e.security_class)
+                changes.setdefault(e.security_id, []).append((e.effective_utc, e.security_class))
+
+        def class_in_force(sid: str, at: datetime, strictly_before: bool = False) -> SecurityClass:
+            """Class at ``at`` with complete loaded knowledge: discovered class, then CLASS_CHANGEs in effective order."""
+            cls = _LISTING_CLASS.get(by_id[sid].instrument_class, SecurityClass.UNKNOWN)
+            for when, c in sorted(changes.get(sid, ()), key=lambda x: x[0]):
+                if when < at or (when == at and not strictly_before):
+                    cls = c
+            return cls
+
         for e in events:
             if e.security_id not in by_id:
                 raise RequestValidationError(f"event {e.event_id} references unknown security {e.security_id}")
             require_historical_source(e.source_id, allow_test=self.allow_test_sources)
-            want = {_LISTING_CLASS.get(by_id[e.security_id].instrument_class, SecurityClass.UNKNOWN)}
-            want |= changed.get(e.security_id, set())
-            if (e.event_type is not ListingEventType.CLASS_CHANGE and e.security_class is not SecurityClass.UNKNOWN
-                    and e.security_class not in want):
-                raise RequestValidationError(f"event {e.event_id} class {e.security_class.value} contradicts the "
-                                             f"security's class {by_id[e.security_id].instrument_class.value}")
+            if e.event_type is ListingEventType.CLASS_CHANGE:
+                if e.security_class is class_in_force(e.security_id, e.effective_utc, strictly_before=True):
+                    raise RequestValidationError(
+                        f"event {e.event_id}: CLASS_CHANGE to the class already in force ({e.security_class.value}) "
+                        "implies an unrecorded earlier class; record the earlier change instead")
+            elif e.security_class is not SecurityClass.UNKNOWN:
+                in_force = class_in_force(e.security_id, e.effective_utc)
+                if e.security_class is not in_force:
+                    raise RequestValidationError(
+                        f"event {e.event_id} class {e.security_class.value} contradicts the class in force at its "
+                        f"effective time ({in_force.value})")
             if e.effective_utc >= DEVELOPMENT_CUTOFF_UTC or e.published_utc >= DEVELOPMENT_CUTOFF_UTC:
                 raise HoldoutAccessError(f"event {e.event_id} is dated inside the sealed 2026+ partition")
         for c in coverage:
             require_coverage_source(c, allow_test=self.allow_test_sources)
+            if c.start > c.end:
+                raise RequestValidationError(f"coverage {c.source_id} starts after it ends")
             if c.end >= DEVELOPMENT_CUTOFF_UTC.date():
                 raise HoldoutAccessError(f"coverage {c.source_id} reaches into the sealed 2026+ partition")
         self.coverage = tuple(coverage)
@@ -627,22 +645,41 @@ class HistoricalUniverse:
 
     # -- integrity
     def _check_ambiguous_symbols(self) -> None:
-        """One ticker, one security at a time, across BOTH venues (the consolidated tape and the downloader's
-        ``SymbolIdentity`` are keyed by symbol only)."""
-        by_key: Dict[str, List[Any]] = {}
-        for m in self.book.symbol_mappings(provenance="ambiguity-check"):
-            by_key.setdefault(m.ticker, []).append(m)
-        for tkr, ms in by_key.items():
-            ms = sorted(ms, key=lambda m: m.effective_start_utc)
-            for i in range(len(ms)):
-                for j in range(i + 1, len(ms)):
-                    a, b = ms[i], ms[j]
-                    if a.instrument_id == b.instrument_id:
-                        continue
-                    if a.effective_end_utc is None or a.effective_end_utc > b.effective_start_utc:
-                        raise AmbiguousMappingError(
-                            f"{tkr} maps to {a.instrument_id} ({a.exchange_mic}) and {b.instrument_id} "
-                            f"({b.exchange_mic}) over overlapping intervals")
+        """One ticker, one security at a time, across BOTH venues, checked on exactly the intervals the downloader
+        export is built from (retrospective member runs; iteration 05, R4-01): the consolidated tape and the
+        downloader's ``SymbolIdentity`` are keyed by symbol only. Point-in-time views may transiently show two
+        securities with one ticker (e.g. a late-published delisting before reuse); snapshot rows carry the
+        security id, so that is not ambiguous there."""
+        by_key: Dict[str, List[Tuple[datetime, datetime, str]]] = {}
+        for sid in self.securities:
+            for sym, s_, e_ in self._retro_runs(sid):
+                by_key.setdefault(sym, []).append((s_, e_, sid))
+        for tkr, rs in by_key.items():
+            rs = sorted(rs)
+            for i in range(len(rs)):
+                for j in range(i + 1, len(rs)):
+                    (s1, e1, a), (s2, e2, b) = rs[i], rs[j]
+                    if a != b and s2 < e1:
+                        raise AmbiguousMappingError(f"{tkr} maps to {a} and {b} over overlapping intervals "
+                                                    f"({s2.isoformat()} .. {min(e1, e2).isoformat()})")
+
+    def _retro_runs(self, sid: str) -> List[List[Any]]:
+        """Member runs [symbol, start, end) inside the window, classified at every effective change point with all
+        loaded knowledge (retrospective). The export and the ambiguity check both use this."""
+        evs = self._by_sec.get(sid, ())
+        know = max([TARGET_START_UTC] + [e.published_utc for e in evs])
+        points = sorted({TARGET_START_UTC} | {e.effective_utc for e in evs
+                                              if TARGET_START_UTC < e.effective_utc < TARGET_END_EXCLUSIVE_UTC})
+        bounds = points + [TARGET_END_EXCLUSIVE_UTC]
+        runs: List[List[Any]] = []
+        for i, c in enumerate(points):
+            b_, row = self._classify(sid, c, max(know, c), complete=False)
+            sym = row["symbol"] if b_ == "member" else None
+            if sym is not None and runs and runs[-1][0] == sym and runs[-1][2] == c:
+                runs[-1][2] = bounds[i + 1]
+            elif sym is not None:
+                runs.append([sym, c, bounds[i + 1]])
+        return runs
 
     def _covered_all(self, d: date) -> bool:
         return all(self.book._covered(x, d) for x in TARGET_EXCHANGES)
@@ -653,19 +690,19 @@ class HistoricalUniverse:
 
     # -- point-in-time classification (single source of truth for snapshots AND the downloader export)
     def _known_at(self, sid: str, t: datetime) -> bool:
-        """The security is part of the roster at ``t`` only if its earliest public record was published by ``t``
-        (iteration 03, R2-01). An event published by ``t`` also makes it known."""
-        sec = self.securities[sid]
-        return sec.source_published_utc <= t or any(e.published_utc <= t for e in self._by_sec.get(sid, ()))
+        """The security is part of the roster at ``t`` only once its own record (``source_published_utc``, which carries
+        its class, classification and identity) was published by ``t`` (R2-01). Events about a security whose record is
+        not yet published do not make it known: its attributes would be hindsight (iteration 05, R4-05)."""
+        return self.securities[sid].source_published_utc <= t
 
     def _pit_class(self, sid: str, eff: datetime, know: datetime) -> str:
         """Class in force at ``eff`` with knowledge ``know``: the discovered class, changed only by CLASS_CHANGE
-        events (iteration 04, R3-02). Ordinary events never move the class."""
+        events (iteration 04, R3-02), including a change to UNKNOWN (iteration 05, R4-02). Ordinary events never move
+        the class."""
         cls = _LISTING_CLASS.get(self.securities[sid].instrument_class, SecurityClass.UNKNOWN).value
         for e in self._by_sec.get(sid, ()):
-            if (e.event_type is ListingEventType.CLASS_CHANGE and e.effective_utc <= eff and e.published_utc <= know
-                    and e.security_class is not SecurityClass.UNKNOWN):
-                cls = e.security_class.value
+            if e.event_type is ListingEventType.CLASS_CHANGE and e.effective_utc <= eff and e.published_utc <= know:
+                cls = e.security_class.value       # a change to UNKNOWN makes the class unknown (fails closed)
         return cls
 
     def _merger_open(self, sid: str, eff: datetime, know: datetime) -> bool:
@@ -763,19 +800,20 @@ class HistoricalUniverse:
 
     # -- counts
     def _window_instants(self, sid: str) -> List[datetime]:
+        """Every instant in the window at which the PIT classification of ``sid`` can change: window start, its own
+        record's publication, and max(effective, published) of each event."""
         ts_ = {TARGET_START_UTC}
-        for e in self._by_sec.get(sid, ()):
-            k = max(e.effective_utc, e.published_utc)
+        cands = [self.securities[sid].source_published_utc] + [max(e.effective_utc, e.published_utc)
+                                                                for e in self._by_sec.get(sid, ())]
+        for k in cands:
             if TARGET_START_UTC <= k < TARGET_END_EXCLUSIVE_UTC:
                 ts_.add(k)
         return sorted(ts_)
 
     def _active_on_target_in_window(self, sid: str) -> bool:
-        for t in self._window_instants(sid):
-            st = self.book.state_as_of(sid, t)
-            if st.status in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED) and st.exchange_mic in TARGET_EXCHANGES:
-                return True
-        return False
+        """Member of the point-in-time snapshot at some instant in the window (same classifier as snapshots)."""
+        return any(self._known_at(sid, t) and self._classify(sid, t, t, complete=False)[0] == "member"
+                   for t in self._window_instants(sid))
 
     def category_counts(self) -> Dict[str, Dict[str, Any]]:
         """Counts over the LOADED evidence only, restricted to class-eligible securities on XNAS/XNYS. Event categories
@@ -836,7 +874,8 @@ class HistoricalUniverse:
                  "acquired_or_merged_2016_2019": "RETROSPECTIVE: class-eligible securities carrying a MERGER_COMPLETED "
                                                  "record (recorded on the security that ceases) effective in the "
                                                  "window; a merger recorded on both sides counts twice",
-                 "adrs_active_2016_2019": "eligible ADRs ACTIVE/SUSPENDED on XNAS/XNYS at some instant in the window"}
+                 "adrs_active_2016_2019": "POINT-IN-TIME: eligible ADRs that are members of the PIT snapshot (same "
+                                          "classifier) at some instant in the window"}
         for y in TARGET_YEARS:
             basis[f"first_listed_{y}"] = basis["first_listed_2016"]
         return {k: {"observed_in_loaded_evidence": observed[k], "exchange_wide": scope,
@@ -865,18 +904,7 @@ class HistoricalUniverse:
             test_src = is_test_source(sec.source_id) or any(is_test_source(e.source_id) for e in evs)
             if test_src and not allow_test_export:
                 continue                 # test-source facts never reach the downloader without explicit opt-in
-            know = max([TARGET_START_UTC] + [e.published_utc for e in evs])
-            points = sorted({TARGET_START_UTC} | {e.effective_utc for e in evs
-                                                  if TARGET_START_UTC < e.effective_utc < TARGET_END_EXCLUSIVE_UTC})
-            bounds = points + [TARGET_END_EXCLUSIVE_UTC]
-            runs: List[List[Any]] = []
-            for i, c in enumerate(points):
-                b_, row = self._classify(sid, c, max(know, c), complete=False)
-                sym = row["symbol"] if b_ == "member" else None
-                if sym is not None and runs and runs[-1][0] == sym and runs[-1][2] == c:
-                    runs[-1][2] = bounds[i + 1]
-                elif sym is not None:
-                    runs.append([sym, c, bounds[i + 1]])
+            runs = self._retro_runs(sid)
             prov = f"{HISTORICAL_UNIVERSE_VERSION}:{mapping_version}:retrospective"
             for sym, s_, e_ in runs:
                 out.append(SymbolIdentity(symbol=sym, security_id=sid, mapping_version=mapping_version,
