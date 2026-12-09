@@ -193,15 +193,22 @@ CA_SOURCE_REGISTRY: Tuple[CASourceStatus, ...] = (
 )
 
 
-def source_status(source_id: str) -> CASourceStatus:
-    for s in CA_SOURCE_REGISTRY:
+# Source ids that can never be production, whatever a registry says.
+NEVER_PRODUCTION_SOURCES = frozenset({"fake"})
+_PRODUCTION_EVENT_STATUSES = (VerificationStatus.VERIFIED_PRIMARY_SOURCE, VerificationStatus.CROSS_CHECKED)
+
+
+def source_status(source_id: str, registry: Sequence[CASourceStatus] = CA_SOURCE_REGISTRY) -> CASourceStatus:
+    for s in registry:
         if s.source_id == source_id:
             return s
     return CASourceStatus(source_id, ProductionStatus.NOT_IMPLEMENTED, CoverageStatus.UNKNOWN, "unregistered source")
 
 
-def is_production_source(source_id: str) -> bool:
-    return source_status(source_id).production_status is ProductionStatus.PRODUCTION_READY
+def is_production_source(source_id: str, registry: Sequence[CASourceStatus] = CA_SOURCE_REGISTRY) -> bool:
+    if source_id in NEVER_PRODUCTION_SOURCES:
+        return False
+    return source_status(source_id, registry).production_status is ProductionStatus.PRODUCTION_READY
 
 
 def from_b1(action: CorporateAction, *, security_id: str, mapping_version: str, provenance: str,
@@ -270,23 +277,34 @@ _UNSUPPORTED_IN_ALL = (CAType.SPINOFF, CAType.MERGER, CAType.RIGHTS_ISSUE)
 def build_adjustment_table(events: Sequence[CorporateActionEvent], *, security_id: str, mode: str, as_of: date,
                            coverage: Sequence[CoverageMetadata], start: date,
                            prev_close: Optional[Mapping[date, Decimal]] = None,
-                           allow_unverified_coverage: bool = False) -> AdjustmentTable:
+                           allow_unverified_coverage: bool = False,
+                           source_registry: Sequence[CASourceStatus] = CA_SOURCE_REGISTRY) -> AdjustmentTable:
     """Deterministic adjustment factors for one security from events with ex_date in (start, as_of].
 
-    Coverage must be COMPLETE_VERIFIED for every action type the mode needs over [start, as_of]; otherwise the call
-    is refused, or, with ``allow_unverified_coverage``, the table is labelled UNVERIFIED_COVERAGE."""
+    VERIFIED_COVERAGE needs all of: coverage from a PRODUCTION_READY source (per ``source_registry``) that is
+    COMPLETE_VERIFIED for every action type the mode needs over [start, as_of] (a caller-asserted coverage status
+    alone is never enough); every event used from a PRODUCTION_READY source and VERIFIED_PRIMARY_SOURCE or
+    CROSS_CHECKED; no synthetic event. Otherwise the call is refused, or, with ``allow_unverified_coverage``, the
+    table is labelled UNVERIFIED_COVERAGE. The fake source is never production whatever the registry says, and no
+    source in the default registry is PRODUCTION_READY today, so no default call can return VERIFIED_COVERAGE."""
     if mode not in ("split", "all"):
         raise AdjustmentRefusedError(f"unknown adjustment mode {mode!r}")
-    if any(e.source_id == "fake" or e.verification_status is VerificationStatus.SYNTHETIC_TEST for e in events) \
-            and not allow_unverified_coverage:
+    synthetic = any(e.source_id in NEVER_PRODUCTION_SOURCES or e.verification_status is VerificationStatus.SYNTHETIC_TEST
+                    for e in events)
+    if synthetic and not allow_unverified_coverage:
         raise AdjustmentRefusedError("synthetic corporate actions cannot build a verified table")
     needed = list(_SPLIT_LIKE) + ([CAType.CASH_DIVIDEND, CAType.SPECIAL_CASH_DIVIDEND] if mode == "all" else [])
-    verified = all(any(c.covers(t, start, as_of) for c in coverage) for t in needed)
-    if not verified and not allow_unverified_coverage:
-        raise AdjustmentRefusedError("corporate-action coverage is not COMPLETE_VERIFIED for "
-                                     f"{[t.value for t in needed]} over {start}..{as_of}; completeness UNKNOWN")
+    prod_cov = [c for c in coverage if is_production_source(c.source_id, source_registry)]
     mine = sorted((e for e in events if e.security_id == security_id and e.ex_date is not None
                    and start < e.ex_date <= as_of), key=lambda e: (e.ex_date, e.event_id))
+    events_ok = all(is_production_source(e.source_id, source_registry)
+                    and e.verification_status in _PRODUCTION_EVENT_STATUSES for e in mine)
+    verified = (not synthetic and events_ok
+                and all(any(c.covers(t, start, as_of) for c in prod_cov) for t in needed))
+    if not verified and not allow_unverified_coverage:
+        raise AdjustmentRefusedError("corporate-action coverage or events are not from a PRODUCTION_READY, verified "
+                                     f"source for {[t.value for t in needed]} over {start}..{as_of}; "
+                                     "completeness UNKNOWN")
     ids = [e.event_id for e in mine]
     if len(ids) != len(set(ids)):
         raise AdjustmentRefusedError("duplicate corporate-action events")

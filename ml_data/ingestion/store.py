@@ -18,8 +18,13 @@ transaction, which serializes writers across threads and processes:
 
 * a new primary key is inserted;
 * an identical row (same canonical body hash) is accepted and counted (``identical``);
-* a different row for an existing primary key is never overwritten. It is recorded in ``conflicts`` and the
-  acknowledgement carries the conflict count; the caller surfaces it as a DQ event;
+* a different row for an existing primary key is never overwritten. It is recorded in ``conflicts``, and the
+  whole delivery is quarantined: none of its new rows is inserted either (outcome ``CONFLICT_QUARANTINED``, the
+  held-back rows are counted in ``withheld``). A chunk is therefore never half-applied;
+* a redelivery of an acknowledged chunk whose rows all match but whose row set differs (a subset or a superset of
+  the first delivery) is not an identical redelivery: it is quarantined the same way
+  (``REDELIVERY_CONTENT_MISMATCH``). The ledger keeps the first acknowledged delivery; ``deliveries`` keeps every
+  attempt with its own content hash;
 * the chunk ledger row is written in the same transaction, so "bars present" and "chunk acknowledged" cannot diverge.
 
 A failure anywhere inside the transaction rolls everything back, so a partial chunk can never be committed. The
@@ -34,12 +39,17 @@ Fault-injection points (``fault_hook(name)``) exist for the crash tests only:
 * ``after_commit``
 
 Storage is restricted to a temporary directory unless an owner authorization reference is supplied. This task never
-supplies one, so nothing is written to the canonical datasets.
+supplies one, so nothing is written to the canonical datasets. "Temporary" means under ``tempfile.gettempdir()``,
+which follows the TMPDIR / TEMP / TMP environment variables: the check stops accidents, not a deliberate override.
+A supplied reference must match ``OWNER_AUTH_REF_PATTERN`` (``OWNER-AUTH-YYYY-MM-DD-<id>``, naming a written owner
+decision); it is recorded in the store's ``meta`` table and in every run manifest. The format check cannot prove
+the decision exists: that is the evidence package's job.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -53,7 +63,7 @@ from ..providers.contracts import BarsResult, ProviderBar, ProviderPolicyError, 
 from ._fsutil import read_text_with_retry, replace_with_retry
 from .identity import SymbolIdentity
 
-STORE_SCHEMA_VERSION = "ingestion-store-1.0.0"
+STORE_SCHEMA_VERSION = "ingestion-store-1.1.0"
 _PK = ("provider_id", "feed", "security_id", "mapping_version", "timeframe", "adjustment", "start_utc")
 
 _DDL = """
@@ -88,6 +98,18 @@ CREATE TABLE IF NOT EXISTS raw_index (
   raw_sha256 TEXT PRIMARY KEY, chunk_id TEXT NOT NULL, rel_path TEXT NOT NULL, record_count INTEGER NOT NULL
 );
 """
+
+
+OWNER_AUTH_REF_PATTERN = r"OWNER-AUTH-\d{4}-\d{2}-\d{2}-[A-Za-z0-9_.-]{3,64}"
+
+
+def validate_owner_authorization_ref(ref: Optional[str]) -> Optional[str]:
+    """None stays None (temporary storage only). Anything else must match ``OWNER_AUTH_REF_PATTERN``."""
+    if ref is None:
+        return None
+    if not re.fullmatch(OWNER_AUTH_REF_PATTERN, str(ref)):
+        raise StoreLocationError(f"owner authorization reference {ref!r} does not match {OWNER_AUTH_REF_PATTERN}")
+    return str(ref)
 
 
 class StoreLocationError(ProviderPolicyError):
@@ -136,7 +158,8 @@ def raw_envelope(chunk_id: str, result: BarsResult) -> Dict[str, Any]:
 @dataclass(frozen=True)
 class Ack:
     chunk_id: str
-    outcome: str             # COMMITTED | IDENTICAL_REDELIVERY | COMMITTED_WITH_CONFLICTS | REJECTED_DQ
+    outcome: str             # COMMITTED | IDENTICAL_REDELIVERY | CONFLICT_QUARANTINED | REDELIVERY_CONTENT_MISMATCH
+    #                          | REJECTED_DQ
     durable: bool            # True only after the transaction committed
     inserted: int
     identical: int
@@ -145,6 +168,7 @@ class Ack:
     dq_status: str
     dq_report_sha256: str
     raw_sha256: str
+    withheld: int = 0        # new rows not inserted because the delivery was quarantined
 
     @property
     def clean(self) -> bool:
@@ -166,7 +190,8 @@ class IngestionStore:
     def __init__(self, root: str, *, owner_authorization_ref: Optional[str] = None,
                  fault_hook: Optional[Callable[[str], None]] = None, busy_timeout_ms: int = 30000) -> None:
         self.root = Path(root)
-        if not _is_under(self.root, Path(tempfile.gettempdir())) and not (owner_authorization_ref or "").strip():
+        owner_authorization_ref = validate_owner_authorization_ref(owner_authorization_ref)
+        if not _is_under(self.root, Path(tempfile.gettempdir())) and owner_authorization_ref is None:
             raise StoreLocationError(f"store root {root!r} is outside temporary storage; persistent ingestion needs an "
                                      "owner authorization reference (not granted in this task)")
         self.owner_authorization_ref = owner_authorization_ref
@@ -185,6 +210,9 @@ class IngestionStore:
                     con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (STORE_SCHEMA_VERSION,))
                 elif cur[0] != STORE_SCHEMA_VERSION:
                     raise StoreIntegrityError(f"store schema {cur[0]!r} != {STORE_SCHEMA_VERSION!r}")
+                if owner_authorization_ref is not None:
+                    con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES(?, ?)",
+                                (f"owner_authorization_ref:{owner_authorization_ref}", owner_authorization_ref))
             finally:
                 con.close()
 
@@ -245,17 +273,17 @@ class IngestionStore:
         try:
             con.execute("BEGIN IMMEDIATE")
             try:
-                inserted = identical = conflicts = 0
+                inserted = identical = conflicts = withheld = 0
+                prev = con.execute("SELECT status, bar_count FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
                 if dq_status == "PASS":
-                    for i, r in enumerate(rows):
+                    fresh: List[Dict[str, Any]] = []
+                    first_write = True
+                    for r in rows:
                         key = tuple(r[k] for k in _PK)
                         cur = con.execute("SELECT row_sha256 FROM bars WHERE provider_id=? AND feed=? AND security_id=? "
                                           "AND mapping_version=? AND timeframe=? AND adjustment=? AND start_utc=?", key).fetchone()
                         if cur is None:
-                            cols = list(r.keys()) + ["chunk_id", "run_id"]
-                            con.execute(f"INSERT INTO bars({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
-                                        [r[c] for c in r] + [chunk_id, run_id])
-                            inserted += 1
+                            fresh.append(r)
                         elif cur[0] == r["row_sha256"]:
                             identical += 1
                         else:
@@ -264,10 +292,26 @@ class IngestionStore:
                             con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?)",
                                         (cid, json.dumps(list(key)), cur[0], r["row_sha256"],
                                          json.dumps(r, sort_keys=True), chunk_id, run_id))
-                        if i == 0:
-                            self._hook("mid_write")
-                    outcome = ("COMMITTED_WITH_CONFLICTS" if conflicts else
-                               "IDENTICAL_REDELIVERY" if (identical and not inserted) else "COMMITTED")
+                            if first_write:
+                                first_write = False
+                                self._hook("mid_write")
+                    # all rows match but the row set differs from the acknowledged first delivery
+                    mismatch = prev is not None and not conflicts and (bool(fresh) or identical != int(prev[1]))
+                    if conflicts or mismatch:
+                        withheld = len(fresh)
+                        outcome = "CONFLICT_QUARANTINED" if conflicts else "REDELIVERY_CONTENT_MISMATCH"
+                    else:
+                        for r in fresh:
+                            cols = list(r.keys()) + ["chunk_id", "run_id"]
+                            con.execute(f"INSERT INTO bars({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                                        [r[c] for c in r] + [chunk_id, run_id])
+                            inserted += 1
+                            if first_write:
+                                first_write = False
+                                self._hook("mid_write")
+                        outcome = "IDENTICAL_REDELIVERY" if (identical and not inserted) else "COMMITTED"
+                    if first_write and rows:
+                        self._hook("mid_write")
                 else:
                     outcome = "REJECTED_DQ"
                 con.execute("INSERT OR IGNORE INTO quality_reports VALUES(?,?,?,?,?)",
@@ -278,16 +322,14 @@ class IngestionStore:
                             "conflicts, dq_status, dq_report_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
                             (chunk_id, run_id, content, outcome, inserted, identical, conflicts, dq_status, dq_sha))
                 if outcome != "REJECTED_DQ":
-                    prev = con.execute("SELECT status, conflicts FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
                     if prev is None:
                         con.execute("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                                     (chunk_id, json.dumps(result.request.to_dict(), sort_keys=True), run_id, outcome,
                                      len(rows), inserted, identical, conflicts, content, dq_sha, raw_sha))
-                    elif conflicts and prev[0] != "COMMITTED_WITH_CONFLICTS":
-                        con.execute("UPDATE chunks SET status='COMMITTED_WITH_CONFLICTS', conflicts=conflicts+? "
-                                    "WHERE chunk_id=?", (conflicts, chunk_id))
-                    elif inserted and prev is not None:
-                        con.execute("UPDATE chunks SET inserted=inserted+? WHERE chunk_id=?", (inserted, chunk_id))
+                    elif outcome in ("CONFLICT_QUARANTINED", "REDELIVERY_CONTENT_MISMATCH"):
+                        # the ledger keeps the first delivery's counts; its status now says the chunk needs review
+                        con.execute("UPDATE chunks SET status=?, conflicts=conflicts+? WHERE chunk_id=?",
+                                    (outcome, conflicts, chunk_id))
                 self._hook("before_commit")
                 con.execute("COMMIT")
             except BaseException:
@@ -298,7 +340,7 @@ class IngestionStore:
         self._hook("after_commit")
         return Ack(chunk_id=chunk_id, outcome=outcome, durable=outcome != "REJECTED_DQ", inserted=inserted,
                    identical=identical, conflicts=conflicts, content_sha256=content, dq_status=dq_status,
-                   dq_report_sha256=dq_sha, raw_sha256=raw_sha)
+                   dq_report_sha256=dq_sha, raw_sha256=raw_sha, withheld=withheld)
 
     # ------------------------------------------------------------------ reads
     def committed(self, chunk_id: str) -> Optional[Ack]:

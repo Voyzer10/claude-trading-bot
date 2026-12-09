@@ -9,7 +9,10 @@ the same budget. Response headers feed the shared scope:
 * ``X-RateLimit-Remaining: 0`` with ``X-RateLimit-Reset`` blocks the scope until the reset time;
 * ``Retry-After`` (seconds) blocks the scope for that long.
 
-Both are capped by the budget's ``max_retry_after_s`` (a larger value raises instead of sleeping without bound).
+Both are capped by the budget's ``max_retry_after_s``. The headers arrive with every response, a 200 included, so
+the bridge never raises here (that would throw away data already fetched): a larger value blocks the scope for the
+cap and is recorded in ``over_cap_waits``. The next request then waits at most the cap; if Alpaca still refuses, the
+client's bounded 429 retries end in ``AlpacaRateLimitError``. The wait is never unbounded.
 
 The Alpaca budget below comes from Alpaca's public plan documentation (Basic: 200 requests per minute, read
 2026-12-08). It is ``PUBLIC_DOCS``, not account-verified, and it is Alpaca-specific: no other provider may inherit it.
@@ -47,6 +50,7 @@ class SharedAlpacaRateLimiter(AlpacaRateLimiter):
         super().__init__(requests_per_minute=shared.budget.requests_per_window, clock=shared.clock,
                          wall_clock=wall_clock, sleeper=shared.sleeper)
         self.shared = shared
+        self.over_cap_waits: list = []
 
     def acquire(self) -> float:      # type: ignore[override]
         return self.shared.acquire()
@@ -65,4 +69,8 @@ class SharedAlpacaRateLimiter(AlpacaRateLimiter):
             reset_wait = max(0.0, self._reset_epoch - self._wall_clock())
             wait = reset_wait if wait is None else max(wait, reset_wait)
         if wait is not None and wait > 0:
+            cap = self.shared.budget.max_retry_after_s
+            if wait > cap:
+                self.over_cap_waits.append(wait)
+                wait = cap
             self.shared.penalize(wait, reason="alpaca-headers")

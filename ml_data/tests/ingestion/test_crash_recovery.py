@@ -151,10 +151,57 @@ def test_8_conflicting_redelivery_is_recorded_never_overwritten(tmp_path):
     w.commit(fp, res)
     digest = store.bars_digest()
     ack = w.commit(fp, other)
-    assert ack.outcome == "COMMITTED_WITH_CONFLICTS" and ack.conflicts == 78 and not ack.clean
+    assert ack.outcome == "CONFLICT_QUARANTINED" and ack.conflicts == 78 and not ack.clean
     assert store.bars_digest() == digest            # original rows untouched
     assert store.counts()["conflicts"] == 78
-    assert store.query("SELECT status FROM chunks WHERE chunk_id=?", [fp])[0][0] == "COMMITTED_WITH_CONFLICTS"
+    assert store.query("SELECT status FROM chunks WHERE chunk_id=?", [fp])[0][0] == "CONFLICT_QUARANTINED"
+
+
+def test_8c_conflict_through_the_run_writes_a_conflict_checkpoint_and_stops(tmp_path):
+    """End to end (R1-06): no clean ledger entry for the new chunks, the provider returns other prices for keys that
+    are already stored. The run must quarantine, checkpoint CONFLICT, stop, and say CONFLICT in its manifest."""
+    _r, m1, _p = _run(tmp_path, run_id="first", seed=7)
+    assert m1["status"] == "COMPLETE"
+    store = IngestionStore(str(tmp_path))
+    digest, bars = store.bars_digest(), store.counts()["bars"]
+    reg, clock = _fx.registry()
+    prov = _fx.provider(reg, seed=99)
+    run = IngestionRun(str(tmp_path), run_id="second", provider=prov, registry=reg, identities=_fx.identities(),
+                       calendar_id="XNYS", code_version="t", now_fn=lambda: _fx.NOW, sleeper=clock.sleep)
+    m2 = run.execute(_fx.request(), chunk=timedelta(days=2))     # new chunk ids, same bar keys: no ledger entry
+    assert m2["status"] == "CONFLICT"
+    assert [c["status"] for c in m2["chunks"]] == ["CONFLICT"]   # stopped at the first chunk
+    ckpts = [json.loads(p.read_text(encoding="utf-8")) for p in (tmp_path / "checkpoints").glob("ckpt_*.json")]
+    conflict = [c for c in ckpts if c.get("state", {}).get("status") == "CONFLICT"]
+    assert len(conflict) == 1 and conflict[0]["state"]["ack_outcome"] == "CONFLICT_QUARANTINED"
+    assert store.bars_digest() == digest and store.counts()["bars"] == bars and store.counts()["conflicts"] > 0
+
+
+def test_8d_mixed_chunk_is_quarantined_whole_and_partial_redelivery_is_not_identical(tmp_path):
+    """R1-07: a delivery with one conflicting row inserts none of its new rows; a redelivery of an acknowledged chunk
+    with a different row set (subset or superset, every row matching) is flagged, not counted as identical."""
+    from datetime import datetime, timezone
+
+    store, w = _writer(tmp_path)
+    utc = timezone.utc
+    req1 = _fx.request(start=datetime(2024, 3, 8, tzinfo=utc), end=datetime(2024, 3, 9, tzinfo=utc))
+    fri = _fx.session_slots(datetime(2024, 3, 8, 14, 30, tzinfo=utc), 78)
+    mon = _fx.session_slots(datetime(2024, 3, 11, 13, 30, tzinfo=utc), 78)    # after the DST change
+    full = [_fx.bar("AAPL", t, c="100.50") for t in fri]
+    a1 = w.commit("c1", _fx.result(req1, {"AAPL": full[:76]}))               # 2 bars missing: under the threshold
+    assert a1.outcome == "COMMITTED" and a1.inserted == 76
+    digest = store.bars_digest()
+    sup = w.commit("c1", _fx.result(req1, {"AAPL": full}))                   # superset: 2 new rows
+    assert sup.outcome == "REDELIVERY_CONTENT_MISMATCH" and not sup.clean and sup.withheld == 2 and sup.inserted == 0
+    sub = w.commit("c1", _fx.result(req1, {"AAPL": full[:75]}))              # subset: every row matches
+    assert sub.outcome == "REDELIVERY_CONTENT_MISMATCH" and not sub.clean and sub.inserted == 0
+    assert store.query("SELECT status FROM chunks WHERE chunk_id=?", ["c1"])[0][0] == "REDELIVERY_CONTENT_MISMATCH"
+    req2 = _fx.request(start=datetime(2024, 3, 8, tzinfo=utc), end=datetime(2024, 3, 12, tzinfo=utc))
+    mixed = list(full) + [_fx.bar("AAPL", t, c="100.50") for t in mon]
+    mixed[0] = _fx.bar("AAPL", fri[0], c="99.00")                              # one conflict, 80 new rows
+    a2 = w.commit("c2", _fx.result(req2, {"AAPL": mixed}))
+    assert a2.outcome == "CONFLICT_QUARANTINED" and a2.conflicts == 1 and a2.inserted == 0 and a2.withheld == 80
+    assert not a2.clean and store.bars_digest() == digest and store.counts()["bars"] == 76
 
 
 def test_8b_conflicting_redelivery_stops_the_run_visibly(tmp_path):
@@ -254,7 +301,7 @@ def test_single_field_conflict_and_decimal_text_equivalence(tmp_path):
     one_close = list(base)
     one_close[40] = _fx.bar("AAPL", slots[40], c="100.6")                   # only the close differs
     b = w.commit("c1", _fx.result(req, {"AAPL": one_close}))
-    assert b.outcome == "COMMITTED_WITH_CONFLICTS" and b.conflicts == 1
+    assert b.outcome == "CONFLICT_QUARANTINED" and b.conflicts == 1
     assert store.query("SELECT close FROM bars WHERE start_utc=?", [slots[40].isoformat()])[0][0] == "100.5"
 
 
@@ -269,3 +316,14 @@ def test_tampered_raw_envelope_is_detected_on_redelivery(tmp_path):
     with pytest.raises(StoreIntegrityError):
         w.commit(fp, res)
     assert not store.verify_integrity()["ok"]
+
+
+def test_small_unknown_gap_is_committed_but_listed_for_recheck(tmp_path):
+    """R1-08: an UNKNOWN gap under the error ratio passes, and the manifest names the chunk for a later re-check."""
+    from datetime import datetime, timezone
+
+    _r, m, _p = _run(tmp_path, missing=[("AAPL", datetime(2024, 3, 7, 15, 0, tzinfo=timezone.utc))])
+    assert m["status"] == "COMPLETE" and m["store"]["counts"]["bars"] == EXPECTED_BARS - 1
+    assert len(m["dq_recheck_required"]) == 1
+    _r2, clean, _p2 = _run(tmp_path / "clean")
+    assert clean["dq_recheck_required"] == []

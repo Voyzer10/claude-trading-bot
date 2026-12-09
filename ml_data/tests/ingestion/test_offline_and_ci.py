@@ -72,6 +72,50 @@ def test_guard_blocks_external_and_allows_loopback(tmp_path):
     assert len(lines) == out["violations"] == 5 and all(l.startswith("OFFLINE NETWORK VIOLATION") for l in lines)
 
 
+_CHILD_C_LEVEL = r"""
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from ml_data.testing import netguard
+getattr(netguard, sys.argv[2])()
+import _socket, socket
+out = {}
+def attempt(name, fn):
+    try:
+        fn(); out[name] = "allowed"
+    except netguard.OfflineNetworkViolation:
+        out[name] = "blocked"
+    except OSError:
+        out[name] = "oserror"
+attempt("gethostbyname", lambda: socket.gethostbyname("feed.example.invalid"))
+attempt("gethostbyname_ex", lambda: socket.gethostbyname_ex("feed.example.invalid"))
+attempt("gethostbyaddr", lambda: socket.gethostbyaddr("203.0.113.5"))
+raw = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM); raw.settimeout(1)
+attempt("raw_socket_connect", lambda: raw.connect(("203.0.113.8", 80)))
+attempt("raw_getaddrinfo", lambda: _socket.getaddrinfo("feed.example.invalid", 443))
+if hasattr(socket.socket, "sendmsg"):
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    attempt("sendmsg", lambda: u.sendmsg([b"x"], [], 0, ("192.0.2.2", 53)))
+attempt("gethostbyname_localhost", lambda: socket.gethostbyname("localhost"))
+out["violations"] = len(netguard.VIOLATIONS)
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("mode", ["install", "install_lazy"])
+def test_guard_covers_c_level_and_resolver_paths(tmp_path, mode):
+    """Audit-hook layer: _socket used directly, the gethostby* resolvers and sendmsg are blocked too (R1-05)."""
+    log = tmp_path / "c.log"
+    r = subprocess.run([sys.executable, "-c", _CHILD_C_LEVEL, str(REPO), mode], env=_env(ML_OFFLINE_NETGUARD_LOG=str(log)),
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    blocked = [k for k in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr", "raw_socket_connect",
+                           "raw_getaddrinfo", "sendmsg") if k in out]
+    assert all(out[k] == "blocked" for k in blocked), out
+    assert out["gethostbyname_localhost"] == "allowed"
+    assert len(log.read_text(encoding="utf-8").splitlines()) == out["violations"] == len(blocked)
+
+
 def test_ci_sitecustomize_guards_every_python_process(tmp_path):
     log = tmp_path / "ci.log"
     code = "import sys\nprint('preloaded', 'socket' in sys.modules)\nimport socket\ntry:\n    socket.getaddrinfo('data.example.invalid', 443)\nexcept Exception as e:\n    print(type(e).__name__)"

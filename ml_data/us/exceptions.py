@@ -14,6 +14,10 @@ class AlpacaSubscriptionError(AlpacaAdapterError):
     """Raised when an operation or feed (e.g., SIP/OPRA) is blocked by account subscription entitlement."""
 
 
+class AlpacaSharedBudgetRequiredError(AlpacaAdapterError):
+    """Raised before any network request when the client's limiter is not the run's shared provider budget."""
+
+
 class AlpacaRateLimitError(AlpacaAdapterError):
     """Raised when Alpaca HTTP 429 rate-limit retries are exhausted."""
 

@@ -32,7 +32,7 @@ from ..providers.resumable import ResumableBarsFetcher
 from ._fsutil import read_text_with_retry, replace_with_retry
 from .checkpoints import FaultableCheckpointStore
 from .identity import StaticIdentityResolver
-from .quality import DEFAULT_THRESHOLDS, DQ_VERSION, DQThresholds, GapEvidence
+from .quality import AUTHORITATIVE_GAP_SOURCES, DEFAULT_THRESHOLDS, DQ_VERSION, DQThresholds, GapEvidence
 from .store import STORE_SCHEMA_VERSION, IngestionStore
 from .writer import IngestionWriter
 
@@ -115,6 +115,7 @@ class IngestionRun:
                  identities: StaticIdentityResolver, calendar_id: str, code_version: str,
                  now_fn: Callable[[], datetime], sleeper: Callable[[float], None],
                  thresholds: DQThresholds = DEFAULT_THRESHOLDS, evidence: Sequence[GapEvidence] = (),
+                 evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES,
                  owner_authorization_ref: Optional[str] = None,
                  store_fault_hook: Optional[Callable[[str], None]] = None,
                  checkpoint_fault_hook: Optional[Callable[[str], None]] = None,
@@ -129,7 +130,8 @@ class IngestionRun:
         self.now_fn, self.thresholds = now_fn, thresholds
         self.fetch_event_hook = fetch_event_hook
         self.writer = IngestionWriter(self.store, descriptor=provider.descriptor, run_id=run_id, calendar_id=calendar_id,
-                                      identities=identities, thresholds=thresholds, evidence=evidence)
+                                      identities=identities, thresholds=thresholds, evidence=evidence,
+                                      evidence_sources=evidence_sources)
         self.checkpoints = FaultableCheckpointStore(self.dirs["checkpoints"], fault_hook=checkpoint_fault_hook)
         self.fetcher = ResumableBarsFetcher(provider, self.checkpoints, now_fn=now_fn, sleeper=sleeper,
                                             limiter_registry=registry)
@@ -165,6 +167,7 @@ class IngestionRun:
             "rate_limits": self.registry.snapshot(),
             "chunks": [asdict(r) for r in reports],
             "quality_report_sha256s": sorted({r["report_sha256"] for r in self.writer.reports}),
+            "dq_recheck_required": sorted(set(self.writer.recheck_chunks)),
             "store": {"counts": self.store.counts(), "bars_digest": self.store.bars_digest(),
                       "schema_version": STORE_SCHEMA_VERSION},
             "storage": {"root_is_temporary": self.store.owner_authorization_ref is None,

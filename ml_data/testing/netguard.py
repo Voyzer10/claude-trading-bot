@@ -7,6 +7,15 @@
 * ``socket.socket.sendto``
 * ``socket.getaddrinfo``
 
+A second layer, a ``sys.addaudithook`` hook, covers what the Python-level patches cannot: the C-level audit events
+``socket.connect`` (also ``connect_ex``), ``socket.sendto``, ``socket.sendmsg``, ``socket.getaddrinfo``,
+``socket.gethostbyname`` (also ``gethostbyname_ex``) and ``socket.gethostbyaddr``. These fire for ``_socket`` used
+directly and for the ``gethostby*`` resolvers. Audit hooks cannot be removed once added.
+
+Scope (honest): the guard covers Python processes only. Non-Python processes (``curl``, ``git``, ``npm``) are not
+guarded, and a Python child started with ``-I`` (isolated mode) skips ``sitecustomize``, so it is guarded only if
+it installs the guard itself.
+
 Loopback and unix sockets stay allowed (local MLflow server, asyncio self-pipes). ``OfflineNetworkViolation`` is a
 RuntimeError, not an OSError, so ``except OSError`` handlers do not swallow it.
 
@@ -119,6 +128,30 @@ def _patch(socket: Any) -> None:
     socket.getaddrinfo = getaddrinfo
 
 
+_AUDIT_HOST_ARG = {"socket.getaddrinfo": 0, "socket.gethostbyname": 0, "socket.gethostbyaddr": 0}
+_AUDIT_ADDR_ARG = {"socket.connect": 1, "socket.sendto": 1, "socket.sendmsg": 1}
+
+
+def _audit(event: str, args: Any) -> None:
+    """C-level backstop. Calls through the patched methods raise before reaching C, so they are not counted twice."""
+    if not event.startswith("socket."):
+        return
+    if event in _AUDIT_HOST_ARG:
+        host = args[_AUDIT_HOST_ARG[event]] if args else None
+        if not _is_local_host(host):
+            _record(event, host)
+    elif event in _AUDIT_ADDR_ARG:
+        sock, address = (args[0], args[1]) if len(args) > 1 else (None, None)
+        if address is None:
+            return
+        if not _is_local_host(_addr_host(sock, address)):
+            _record(event, address)
+
+
+def _install_audit_hook() -> None:
+    sys.addaudithook(_audit)
+
+
 def _claim() -> bool:
     global _installed
     with _lock:
@@ -135,6 +168,7 @@ def install() -> bool:
     import socket
 
     _patch(socket)
+    _install_audit_hook()
     return True
 
 
@@ -168,6 +202,7 @@ def install_lazy() -> bool:
         _patch(sys.modules["socket"])
     else:
         sys.meta_path.insert(0, _SocketImportHook())
+    _install_audit_hook()
     return True
 
 

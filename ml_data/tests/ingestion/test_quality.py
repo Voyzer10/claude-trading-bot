@@ -49,10 +49,17 @@ def test_missing_cause_is_unknown_unless_authoritative_evidence():
     bars = [_fx.bar("AAPL", t) for t in slots if t not in slots[10:12]]
     ev = [GapEvidence("AAPL", slots[10], GapCause.HALT, "synthetic halt record", authoritative=True),
           GapEvidence("AAPL", slots[11], GapCause.NO_TRADE, "a guess", authoritative=False)]
-    rep = assess_batch(_fx.result(req, {"AAPL": bars}), calendar_id="XNYS", evidence=ev)
-    assert rep["symbols"]["AAPL"]["missing_by_cause"] == {"HALT": 1, "UNKNOWN": 1}
+    # default allow-list is empty: even "authoritative" evidence from an unlisted source explains nothing (R1-08)
+    dflt = assess_batch(_fx.result(req, {"AAPL": bars}), calendar_id="XNYS", evidence=ev)
+    assert dflt["symbols"]["AAPL"]["missing_by_cause"] == {"UNKNOWN": 2} and dflt["evidence_rejected"] == 2
+    assert dflt["recheck_required"] is True and dflt["status"] == "PASS"
+    rep = assess_batch(_fx.result(req, {"AAPL": bars}), calendar_id="XNYS", evidence=ev,
+                       evidence_sources=("synthetic halt record",))
+    assert rep["symbols"]["AAPL"]["missing_by_cause"] == {"HALT": 1, "UNKNOWN": 1} and rep["evidence_rejected"] == 1
     assert ("MISSING_UNKNOWN_CAUSE", "WARNING") in _codes(rep) and ("MISSING_HALT", "INFO") in _codes(rep)
-    assert rep["status"] == "PASS"
+    assert rep["status"] == "PASS" and rep["recheck_required"] is True
+    full = assess_batch(_fx.result(req, {"AAPL": [_fx.bar("AAPL", t) for t in slots]}), calendar_id="XNYS")
+    assert full["recheck_required"] is False
     with pytest.raises(ValueError):
         GapEvidence("AAPL", slots[0], GapCause.UNKNOWN, "x", authoritative=True)
 

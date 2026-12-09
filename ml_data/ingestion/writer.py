@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 from ..providers.contracts import BarsResult, ProviderDescriptor
 from ..providers.policy import require_persistent_storage
 from .identity import StaticIdentityResolver
-from .quality import DEFAULT_THRESHOLDS, DQThresholds, GapEvidence, assess_batch
+from .quality import AUTHORITATIVE_GAP_SOURCES, DEFAULT_THRESHOLDS, DQThresholds, GapEvidence, assess_batch
 from .store import Ack, IngestionStore, bar_row
 
 UTC = timezone.utc
@@ -28,19 +28,25 @@ UTC = timezone.utc
 class IngestionWriter:
     def __init__(self, store: IngestionStore, *, descriptor: ProviderDescriptor, run_id: str, calendar_id: str,
                  identities: StaticIdentityResolver, thresholds: DQThresholds = DEFAULT_THRESHOLDS,
-                 evidence: Sequence[GapEvidence] = ()) -> None:
+                 evidence: Sequence[GapEvidence] = (),
+                 evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES) -> None:
         require_persistent_storage(descriptor, purpose="ingestion raw + normalized layers")
         self.store, self.descriptor, self.run_id = store, descriptor, run_id
         self.calendar_id, self.identities, self.thresholds = calendar_id, identities, thresholds
         self.evidence = tuple(evidence)
+        self.evidence_sources = tuple(evidence_sources)
+        self.recheck_chunks: List[str] = []
         self.reports: List[Dict[str, Any]] = []
 
     def commit(self, chunk_id: str, result: BarsResult) -> Ack:
         req = result.request
         idents, unresolved = self.identities.resolve_all(req.symbols, req.start_utc, req.end_utc)
         report = assess_batch(result, calendar_id=self.calendar_id, thresholds=self.thresholds,
-                              evidence=self.evidence, unresolved_symbols=unresolved)
+                              evidence=self.evidence, unresolved_symbols=unresolved,
+                              evidence_sources=self.evidence_sources)
         self.reports.append(report)
+        if report["status"] == "PASS" and report["recheck_required"]:
+            self.recheck_chunks.append(chunk_id)
         rows: List[Dict[str, Any]] = []
         if report["status"] == "PASS":
             slots = _session_classes(report, result)

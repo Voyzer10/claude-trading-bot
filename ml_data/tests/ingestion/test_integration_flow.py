@@ -71,6 +71,28 @@ def test_storage_rights_and_location_fail_closed(tmp_path):
                 shutil.rmtree(d)
 
 
+def test_owner_authorization_ref_must_name_a_decision_and_is_recorded(tmp_path):
+    """R1-10: an arbitrary non-empty string no longer unlocks storage. Only temp roots are used here."""
+    import tempfile
+
+    import shutil
+
+    outside = Path(tempfile.gettempdir()).resolve().parent / "drv2_authref_should_not_exist"
+    try:
+        for bad in ("x", " ", "yes", "OWNER-AUTH-2026-12-09", "OWNER-AUTH-26-12-09-abc"):
+            with pytest.raises(StoreLocationError):
+                IngestionStore(str(outside), owner_authorization_ref=bad)
+            with pytest.raises(StoreLocationError):
+                IngestionStore(str(tmp_path / "t"), owner_authorization_ref=bad)
+        assert not outside.exists()
+    finally:
+        if outside.exists():                       # only if a broken build created it
+            shutil.rmtree(outside)
+    good = "OWNER-AUTH-2026-12-09-test-fixture"
+    s = IngestionStore(str(tmp_path / "ok"), owner_authorization_ref=good)
+    assert s.query("SELECT value FROM meta WHERE key=?", [f"owner_authorization_ref:{good}"]) == [(good,)]
+
+
 def test_alpaca_descriptor_cannot_be_ingested_while_o2_is_open(tmp_path):
     from ml_data.providers.alpaca_adapter import alpaca_basic_descriptor
 

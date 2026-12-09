@@ -7,9 +7,16 @@ canonical SHA-256 of the report body.
 Expected bars come from the verified exchange calendar only (``require_verified=True``). For each expected slot that
 has no bar, the cause is:
 
-* ``HALT``, ``NO_TRADE`` or ``PROVIDER_OMISSION`` only when the caller supplies *authoritative* ``GapEvidence`` for
-  that (symbol, slot);
+* ``HALT``, ``NO_TRADE`` or ``PROVIDER_OMISSION`` only when the caller supplies ``GapEvidence`` for that
+  (symbol, slot) that is marked authoritative *and* names a source in the authoritative-source allow-list
+  (``AUTHORITATIVE_GAP_SOURCES``, overridable per call). The default allow-list is empty, because no authoritative
+  halt or trade-absence feed is implemented, so today every gap is ``UNKNOWN``. Evidence that is not allowed is
+  ignored and counted in ``evidence_rejected``;
 * ``UNKNOWN`` otherwise. The code never guesses a cause.
+
+UNKNOWN gaps at or below the warning ratio still PASS, so the chunk is committed. The report then says
+``recheck_required: true``, and the run manifest lists those chunks under ``dq_recheck_required``, so a small
+unexplained gap is never silently final.
 
 Holidays and unexpected closures produce no expected slots and are reported per day (``closed_days``). On early-close
 days, slots end at the early close; a bar after it is outside the regular session. DST is handled by building the
@@ -31,7 +38,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from ..providers.contracts import CANONICAL_TIMEFRAMES, BarsResult, ProviderBar, canonical_sha256
 
 UTC = timezone.utc
-DQ_VERSION = "ingestion-dq-1.0.0"
+DQ_VERSION = "ingestion-dq-1.1.0"
 # Timeframes whose bars are anchored at the regular-session open (the grid this module can verify). Other timeframes
 # (1h: providers anchor them differently) have no verified grid, so completeness is UNKNOWN and the chunk fails closed.
 GRID_TIMEFRAMES = ("1m", "5m", "15m")
@@ -55,6 +62,10 @@ class GapCause(str, Enum):
 
 
 _AUTHORITATIVE_CAUSES = frozenset({GapCause.HALT, GapCause.NO_TRADE, GapCause.PROVIDER_OMISSION})
+
+
+# Sources whose gap evidence may explain a missing bar. Empty: no authoritative halt / no-trade feed exists yet.
+AUTHORITATIVE_GAP_SOURCES: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -177,7 +188,8 @@ def expected_grid(calendar_id: str, start_utc: datetime, end_utc: datetime, time
 
 
 def assess_batch(result: BarsResult, *, calendar_id: str, thresholds: DQThresholds = DEFAULT_THRESHOLDS,
-                 evidence: Sequence[GapEvidence] = (), unresolved_symbols: Iterable[str] = ()) -> Dict[str, Any]:
+                 evidence: Sequence[GapEvidence] = (), unresolved_symbols: Iterable[str] = (),
+                 evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES) -> Dict[str, Any]:
     req = result.request
     issues: List[Dict[str, Any]] = []
 
@@ -206,9 +218,10 @@ def assess_batch(result: BarsResult, *, calendar_id: str, thresholds: DQThreshol
     step = CANONICAL_TIMEFRAMES[req.timeframe]
 
     ev: Dict[Tuple[str, datetime], GapEvidence] = {}
-    for e in evidence:
-        if e.authoritative:
-            ev[(e.symbol, e.slot_start_utc.astimezone(UTC))] = e
+    allowed_sources = frozenset(evidence_sources)
+    accepted = [e for e in evidence if e.authoritative and e.source in allowed_sources]
+    for e in accepted:
+        ev[(e.symbol, e.slot_start_utc.astimezone(UTC))] = e
 
     per: Dict[str, _Sym] = {s: _Sym() for s in req.symbols}
     unexpected = sorted(set(result.bars_by_symbol) - set(req.symbols))
@@ -336,7 +349,9 @@ def assess_batch(result: BarsResult, *, calendar_id: str, thresholds: DQThreshol
         "status": status, "worst_severity": worst.value, "metrics": metrics, "symbols": symbols,
         "issues": sorted(issues, key=lambda i: (-_RANK[Severity(i["severity"])], i["code"], i["symbol"] or "", i["detail"])),
         "evidence_used": sorted({f"{e.symbol}|{e.slot_start_utc.astimezone(UTC).isoformat()}|{e.cause.value}|{e.source}"
-                                 for e in evidence if e.authoritative}),
+                                 for e in accepted}),
+        "evidence_rejected": len(evidence) - len(accepted),
+        "recheck_required": bool(tot_missing.get(GapCause.UNKNOWN.value, 0)) or not (calendar_ok and grid_ok),
     }
     body["report_sha256"] = canonical_sha256(body)
     return body

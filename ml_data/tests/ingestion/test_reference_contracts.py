@@ -5,12 +5,13 @@ from decimal import Decimal
 import pytest
 
 from ml_data.providers.contracts import CorporateAction, RequestValidationError
-from ml_data.providers.corporate_actions import (CA_SOURCE_REGISTRY, AdjustmentRefusedError, CAType,
+from ml_data.providers.corporate_actions import (CA_SOURCE_REGISTRY, AdjustmentRefusedError, CASourceStatus, CAType,
                                                  CorporateActionEvent, CoverageMetadata, CoverageStatus,
                                                  ProductionStatus, VerificationStatus, build_adjustment_table,
                                                  from_b1, is_production_source)
 from ml_data.providers.listing_history import (FREE_20Y_PIT_UNIVERSE_COMPLETE, LISTING_SOURCE_REGISTRY,
                                                ListingCoverage, ListingEventType, ListingHistoryBook,
+                                               is_production_listing_source,
                                                ListingHistoryEvent, ListingStatus, SecurityClass)
 
 UTC = timezone.utc
@@ -25,8 +26,14 @@ def ev(t, ex, **kw):
     return CorporateActionEvent(**base)
 
 
-def cov(status=CoverageStatus.COMPLETE_VERIFIED, types=tuple(CAType)):
-    return CoverageMetadata("owner_fixture", status, date(2016, 1, 1), date(2025, 12, 31), types, "1 security", "fixture")
+def cov(status=CoverageStatus.COMPLETE_VERIFIED, types=tuple(CAType), source="owner_fixture"):
+    return CoverageMetadata(source, status, date(2016, 1, 1), date(2025, 12, 31), types, "1 security", "fixture")
+
+
+# Test-only registry that marks the fixture source PRODUCTION_READY, to exercise the VERIFIED branch. The default
+# registry has no production source, so nothing real can reach VERIFIED_COVERAGE today.
+REG = CA_SOURCE_REGISTRY + (CASourceStatus("owner_fixture", ProductionStatus.PRODUCTION_READY,
+                                           CoverageStatus.COMPLETE_VERIFIED, "test-only registry entry"),)
 
 
 def test_ca_contract_fields_and_validation():
@@ -85,9 +92,9 @@ def test_adjustment_factors_are_reproducible_and_versioned():
               ev(CAType.SYMBOL_CHANGE, date(2024, 5, 1), new_symbol="XYZW"),
               ev(CAType.SPLIT, date(2026, 6, 1), ratio_new=Decimal(2), ratio_old=Decimal(1))]   # after as_of: excluded
     t1 = build_adjustment_table(events, security_id="US:SEC#x", mode="split", as_of=date(2025, 12, 31), coverage=[cov()],
-                                start=date(2016, 1, 1))
+                                start=date(2016, 1, 1), source_registry=REG)
     t2 = build_adjustment_table(list(reversed(events)), security_id="US:SEC#x", mode="split", as_of=date(2025, 12, 31),
-                                coverage=[cov()], start=date(2016, 1, 1))
+                                coverage=[cov()], start=date(2016, 1, 1), source_registry=REG)
     assert t1.table_sha256 == t2.table_sha256 and t1.status == "VERIFIED_COVERAGE" and t1.algo_version
     assert [f.ex_date for f in t1.factors] == [date(2020, 8, 31), date(2022, 6, 1), date(2023, 3, 1)]
     assert t1.cumulative_price_factor(date(2020, 8, 28)) == Decimal("0.25") * Decimal(10) / Decimal("1.05")
@@ -95,14 +102,51 @@ def test_adjustment_factors_are_reproducible_and_versioned():
     assert t1.cumulative_price_factor(date(2024, 1, 1)) == Decimal(1)
     with pytest.raises(AdjustmentRefusedError):        # 'all' needs the prior close for the cash dividend
         build_adjustment_table(events, security_id="US:SEC#x", mode="all", as_of=date(2025, 12, 31), coverage=[cov()],
-                               start=date(2016, 1, 1))
+                               start=date(2016, 1, 1), source_registry=REG)
     ta = build_adjustment_table(events, security_id="US:SEC#x", mode="all", as_of=date(2025, 12, 31), coverage=[cov()],
-                                start=date(2016, 1, 1), prev_close={date(2024, 2, 9): Decimal("24")})
+                                start=date(2016, 1, 1), source_registry=REG, prev_close={date(2024, 2, 9): Decimal("24")})
     assert ta.factors[-1].price_factor == Decimal("0.99")
     spin = ev(CAType.SPINOFF, date(2021, 1, 4), ratio_new=Decimal(1), ratio_old=Decimal(5), counterparty_security_id="US:SEC#c")
     with pytest.raises(AdjustmentRefusedError):
         build_adjustment_table(events + [spin], security_id="US:SEC#x", mode="all", as_of=date(2025, 12, 31),
-                               coverage=[cov()], start=date(2016, 1, 1), prev_close={date(2024, 2, 9): Decimal("24")})
+                               coverage=[cov()], start=date(2016, 1, 1), source_registry=REG, prev_close={date(2024, 2, 9): Decimal("24")})
+
+
+def test_verified_needs_a_production_source_not_a_caller_asserted_status():
+    split = dict(ratio_new=Decimal(2), ratio_old=Decimal(1))
+    good = ev(CAType.SPLIT, date(2020, 8, 31), **split)
+    kw = dict(security_id="US:SEC#x", mode="split", as_of=date(2025, 1, 1), start=date(2016, 1, 1))
+    # default registry: the fixture source is unregistered, so a COMPLETE_VERIFIED claim does not count
+    with pytest.raises(AdjustmentRefusedError):
+        build_adjustment_table([good], coverage=[cov()], **kw)
+    assert build_adjustment_table([good], coverage=[cov()], allow_unverified_coverage=True, **kw).status \
+        == "UNVERIFIED_COVERAGE"
+    # (A) a synthetic event with fake coverage that claims COMPLETE_VERIFIED, plus the allow flag: never VERIFIED
+    fake = ev(CAType.SPLIT, date(2020, 8, 31), source_id="fake", verification_status=VerificationStatus.SYNTHETIC_TEST,
+              **split)
+    t = build_adjustment_table([fake], coverage=[cov(source="fake")], allow_unverified_coverage=True,
+                               source_registry=REG, **kw)
+    assert t.status == "UNVERIFIED_COVERAGE"
+    # a registry cannot promote the fake source
+    promoted = REG + (CASourceStatus("fake", ProductionStatus.PRODUCTION_READY, CoverageStatus.COMPLETE_VERIFIED, "x"),)
+    assert not is_production_source("fake", promoted)
+    assert build_adjustment_table([fake], coverage=[cov(source="fake")], allow_unverified_coverage=True,
+                                  source_registry=promoted, **kw).status == "UNVERIFIED_COVERAGE"
+    # (B) an UNVERIFIED legacy-source event with TEST_ONLY fake coverage, no allow flag: refused
+    legacy = ev(CAType.SPLIT, date(2020, 8, 31), source_id="alpaca_corporate_actions",
+                verification_status=VerificationStatus.UNVERIFIED, **split)
+    with pytest.raises(AdjustmentRefusedError):
+        build_adjustment_table([legacy], coverage=[cov(source="fake")], **kw)
+    # an unverified event spoils production coverage too
+    with pytest.raises(AdjustmentRefusedError):
+        build_adjustment_table([good, ev(CAType.SPLIT, date(2021, 3, 1), source_id="alpaca_corporate_actions",
+                                         verification_status=VerificationStatus.PROVIDER_REPORTED, **split)],
+                               coverage=[cov()], source_registry=REG, **kw)
+    # production events, but the COMPLETE_VERIFIED claim comes from a non-production source: refused
+    for src in ("fake", "alpaca_corporate_actions", "unregistered"):
+        with pytest.raises(AdjustmentRefusedError):
+            build_adjustment_table([good], coverage=[cov(source=src)], source_registry=REG, **kw)
+    assert build_adjustment_table([good], coverage=[cov()], source_registry=REG, **kw).status == "VERIFIED_COVERAGE"
 
 
 def test_from_b1_lifts_the_minimal_contract():
@@ -158,13 +202,31 @@ def test_as_of_has_no_leakage_and_separates_publication_from_effect():
     assert b.state_as_of("US:SEC#a", d(2017, 1, 1)).security_class == "ADR"
 
 
+LREG = LISTING_SOURCE_REGISTRY + ({"source_id": "owner_fixture", "status": "PRODUCTION_READY",
+                                   "coverage": "COMPLETE_VERIFIED", "notes": "test-only registry entry"},)
+
+
 def test_unknown_stays_unknown_without_verified_coverage():
     b = book()
     s = b.state_as_of("US:SEC#a", d(2015, 6, 1))
     assert s.status is ListingStatus.UNKNOWN and s.coverage_status == "UNKNOWN"
     assert b.state_as_of("US:SEC#zzz", d(2020, 1, 2), exchange_hint="XNAS").status is ListingStatus.UNKNOWN
-    covered = ListingHistoryBook(list(book().events), [ListingCoverage("owner_fixture", ("XNAS",), date(2010, 1, 1),
-                                                                       date(2025, 12, 31), CoverageStatus.COMPLETE_VERIFIED, "fixture")])
+    claim = [ListingCoverage("owner_fixture", ("XNAS",), date(2010, 1, 1), date(2025, 12, 31),
+                             CoverageStatus.COMPLETE_VERIFIED, "fixture")]
+    # a caller-asserted COMPLETE_VERIFIED from a non-production source changes nothing
+    unreg = ListingHistoryBook(list(book().events), claim)
+    assert unreg.state_as_of("US:SEC#a", d(2015, 6, 1), exchange_hint="XNAS").status is ListingStatus.UNKNOWN
+    assert unreg.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])["completeness"] == "UNKNOWN"
+    fake_claim = [ListingCoverage("fake", ("XNAS", "XNYS"), date(2010, 1, 1), date(2025, 12, 31),
+                                  CoverageStatus.COMPLETE_VERIFIED, "synthetic")]
+    fake_reg = LREG + ({"source_id": "fake", "status": "PRODUCTION_READY", "coverage": "COMPLETE_VERIFIED"},)
+    for fb in (ListingHistoryBook(list(book().events), fake_claim),
+               ListingHistoryBook(list(book().events), fake_claim, source_registry=fake_reg)):
+        u_f = fb.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])
+        assert u_f["completeness"] == "UNKNOWN" and u_f["survivorship_bias_free"] is False
+        assert fb.state_as_of("US:SEC#zzz", d(2020, 1, 2), exchange_hint="XNAS").status is ListingStatus.UNKNOWN
+    assert not is_production_listing_source("fake", fake_reg)
+    covered = ListingHistoryBook(list(book().events), claim, source_registry=LREG)
     assert covered.state_as_of("US:SEC#a", d(2015, 6, 1), exchange_hint="XNAS").status is ListingStatus.NOT_LISTED
     u = b.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])
     assert u["completeness"] == "UNKNOWN" and u["survivorship_bias_free"] is False and len(u["members"]) == 1
@@ -189,4 +251,16 @@ def test_listing_event_validation_and_bridge_to_security_master():
     maps = book().symbol_mappings(provenance="fixture")
     assert [(m.ticker, m.exchange_mic, m.mapping_reason) for m in maps] == [
         ("AAA", "XNAS", "INITIAL_LISTING"), ("AAB", "XNAS", "TICKER_CHANGE"), ("AAB", "XNYS", "EXCHANGE_TRANSFER")]
-    assert maps[-1].effective_end_utc == d(2023, 2, 1)
+    assert maps[-1].effective_end_utc == d(2023, 2, 15)            # PIT: the delisting was published 2023-02-15
+    assert maps[1].effective_start_utc == d(2018, 5, 1)             # published early: takes effect on its date
+    hind = book().symbol_mappings(provenance="fixture", knowledge_at_utc=d(2024, 1, 1))
+    assert hind[-1].effective_end_utc == d(2023, 2, 1) and all("hindsight" in m.source_provenance for m in hind)
+    early = book().symbol_mappings(provenance="fixture", knowledge_at_utc=d(2023, 2, 10))
+    assert early[-1].effective_end_utc is None                      # delisting not yet published at that time
+    # a change effective 2015-01-01 but published 2016-06-01 starts at publication, matching state_as_of
+    late = ListingHistoryBook([L(ListingEventType.LISTED, d(2010, 1, 4), security_id="US:SEC#n", symbol="OLD"),
+                               L(ListingEventType.SYMBOL_CHANGE, d(2015, 1, 1), d(2016, 6, 1), security_id="US:SEC#n",
+                                 symbol="NEW", previous_symbol="OLD")])
+    lm = late.symbol_mappings(provenance="fixture")
+    assert [(m.ticker, m.effective_start_utc) for m in lm] == [("OLD", d(2010, 1, 4)), ("NEW", d(2016, 6, 1))]
+    assert late.state_as_of("US:SEC#n", d(2015, 6, 1)).symbol == "OLD"

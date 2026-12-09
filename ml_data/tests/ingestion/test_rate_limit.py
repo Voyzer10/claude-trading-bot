@@ -146,9 +146,10 @@ def test_alpaca_bridge_feeds_headers_into_the_shared_scope():
     assert b.acquire() == 7.0                              # the other client waits for the reset too
     a.update_from_headers({"Retry-After": "3"})
     assert b.acquire() == 3.0
-    with pytest.raises(RateLimitedError):
-        a.update_from_headers({"Retry-After": "3600"})
-    assert shared.granted == 3
+    a.update_from_headers({"Retry-After": "3600"})          # over the cap: never raises on a response (R1-09) ...
+    assert a.over_cap_waits == [3600.0]
+    assert b.acquire() == 120.0                             # ... and the scope waits exactly the cap, not an hour
+    assert shared.granted == 4
     with pytest.raises(ProviderPolicyError):
         SharedAlpacaRateLimiter(reg.limiter(_fx.budget(scope="fake:x")), wall_clock=lambda: 0.0)
     bud = alpaca_basic_budget()
@@ -181,3 +182,59 @@ def test_unpaginated_requests_and_failed_attempts_consume_the_budget():
     rep = f.run(req, chunk=timedelta(days=1), sink=lambda r: None)
     assert [r.status for r in rep] == ["COMPLETE", "COMPLETE"]
     assert prov.calls == 4 and prov.rate_limiter.granted == 4      # 2 failed + 2 successful single requests
+
+
+# ---------------------------------------------------------------- legacy entry points (R1-01)
+ML_DATA = Path(__file__).resolve().parents[2]
+_NET_PRIMITIVES = re.compile(r"urlopen|requests\.(Session|get|post|request)\b|http\.client|aiohttp|httpx|websockets?\b")
+
+# Every module of ml_data (tests excluded) that can open a network connection, and how section 6 treats it. A new
+# network entry point fails this test until it is classified here and in PROVIDER_RATE_LIMITING.md.
+NETWORK_ENTRY_POINTS = {
+    "us/client.py": "ALPACA_SHARED_BUDGET_ENFORCED",           # refuses a real request without SharedAlpacaRateLimiter
+    "pipeline/security_identity_evidence.py": "LEGACY_NOT_COVERED",   # SEC/exchange dirs; own per-archive pacing
+    "crypto/config.py": "LEGACY_NOT_COVERED",
+    "futures/client.py": "LEGACY_NOT_COVERED",
+    "india/config.py": "LEGACY_NOT_COVERED",
+    "prospective_shadow/client.py": "LEGACY_NOT_COVERED",       # Alpaca websocket stream, not the REST budget
+    "experiments/mlflow_tracking.py": "MLFLOW_TRACKING_URI",
+    "phase2/final_audit.py": "MLFLOW_TRACKING_URI",
+    "phase2/full_universe_independent_check.py": "MLFLOW_TRACKING_URI",
+    "phase2/independent_check.py": "MLFLOW_TRACKING_URI",
+    "phase3/independent_check.py": "MLFLOW_TRACKING_URI",
+    "phase3_diagnostics/independent_check.py": "MLFLOW_TRACKING_URI",
+    "phase3_diagnostics/run.py": "MLFLOW_TRACKING_URI",
+    "phase3_research/independent_check.py": "MLFLOW_TRACKING_URI",
+    "phase4_strategy_research/data.py": "MLFLOW_TRACKING_URI",
+    "phase4_strategy_research/independent_check.py": "MLFLOW_TRACKING_URI",
+}
+
+
+def test_every_network_entry_point_in_ml_data_is_classified():
+    found = set()
+    for p in ML_DATA.rglob("*.py"):
+        rel = p.relative_to(ML_DATA).as_posix()
+        if rel.startswith("tests/") or "/tests/" in rel or rel.startswith("testing/"):
+            continue
+        if _NET_PRIMITIVES.search(p.read_text(encoding="utf-8", errors="replace")):
+            found.add(rel)
+    assert found == set(NETWORK_ENTRY_POINTS), (sorted(found - set(NETWORK_ENTRY_POINTS)),
+                                                sorted(set(NETWORK_ENTRY_POINTS) - found))
+
+
+def test_no_universal_alpaca_default_reaches_the_network():
+    """The legacy limiter's 200 rpm default exists only for injected offline transports: a client without the shared
+    budget refuses a real request before reading credentials or opening a socket."""
+    from ml_data.us.client import AlpacaDataClient
+    from ml_data.us.exceptions import AlpacaSharedBudgetRequiredError
+
+    for c in (AlpacaDataClient(), AlpacaDataClient(max_retries=1)):          # as built by pipeline/runner.py, preflight.py
+        with pytest.raises(AlpacaSharedBudgetRequiredError):
+            c.request("data", "/v2/stocks/bars", params={"symbols": "AAPL"})
+        assert c._session is None
+    # only the legacy client and the bridge construct the legacy limiter; nothing hard-codes 200 in the shared module
+    users = {p.relative_to(ML_DATA).as_posix() for p in ML_DATA.rglob("*.py")
+             if "/tests/" not in p.as_posix() and re.search(r"\bAlpacaRateLimiter\(", p.read_text(encoding="utf-8",
+                                                                                                    errors="replace"))}
+    assert users == {"us/client.py"}, users
+    assert not re.search(r"\b200\b", (PROVIDERS / "rate_limit.py").read_text(encoding="utf-8"))

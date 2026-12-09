@@ -20,6 +20,7 @@ from .exceptions import (
     AlpacaInputError,
     AlpacaPaginationIncompleteError,
     AlpacaRateLimitError,
+    AlpacaSharedBudgetRequiredError,
     AlpacaSubscriptionError,
 )
 
@@ -182,6 +183,18 @@ class AlpacaDataClient:
             headers={str(k): str(v) for k, v in resp.headers.items()},
         )
 
+    def _require_shared_budget(self) -> None:
+        """Downloader Readiness V2, section 6: a real network request must draw from the run's shared provider
+        budget. The private ``AlpacaRateLimiter`` (and its 200 rpm default) only paces injected offline transports,
+        so every legacy entry point that builds a client without a ``SharedAlpacaRateLimiter`` (Phase 1 runner,
+        preflight, the ``ml_data.us`` helpers) refuses here, before any credential is read or socket opened."""
+        from ..providers.alpaca_rate_limit import SharedAlpacaRateLimiter
+
+        if not isinstance(self.rate_limiter, SharedAlpacaRateLimiter):
+            raise AlpacaSharedBudgetRequiredError(
+                "network request refused: AlpacaDataClient needs rate_limiter=SharedAlpacaRateLimiter from the run's "
+                "RateLimiterRegistry (no private or default limiter may reach the network)")
+
     def request(
         self,
         target: str,
@@ -193,6 +206,8 @@ class AlpacaDataClient:
         self.validate_request(method, target, path)
         base = self.trading_base_url if target == "trading" else self.data_base_url
         self.validate_base_url(base, target, self._approved_sandbox_hosts)
+        if self._transport is None:
+            self._require_shared_budget()
         cred = self._get_credential()
         url = f"{base}{path}"
         headers = {**cred.headers(), "Accept": "application/json"}

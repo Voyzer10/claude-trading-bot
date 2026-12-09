@@ -144,6 +144,17 @@ LISTING_SOURCE_REGISTRY: Tuple[Dict[str, str], ...] = (
 )
 
 
+NEVER_PRODUCTION_LISTING_SOURCES = frozenset({"fake"})
+
+
+def is_production_listing_source(source_id: str,
+                                 registry: Sequence[Dict[str, str]] = LISTING_SOURCE_REGISTRY) -> bool:
+    """Coverage counts only from a source the registry marks PRODUCTION_READY. None is, today; fake never is."""
+    if source_id in NEVER_PRODUCTION_LISTING_SOURCES:
+        return False
+    return any(r.get("source_id") == source_id and r.get("status") == "PRODUCTION_READY" for r in registry)
+
+
 @dataclass(frozen=True)
 class SecurityStateAsOf:
     security_id: str
@@ -160,16 +171,19 @@ class SecurityStateAsOf:
 
 
 class ListingHistoryBook:
-    def __init__(self, events: Sequence[ListingHistoryEvent], coverage: Sequence[ListingCoverage] = ()) -> None:
+    def __init__(self, events: Sequence[ListingHistoryEvent], coverage: Sequence[ListingCoverage] = (), *,
+                 source_registry: Sequence[Dict[str, str]] = LISTING_SOURCE_REGISTRY) -> None:
         ids = [e.event_id for e in events]
         if len(ids) != len(set(ids)):
             raise RequestValidationError("duplicate listing events")
         self.events = tuple(sorted(events, key=lambda e: (e.security_id, e.effective_utc, e.published_utc, e.event_id)))
         self.coverage = tuple(coverage)
+        # A caller-asserted COMPLETE_VERIFIED status is not enough: only production sources count.
+        self._verified_coverage = tuple(c for c in self.coverage if is_production_listing_source(c.source_id, source_registry))
         self.version_sha256 = canonical_sha256([[e.event_id, e.published_utc.isoformat()] for e in self.events])
 
     def _covered(self, exchange: Optional[str], d: date) -> bool:
-        return exchange is not None and any(c.covers(exchange, d) for c in self.coverage)
+        return exchange is not None and any(c.covers(exchange, d) for c in self._verified_coverage)
 
     def state_as_of(self, security_id: str, effective_at_utc: datetime, *, knowledge_at_utc: Optional[datetime] = None,
                     allow_hindsight: bool = False, exchange_hint: Optional[str] = None) -> SecurityStateAsOf:
@@ -227,27 +241,44 @@ class ListingHistoryBook:
         snap["snapshot_sha256"] = canonical_sha256(snap)
         return snap
 
-    def symbol_mappings(self, *, provenance: str) -> List[Any]:
-        """Half-open ticker intervals as existing ``SymbolMappingRecord``s (effective times, published <= effective only)."""
+    def symbol_mappings(self, *, provenance: str, knowledge_at_utc: Optional[datetime] = None) -> List[Any]:
+        """Half-open ticker intervals as existing ``SymbolMappingRecord``s.
+
+        Default (point-in-time): a change takes effect at max(effective_utc, published_utc), the first moment it could
+        have been known, so no interval starts or ends before its event was published.
+
+        With ``knowledge_at_utc`` (hindsight, labelled): only events published at or before that time are used, at
+        their effective times, and every record's provenance says ``[hindsight knowledge_at=...]``."""
         from ..universes.security_master import SymbolMappingRecord
 
+        if knowledge_at_utc is None:
+            prov = provenance
+            def when(e: ListingHistoryEvent) -> datetime:
+                return max(e.effective_utc, e.published_utc)
+            pool = list(self.events)
+        else:
+            know = _utc(knowledge_at_utc, "knowledge_at_utc")
+            prov = f"{provenance} [hindsight knowledge_at={know.isoformat()}]"
+            def when(e: ListingHistoryEvent) -> datetime:
+                return e.effective_utc
+            pool = [e for e in self.events if e.published_utc <= know]
         out: List[Any] = []
-        for sid in sorted({e.security_id for e in self.events}):
-            evs = [e for e in self.events if e.security_id == sid]
+        for sid in sorted({e.security_id for e in pool}):
+            evs = sorted((e for e in pool if e.security_id == sid), key=lambda e: (when(e), e.event_id))
             cur: Optional[Tuple[str, str, datetime, str]] = None
             for e in evs:
-                t = e.event_type
+                t, at = e.event_type, when(e)
                 if t is ListingEventType.LISTED:
-                    cur = (e.symbol, e.exchange_mic, e.effective_utc, "INITIAL_LISTING")
+                    cur = (e.symbol, e.exchange_mic, at, "INITIAL_LISTING")
                 elif t in (ListingEventType.SYMBOL_CHANGE, ListingEventType.EXCHANGE_CHANGE) and cur is not None:
-                    if e.effective_utc > cur[2]:
-                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], e.effective_utc, cur[3], provenance))
+                    if at > cur[2]:
+                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], at, cur[3], prov))
                     reason = "TICKER_CHANGE" if t is ListingEventType.SYMBOL_CHANGE else "EXCHANGE_TRANSFER"
-                    cur = (e.symbol, e.exchange_mic, e.effective_utc, reason)
+                    cur = (e.symbol, e.exchange_mic, at, reason)
                 elif t is ListingEventType.DELISTED and cur is not None:
-                    if e.effective_utc > cur[2]:
-                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], e.effective_utc, cur[3], provenance))
+                    if at > cur[2]:
+                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], at, cur[3], prov))
                     cur = None
             if cur is not None:
-                out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], None, cur[3], provenance))
+                out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], None, cur[3], prov))
         return out
