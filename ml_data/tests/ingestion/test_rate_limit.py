@@ -263,6 +263,25 @@ def test_sip_comparator_network_transport_needs_the_shared_budget():
         t429("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
     assert lim.shared.granted == 2 and [p["retry_after_s"] for p in lim.shared.penalties] == [7.0]
 
+    class _Resp200:                                                          # success responses feed headers too
+        status, headers = 200, {"Retry-After": "3"}
+
+        def read(self):
+            return b'{"bars":[]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    class _Opener200:
+        def open(self, req, timeout):
+            return _Resp200()
+    build_strict_https_sip_transport(opener=_Opener200(), rate_limiter=lim)(
+        "GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
+    assert lim.shared.granted == 3 and [p["retry_after_s"] for p in lim.shared.penalties] == [7.0, 3.0]
+
 
 def test_no_universal_alpaca_default_reaches_the_network():
     """The legacy limiter's 200 rpm default exists only for injected offline transports: a client without the shared
