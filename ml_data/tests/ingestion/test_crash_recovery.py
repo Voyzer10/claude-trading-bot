@@ -384,6 +384,96 @@ def test_8j_store_schema_ledger_members_and_conflict_kinds(tmp_path):
     assert tables == {"meta"}
 
 
+def test_8k_corrupted_chunk_members_fails_closed_without_backfill_or_overwrite(tmp_path):
+    """R4-05: commit() must fail closed with StoreIntegrityError whenever an existing chunk's persisted
+    chunks.bar_count differs from len(chunk_members), without inserting bars, authorizing backfill,
+    altering chunk metadata, or clearing sticky conflict state."""
+    import sqlite3
+
+    from ml_data.ingestion.store import StoreIntegrityError
+
+    req, full = _march8()
+
+    # Intact clean ledger baseline: identical redelivery and authorized strict-superset backfill still work
+    store_ok, w_ok = _writer(tmp_path / "intact")
+    assert w_ok.commit("c_ok", _fx.result(req, {"AAPL": full[:76]})).outcome == "COMMITTED"
+    assert w_ok.commit("c_ok", _fx.result(req, {"AAPL": full[:76]})).outcome == "IDENTICAL_REDELIVERY"
+    bf_ok = w_ok.commit("c_ok", _fx.result(req, {"AAPL": full}))
+    assert bf_ok.outcome == "RECHECK_BACKFILLED" and bf_ok.clean and bf_ok.inserted == 2
+    assert store_ok.query("SELECT bar_count FROM chunks WHERE chunk_id='c_ok'")[0][0] == 78
+    assert store_ok.verify_integrity()["ok"]
+
+    def _corrupt(db_path, sql, params=()):
+        con = sqlite3.connect(str(db_path))
+        con.execute(sql, params)
+        con.commit()
+        con.close()
+
+    def _assert_fail_closed(sub, initial_bars, corrupt_sql, delivery_bars, expected_status="COMMITTED"):
+        st, w = _writer(tmp_path / sub)
+        assert w.commit("c1", _fx.result(req, {"AAPL": initial_bars})).outcome == "COMMITTED"
+        if expected_status == "CONFLICT_QUARANTINED":
+            bad = list(initial_bars)
+            bad[0] = _fx.bar("AAPL", initial_bars[0].start_utc, c="99.00")
+            assert w.commit("c1", _fx.result(req, {"AAPL": bad})).outcome == "CONFLICT_QUARANTINED"
+        _corrupt(st.db_path, corrupt_sql)
+        snap_counts = st.counts()
+        snap_digest = st.bars_digest()
+        snap_chunk = st.query("SELECT status, bar_count, dq_report_sha256 FROM chunks WHERE chunk_id='c1'")
+        with pytest.raises(StoreIntegrityError):
+            w.commit("c1", _fx.result(req, {"AAPL": delivery_bars}))
+        # Transaction rolled back: no new bars, deliveries, reports, raw_index rows, or chunk overwrite
+        assert st.counts() == snap_counts
+        assert st.bars_digest() == snap_digest
+        assert st.query("SELECT status, bar_count, dq_report_sha256 FROM chunks WHERE chunk_id='c1'") == snap_chunk
+        assert not st.verify_integrity()["ok"]
+
+    # 1 & 7. Missing one member on a recheck-eligible chunk + strict-superset backfill attempt
+    _assert_fail_closed(
+        "miss1_bf", full[:76],
+        "DELETE FROM chunk_members WHERE chunk_id='c1' AND pk_json=(SELECT MIN(pk_json) FROM chunk_members WHERE chunk_id='c1')",
+        full,
+    )
+    # Exact R4-05 defect reproduction: delete 2 members (74 left), deliver 75-bar superset -> would downgrade bar_count 76->75
+    _assert_fail_closed(
+        "miss2_downgrade_bf", full[:76],
+        "DELETE FROM chunk_members WHERE chunk_id='c1' AND pk_json IN (SELECT pk_json FROM chunk_members WHERE chunk_id='c1' ORDER BY pk_json LIMIT 2)",
+        full[2:77],
+    )
+    # 2 & 8. Missing multiple members + clean redelivery attempt
+    _assert_fail_closed(
+        "miss_many_clean", full[:76],
+        "DELETE FROM chunk_members WHERE chunk_id='c1' AND pk_json IN (SELECT pk_json FROM chunk_members WHERE chunk_id='c1' LIMIT 5)",
+        full[:76],
+    )
+    # 3 & 7. Missing all members + backfill attempt
+    _assert_fail_closed(
+        "miss_all_bf", full[:76],
+        "DELETE FROM chunk_members WHERE chunk_id='c1'",
+        full,
+    )
+    # 4. bar_count inflated above actual chunk_members count + clean redelivery
+    _assert_fail_closed(
+        "inflated_bar_count", full[:76],
+        "UPDATE chunks SET bar_count = bar_count + 1 WHERE chunk_id='c1'",
+        full[:76],
+    )
+    # 12. Sticky conflict state remains intact on intact ledger and fails closed without clearing on corruption
+    st_stick, w_stick = _writer(tmp_path / "sticky_intact")
+    assert w_stick.commit("cs", _fx.result(req, {"AAPL": full[:76]})).outcome == "COMMITTED"
+    bad_s = list(full[:76])
+    bad_s[1] = _fx.bar("AAPL", full[1].start_utc, c="99.00")
+    assert w_stick.commit("cs", _fx.result(req, {"AAPL": bad_s})).outcome == "CONFLICT_QUARANTINED"
+    assert w_stick.commit("cs", _fx.result(req, {"AAPL": full[:76]})).outcome == "CONFLICT_UNRESOLVED"
+    assert st_stick.query("SELECT status FROM chunks WHERE chunk_id='cs'")[0][0] == "CONFLICT_QUARANTINED"
+    _assert_fail_closed(
+        "sticky_corrupt", full[:76],
+        "DELETE FROM chunk_members WHERE chunk_id='c1' AND pk_json=(SELECT MIN(pk_json) FROM chunk_members WHERE chunk_id='c1')",
+        full[:76],
+        expected_status="CONFLICT_QUARANTINED",
+    )
+
+
 def test_8b_conflicting_redelivery_stops_the_run_visibly(tmp_path):
     _run(tmp_path, run_id="first", seed=7)
     for p in (tmp_path / "checkpoints").glob("ckpt_*.json"):

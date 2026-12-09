@@ -311,6 +311,13 @@ class IngestionStore:
                 inserted = identical = conflicts = withheld = batch_dups = 0
                 prev = con.execute("SELECT status, bar_count, dq_report_sha256 FROM chunks WHERE chunk_id=?",
                                    (chunk_id,)).fetchone()
+                # R4-05: fail closed if the persisted ledger bar_count disagrees with its acknowledged key set
+                members = ({k for (k,) in con.execute("SELECT pk_json FROM chunk_members WHERE chunk_id=?",
+                                                      (chunk_id,))} if prev is not None else set())
+                if prev is not None and len(members) != int(prev[1]):
+                    raise StoreIntegrityError(
+                        f"chunk {chunk_id}: ledger bar_count {int(prev[1])} != {len(members)} members"
+                    )
                 unique: List[Dict[str, Any]] = []
                 if dq_status == "PASS":
                     fresh: List[Dict[str, Any]] = []
@@ -350,8 +357,6 @@ class IngestionStore:
                     new_keys = {_pk_json(r) for r in unique}
                     # the acknowledged delivery's exact key set (not a count): a redelivery is identical only if it
                     # has the same keys; a re-check backfill must contain every acknowledged key and add some
-                    members = ({k for (k,) in con.execute("SELECT pk_json FROM chunk_members WHERE chunk_id=?",
-                                                          (chunk_id,))} if prev is not None else set())
                     mismatch = prev is not None and not conflicts and new_keys != members
                     backfill = (mismatch and members < new_keys and prev[0] in CLEAN_OUTCOMES
                                 and self._report_requires_recheck(con, prev[2]))
