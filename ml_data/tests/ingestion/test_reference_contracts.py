@@ -128,7 +128,8 @@ def test_verified_needs_a_production_source_not_a_caller_asserted_status():
                                source_registry=REG, **kw)
     assert t.status == "UNVERIFIED_COVERAGE"
     # a registry cannot promote the fake source
-    promoted = REG + (CASourceStatus("fake", ProductionStatus.PRODUCTION_READY, CoverageStatus.COMPLETE_VERIFIED, "x"),)
+    # the promoting entry comes first, so a registry lookup alone would find it
+    promoted = (CASourceStatus("fake", ProductionStatus.PRODUCTION_READY, CoverageStatus.COMPLETE_VERIFIED, "x"),) + REG
     assert not is_production_source("fake", promoted)
     assert build_adjustment_table([fake], coverage=[cov(source="fake")], allow_unverified_coverage=True,
                                   source_registry=promoted, **kw).status == "UNVERIFIED_COVERAGE"

@@ -96,6 +96,7 @@ if hasattr(socket.socket, "sendmsg"):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     attempt("sendmsg", lambda: u.sendmsg([b"x"], [], 0, ("192.0.2.2", 53)))
 attempt("gethostbyname_localhost", lambda: socket.gethostbyname("localhost"))
+out["patch_layer_active"] = socket.socket.connect is not _socket.socket.connect
 out["violations"] = len(netguard.VIOLATIONS)
 print(json.dumps(out))
 """
@@ -113,6 +114,7 @@ def test_guard_covers_c_level_and_resolver_paths(tmp_path, mode):
                            "raw_getaddrinfo", "sendmsg") if k in out]
     assert all(out[k] == "blocked" for k in blocked), out
     assert out["gethostbyname_localhost"] == "allowed"
+    assert out["patch_layer_active"] is True             # both layers, not the audit hook alone
     assert len(log.read_text(encoding="utf-8").splitlines()) == out["violations"] == len(blocked)
 
 
