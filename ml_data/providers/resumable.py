@@ -12,6 +12,9 @@ of ``sink``. Delivery is at-least-once into an idempotent sink:
 * on restart, a chunk whose checkpoint is missing but whose ledger entry exists is repaired from the ledger without a
   network request (REPAIRED_FROM_LEDGER);
 * a COMPLETE checkpoint without a ledger entry is not trusted: the chunk is fetched again;
+* a COMPLETE checkpoint whose ledger entry is not clean (quarantined after the checkpoint was written, e.g. a re-check
+  refetch that crashed before its own checkpoint) is not trusted either: the chunk is reported CONFLICT from the
+  ledger, without a request, and the run stops (R4-01);
 * conflicts and DQ failures stop the run (fail closed).
 
 Network providers must expose a ``rate_limiter`` owned by the run's ``RateLimiterRegistry``.
@@ -101,8 +104,18 @@ class ResumableBarsFetcher:
                 ev("refetch_requested", fp)          # explicit re-check: ignore checkpoint and ledger shortcuts
             elif prev and prev["state"].get("status") == "COMPLETE":
                 st = prev["state"]
-                if durable_sink is None or ledger is not None:
+                if durable_sink is None or (ledger is not None and ledger.clean):
                     out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "SKIPPED_ALREADY_COMPLETE", st["bars"], st["content_sha256"]))
+                    continue
+                if ledger is not None:                   # stale COMPLETE over a quarantined ledger: fail closed
+                    ev("checkpoint_over_unclean_ledger", fp)
+                    self.checkpoints.save(key, {"status": "CONFLICT", "bars": 0, "content_sha256": ledger.content_sha256,
+                                                "ack_outcome": ledger.outcome, "dq_report_sha256": ledger.dq_report_sha256,
+                                                "from_ledger": True})
+                    out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "CONFLICT", 0, ledger.content_sha256,
+                                           "CONFLICT", ledger.outcome))
+                    if stop_on_error:
+                        break
                     continue
                 ev("checkpoint_without_ledger", fp)     # not trusted: fetch again (at-least-once)
             elif ledger is not None and ledger.clean and fp not in refetch:

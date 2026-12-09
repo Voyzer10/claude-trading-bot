@@ -22,7 +22,9 @@ transaction, which serializes writers across threads and processes:
   whole delivery is quarantined: none of its new rows is inserted either (outcome ``CONFLICT_QUARANTINED``, the
   held-back rows are counted in ``withheld``). A chunk is therefore never half-applied;
 * the same key twice inside one delivery: an identical copy is dropped before the write and counted
-  (``batch_duplicates``); a different copy is a conflict and quarantines the delivery;
+  (``batch_duplicates``); a different copy is a conflict and quarantines the delivery. In that ``conflicts`` row
+  ``existing_row_sha256`` is the hash of the first in-batch copy, not of a stored row, and ``kind`` is ``IN_BATCH``
+  (``STORED`` for a conflict with a stored row; R4-02);
 * each acknowledged chunk's exact key set is kept in ``chunk_members``. A redelivery of an acknowledged chunk whose
   rows all match but whose key set differs (a subset, a superset, or a different set of the same size) is not an
   identical redelivery: it is quarantined the same way (``REDELIVERY_CONTENT_MISMATCH``). Identity is decided by
@@ -75,7 +77,7 @@ from ..providers.contracts import BarsResult, ProviderBar, ProviderPolicyError, 
 from ._fsutil import read_text_with_retry, replace_with_retry
 from .identity import SymbolIdentity
 
-STORE_SCHEMA_VERSION = "ingestion-store-1.2.0"
+STORE_SCHEMA_VERSION = "ingestion-store-1.3.0"
 _PK = ("provider_id", "feed", "security_id", "mapping_version", "timeframe", "adjustment", "start_utc")
 
 _DDL = """
@@ -103,7 +105,8 @@ CREATE TABLE IF NOT EXISTS chunk_members (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS conflicts (
   conflict_id TEXT PRIMARY KEY, pk_json TEXT NOT NULL, existing_row_sha256 TEXT NOT NULL,
-  incoming_row_sha256 TEXT NOT NULL, incoming_json TEXT NOT NULL, chunk_id TEXT NOT NULL, run_id TEXT NOT NULL
+  incoming_row_sha256 TEXT NOT NULL, incoming_json TEXT NOT NULL, chunk_id TEXT NOT NULL, run_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('STORED', 'IN_BATCH'))
 );
 CREATE TABLE IF NOT EXISTS quality_reports (
   report_sha256 TEXT PRIMARY KEY, chunk_id TEXT NOT NULL, status TEXT NOT NULL, worst_severity TEXT NOT NULL,
@@ -231,6 +234,11 @@ class IngestionStore:
         with self._init_lock:
             con = self._connect()
             try:
+                # R4-03: refuse another schema version before any table is created in it
+                has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+                old = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() if has_meta else None
+                if old is not None and old[0] != STORE_SCHEMA_VERSION:
+                    raise StoreIntegrityError(f"store schema {old[0]!r} != {STORE_SCHEMA_VERSION!r}")
                 con.executescript(_DDL)
                 cur = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 if cur is None:
@@ -318,9 +326,9 @@ class IngestionStore:
                             else:
                                 conflicts += 1
                                 cid = canonical_sha256([list(key), seen[key], r["row_sha256"], "in-batch"])
-                                con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?)",
+                                con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?,?)",
                                             (cid, json.dumps(list(key)), seen[key], r["row_sha256"],
-                                             json.dumps(r, sort_keys=True), chunk_id, run_id))
+                                             json.dumps(r, sort_keys=True), chunk_id, run_id, "IN_BATCH"))
                             continue
                         seen[key] = r["row_sha256"]
                         unique.append(r)
@@ -333,9 +341,9 @@ class IngestionStore:
                         else:
                             conflicts += 1
                             cid = canonical_sha256([list(key), cur[0], r["row_sha256"]])
-                            con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?)",
+                            con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?,?)",
                                         (cid, json.dumps(list(key)), cur[0], r["row_sha256"],
-                                         json.dumps(r, sort_keys=True), chunk_id, run_id))
+                                         json.dumps(r, sort_keys=True), chunk_id, run_id, "STORED"))
                             if first_write:
                                 first_write = False
                                 self._hook("mid_write")
@@ -467,7 +475,8 @@ class IngestionStore:
         return canonical_sha256([list(r) for r in rows])
 
     def verify_integrity(self) -> Dict[str, Any]:
-        """Recompute every row hash; check every chunk's raw envelope exists with its hash; SQLite integrity_check."""
+        """Recompute every row hash; check every chunk's raw envelope exists with its hash; check each acknowledged
+        chunk's key set against the ledger and the stored bars; SQLite integrity_check."""
         problems: List[str] = []
         ic = self.query("SELECT 1 FROM bars LIMIT 0")  # touch
         del ic
@@ -481,6 +490,22 @@ class IngestionStore:
                 body = {k: d[k] for k in ("end_utc", "open", "high", "low", "close", "volume", "trade_count", "vwap", "symbol")}
                 if canonical_sha256(body) != d["row_sha256"]:
                     problems.append(f"row hash mismatch at {d['security_id']} {d['start_utc']}")
+            # R4-04: every ledger row has exactly bar_count members, every member has a ledger row and a stored bar
+            # with the same row hash
+            for cid, n, m in con.execute("SELECT c.chunk_id, c.bar_count, (SELECT COUNT(*) FROM chunk_members k "
+                                         "WHERE k.chunk_id = c.chunk_id) FROM chunks c").fetchall():
+                if n != m:
+                    problems.append(f"chunk {cid}: bar_count {n} != {m} members")
+            orphans = con.execute("SELECT COUNT(*) FROM chunk_members k WHERE NOT EXISTS "
+                                  "(SELECT 1 FROM chunks c WHERE c.chunk_id = k.chunk_id)").fetchone()[0]
+            if orphans:
+                problems.append(f"{orphans} chunk members without a ledger row")
+            for cid, pk, rsha in con.execute("SELECT chunk_id, pk_json, row_sha256 FROM chunk_members").fetchall():
+                cur = con.execute("SELECT row_sha256 FROM bars WHERE provider_id=? AND feed=? AND security_id=? "
+                                  "AND mapping_version=? AND timeframe=? AND adjustment=? AND start_utc=?",
+                                  json.loads(pk)).fetchone()
+                if cur is None or cur[0] != rsha:
+                    problems.append(f"chunk {cid}: member {pk} missing from bars or changed")
             for sha, rel in con.execute("SELECT raw_sha256, rel_path FROM raw_index").fetchall():
                 p = self.root / rel
                 if not p.exists() or canonical_sha256(json.loads(read_text_with_retry(p))) != sha:

@@ -318,6 +318,70 @@ def test_8h_in_batch_duplicates_are_dropped_or_quarantined_never_crash(tmp_path)
     q = store.commit(chunk_id="c9", run_id="w", result=_fx.result(req, {"AAPL": []}), rows=[r1, r2], report=rep)
     assert q.outcome == "CONFLICT_QUARANTINED" and q.conflicts == 1 and q.inserted == 0
     assert store.committed("c9") is None and store.counts()["bars"] == 78
+    assert store.query("SELECT kind, existing_row_sha256 FROM conflicts WHERE chunk_id='c9'") == [("IN_BATCH", r1["row_sha256"])]
+
+
+def test_8i_stale_complete_checkpoint_over_a_quarantined_ledger_is_not_skipped(tmp_path):
+    """R4-01: a chunk's COMPLETE checkpoint survives while its ledger is quarantined afterwards (a re-check refetch
+    that crashed after commit, before its own checkpoint). A plain resume must report CONFLICT from the ledger,
+    without a request, and stop; it must not report SKIPPED_ALREADY_COMPLETE / COMPLETE."""
+    from dataclasses import replace
+    from datetime import datetime
+
+    _r, m1, _p = _run(tmp_path, run_id="first", seed=7)
+    assert m1["status"] == "COMPLETE"
+    c = next(ch for ch in m1["chunks"] if ch["bars"] > 0)
+    sub = replace(_fx.request(), start_utc=datetime.fromisoformat(c["start_utc"]),
+                  end_utc=datetime.fromisoformat(c["end_utc"]))
+    reg, _ = _fx.registry()
+    store, w = _writer(tmp_path, run_id="recheck-crashed")
+    q = w.commit(c["fingerprint"], _fx.provider(reg, seed=99).fetch_bars(sub))   # the state left by the crash
+    assert q.outcome == "CONFLICT_QUARANTINED" and not store.committed(c["fingerprint"]).clean
+    digest = store.bars_digest()
+    _r2, m2, prov = _run(tmp_path, run_id="resume", seed=7)
+    assert m2["status"] == "CONFLICT" and prov.calls == 0
+    st = {ch["fingerprint"]: ch for ch in m2["chunks"]}
+    assert st[c["fingerprint"]]["status"] == "CONFLICT"
+    assert st[c["fingerprint"]]["error"] == "CONFLICT_QUARANTINED"
+    assert all(ch["status"] == "SKIPPED_ALREADY_COMPLETE" for ch in m2["chunks"][:-1])  # stopped at the bad chunk
+    assert m2["chunks"][-1]["fingerprint"] == c["fingerprint"]
+    assert store.bars_digest() == digest
+
+
+def test_8j_store_schema_ledger_members_and_conflict_kinds(tmp_path):
+    """R4-02..R4-04: conflict rows say STORED or IN_BATCH; a store of another schema version is refused before any
+    table is created in it; verify_integrity checks every acknowledged key set against the ledger and the bars."""
+    import sqlite3
+
+    from ml_data.ingestion.store import StoreIntegrityError
+
+    store, w = _writer(tmp_path / "a")
+    fp, res = _one_chunk(seed=7)
+    _fp, other = _one_chunk(seed=99)
+    w.commit(fp, res)
+    w.commit(fp, other)
+    assert {k for (k,) in store.query("SELECT DISTINCT kind FROM conflicts")} == {"STORED"}
+    assert store.verify_integrity()["ok"]
+    con = sqlite3.connect(str(store.db_path))
+    con.execute("DELETE FROM chunk_members WHERE pk_json = (SELECT MIN(pk_json) FROM chunk_members)")
+    con.commit()
+    con.close()
+    probs = store.verify_integrity()
+    assert not probs["ok"] and any("members" in p for p in probs["problems"])
+    # an old-schema store is refused and gains no table
+    old = tmp_path / "old" / "normalized"
+    old.mkdir(parents=True)
+    con = sqlite3.connect(str(old / "ingestion.sqlite3"))
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    con.execute("INSERT INTO meta VALUES('schema_version', 'ingestion-store-1.1.0')")
+    con.commit()
+    con.close()
+    with pytest.raises(StoreIntegrityError):
+        IngestionStore(str(tmp_path / "old"))
+    con = sqlite3.connect(str(old / "ingestion.sqlite3"))
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    con.close()
+    assert tables == {"meta"}
 
 
 def test_8b_conflicting_redelivery_stops_the_run_visibly(tmp_path):
