@@ -751,3 +751,42 @@ def test_inventory_rejects_ticker_label_security_ids():
                              listing_interval=("1980-12-12", None), instrument_type="COMMON_STOCK",
                              requested_start_utc=hu.TARGET_START_UTC, requested_end_utc=hu.TARGET_END_EXCLUSIVE_UTC,
                              provider="alpaca", feed="sip", timeframes=("5m",))
+
+
+def test_unresolved_identity_of_an_eligible_class_is_never_a_member():
+    """Mutation M16: a COMMON_STOCK with an UNRESOLVED# id stays unresolved even while ACTIVE on XNAS."""
+    u_sec = sec("0000000054", security_id="UNRESOLVED#syn:noanchor", vstate=CoverageState.PARTIAL)
+    assert u_sec.class_eligibility is Eligibility.UNRESOLVED
+    u = HistoricalUniverse([u_sec], [ev(u_sec, ListingEventType.LISTED, ts(2010, 1, 4), "NOID")])
+    s = u.snapshot(ts(2017, 1, 3))
+    assert s["members"] == [] and [r["reason"] for r in s["unresolved"]] == ["classification or identity unresolved"]
+
+
+def test_registration_older_than_a_year_is_not_an_ipo():
+    """Mutation M41b: S-1 filed 2014, 424B4 in 2017 with no periodic reports: not flagged as an in-window IPO."""
+    old = classify_baseline(_bev(earliest_filing="2014-03-01",
+                                 filings=(("2014-03-03", "S-1", "", "a"), ("2017-05-01", "424B4", "", "b"))))
+    assert "IPO_IN_WINDOW" not in old["flags"]
+
+
+def test_first_listed_counts_use_the_first_listing_not_a_relisting():
+    """Mutation M46: a 2016 listing relisted in 2018 counts once in 2016; a pre-window listing relisted in 2017 is not
+    a first listing in the window."""
+    a, b = sec("0000000055"), sec("0000000056", venue="XNYS")
+    u = HistoricalUniverse([a, b], [
+        ev(a, ListingEventType.LISTED, ts(2016, 4, 1), "RLA"),
+        ev(a, ListingEventType.DELISTED, ts(2017, 2, 1), "RLA"),
+        ev(a, ListingEventType.LISTED, ts(2018, 5, 1), "RLA", rid="RLA:relist"),
+        ev(b, ListingEventType.LISTED, ts(2012, 1, 4), "RLB", ex="XNYS"),
+        ev(b, ListingEventType.DELISTED, ts(2015, 3, 2), "RLB", ex="XNYS"),
+        ev(b, ListingEventType.LISTED, ts(2017, 6, 1), "RLB", ex="XNYS", rid="RLB:relist")])
+    c = u.category_counts()
+    assert [c[f"first_listed_{y}"]["observed_in_loaded_evidence"] for y in (2016, 2017, 2018, 2019)] == [1, 0, 0, 0]
+
+
+def test_excluded_class_events_on_target_venues_are_not_counted():
+    """Mutation M58: an ETF delisted from XNAS (a target venue) is still not a counted delisting."""
+    etf = sec("0000000057", cls=InstrumentClass.ETF)
+    u = HistoricalUniverse([etf], [ev(etf, ListingEventType.LISTED, ts(2010, 1, 4), "ETFN"),
+                                   ev(etf, ListingEventType.DELISTED, ts(2017, 6, 1), "ETFN")])
+    assert u.category_counts()["delisted_2016_2019"]["observed_in_loaded_evidence"] == 0
