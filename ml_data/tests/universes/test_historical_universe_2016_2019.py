@@ -1,0 +1,547 @@
+"""Historical Universe V1 (2016-2019): synthetic, in-memory tests only. No network, no stored market bars."""
+import random
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
+from ml_data.ingestion.identity import StaticIdentityResolver
+from ml_data.providers.alpaca_adapter import alpaca_basic_descriptor
+from ml_data.providers.contracts import HoldoutAccessError, RequestValidationError
+from ml_data.providers.corporate_actions import CoverageStatus, VerificationStatus
+from ml_data.providers.listing_history import ListingCoverage, ListingEventType, ListingHistoryEvent
+from ml_data.providers.policy import authorize_bars_request
+from ml_data.universes import historical_universe as hu
+from ml_data.universes.historical_universe import (
+    AmbiguousMappingError, BaselineEvidence, CoverageInventoryRow, CoverageState, CurrentListAsHistoryError,
+    DiscoveredSecurity, DuplicateSecurityError, Eligibility, EventTiming, FrozenArchiveBoundaryError,
+    HistoricalPilotSpec, HistoricalUniverse, InstrumentClass, OutOfScopeWindowError, PilotNotAuthorizedError,
+    PilotStage, SourceCapability, classify_baseline, filings_from_submissions, listing_event,
+)
+
+UTC = timezone.utc
+V = VerificationStatus.VERIFIED_PRIMARY_SOURCE
+SRC = "synthetic_listing_source"
+
+
+def ts(y, m, d, h=14, mi=30):
+    return datetime(y, m, d, h, mi, tzinfo=UTC)
+
+
+def sec(cik, cls=InstrumentClass.COMMON_STOCK, venue="XNAS", cstate=CoverageState.VERIFIED, **kw):
+    sid = hu.stable_security_id(cik=cik, instrument_class=cls) if cls in hu.ELIGIBLE_CLASSES else f"UNRESOLVED#syn:{cik}"
+    return DiscoveredSecurity(security_id=kw.pop("security_id", sid), instrument_class=cls, classification_state=cstate,
+                              primary_venue=venue, source_id="synthetic", source_version="v1",
+                              source_published_utc=ts(2016, 1, 1),
+                              verification_state=kw.pop("vstate", CoverageState.VERIFIED if cls in hu.ELIGIBLE_CLASSES
+                                                        else CoverageState.PARTIAL),
+                              identifiers=(("CIK", cik),), **kw)
+
+
+def ev(s, kind, eff, sym, ex="XNAS", pub=None, rid=None, **kw):
+    return listing_event(s, kind, EventTiming(effective_utc=eff, published_utc=pub or eff), symbol=sym,
+                         exchange_mic=ex, source_id=SRC, source_record_id=rid or f"{sym}:{kind.value}:{eff.isoformat()}",
+                         verification_status=V, **kw)
+
+
+def members(snap):
+    return [(m["security_id"], m["symbol"], m["exchange_mic"]) for m in snap["members"]]
+
+
+# ------------------------------------------------------------------------------------------ window & boundaries
+def test_window_semantics_are_inclusive_ny_dates():
+    assert hu.TARGET_START_UTC == datetime(2016, 1, 1, 5, tzinfo=UTC)
+    assert hu.TARGET_END_EXCLUSIVE_UTC == datetime(2020, 1, 1, 5, tzinfo=UTC)
+    hu.require_target_window(hu.TARGET_START_UTC, hu.TARGET_END_EXCLUSIVE_UTC)
+    # 2019-12-31 after-hours bars (until 20:00 NY = 01:00Z next day) are inside the window
+    hu.require_target_window(ts(2019, 12, 31, 21), datetime(2020, 1, 1, 1, tzinfo=UTC))
+    with pytest.raises(FrozenArchiveBoundaryError):
+        hu.require_target_window(ts(2019, 12, 31), hu.TARGET_END_EXCLUSIVE_UTC + timedelta(microseconds=1))
+    with pytest.raises(OutOfScopeWindowError):
+        hu.require_target_window(hu.TARGET_START_UTC - timedelta(microseconds=1), ts(2016, 2, 1))
+    with pytest.raises(RequestValidationError):
+        hu.require_target_window(datetime(2016, 2, 1), datetime(2016, 3, 1))
+    with pytest.raises(RequestValidationError):
+        hu.require_target_window(ts(2016, 3, 1), ts(2016, 2, 1))
+    assert hu.require_target_date(date(2019, 12, 31)) == date(2019, 12, 31)
+    with pytest.raises(FrozenArchiveBoundaryError):
+        hu.require_target_date(date(2020, 1, 1))
+    with pytest.raises(OutOfScopeWindowError):
+        hu.require_target_date(date(2015, 12, 31))
+
+
+def test_holdout_is_rejected_before_the_frozen_boundary():
+    with pytest.raises(HoldoutAccessError):
+        hu.require_target_window(ts(2019, 1, 1), datetime(2026, 1, 2, tzinfo=UTC))
+    with pytest.raises(HoldoutAccessError):
+        hu.require_target_instant(datetime(2026, 3, 1, tzinfo=UTC))
+    a = sec("0000000001")
+    with pytest.raises(HoldoutAccessError):
+        HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2026, 2, 2), "AAA")])
+    with pytest.raises(HoldoutAccessError):    # a 2016 effective event first published inside the holdout
+        HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2016, 2, 2), "AAA", pub=ts(2026, 1, 5))])
+
+
+def test_2020_boundary_isolation_for_snapshots_inventory_and_pilot():
+    a = sec("0000000001")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2015, 6, 1), "AAA")])
+    with pytest.raises(FrozenArchiveBoundaryError):
+        u.snapshot(hu.TARGET_END_EXCLUSIVE_UTC)
+    u.snapshot(hu.TARGET_END_EXCLUSIVE_UTC - timedelta(microseconds=1))
+    with pytest.raises(FrozenArchiveBoundaryError):
+        CoverageInventoryRow(a.security_id, ("AAA",), ("XNAS",), ("2015-06-01", None), "COMMON_STOCK",
+                             ts(2019, 6, 1), ts(2020, 1, 2), "alpaca", "sip", ("5m",))
+    with pytest.raises(FrozenArchiveBoundaryError):
+        HistoricalPilotSpec(PilotStage.D_BOUNDED_PILOT, ("AAA",), end_date=date(2020, 1, 2))
+
+
+# --------------------------------------------------------------------------------------------- PIT membership
+def test_excluded_before_first_listing_and_member_after():
+    a = sec("0000000001")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2017, 3, 1), "AAA")])
+    s = u.snapshot(ts(2017, 2, 28))
+    assert s["members"] == [] and s["unresolved"] == [] and s["pre_listing_count"] == 1
+    assert members(u.snapshot(ts(2017, 3, 2))) == [(a.security_id, "AAA", "XNAS")]
+
+
+def test_ipo_after_window_is_never_a_member():
+    a = sec("0000000002")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2020, 9, 16), "SNOX", ex="XNYS")])
+    for snap in u.annual_snapshots().values():
+        assert snap["members"] == [] and snap["unresolved"] == [] and snap["pre_listing_count"] == 1
+
+
+def test_delisted_security_retained_for_its_valid_interval():
+    a = sec("0000000003")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2010, 1, 4), "DEAD"),
+                                 ev(a, ListingEventType.DELISTED, ts(2018, 6, 1), "DEAD")])
+    assert members(u.snapshot(ts(2016, 1, 4))) == [(a.security_id, "DEAD", "XNAS")]
+    assert members(u.snapshot(ts(2018, 5, 31))) == [(a.security_id, "DEAD", "XNAS")]
+    assert u.snapshot(ts(2018, 6, 1)) ["members"] == []          # effective delisting instant: excluded
+    assert u.snapshot(ts(2019, 1, 2))["members"] == []
+
+
+def test_late_published_delisting_does_not_leak_into_earlier_snapshots():
+    a = sec("0000000004")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2012, 1, 3), "LATE"),
+                                 ev(a, ListingEventType.DELISTED, ts(2018, 6, 1), "LATE", pub=ts(2018, 9, 1))])
+    # effective but not yet published: point-in-time membership is unchanged
+    assert members(u.snapshot(ts(2018, 7, 2))) == [(a.security_id, "LATE", "XNAS")]
+    assert u.snapshot(ts(2018, 9, 2))["members"] == []
+    # hindsight is available only when requested explicitly, and labelled
+    st = u.book.state_as_of(a.security_id, ts(2018, 7, 2), knowledge_at_utc=ts(2018, 9, 2), allow_hindsight=True)
+    assert st.status.value == "DELISTED" and st.hindsight
+    with pytest.raises(RequestValidationError):
+        u.book.state_as_of(a.security_id, ts(2018, 7, 2), knowledge_at_utc=ts(2018, 9, 2))
+
+
+def test_future_announcement_cannot_affect_earlier_knowledge():
+    a, b = sec("0000000005"), sec("0000000006", venue="XNYS")
+    timing = EventTiming(effective_utc=ts(2019, 5, 1), published_utc=ts(2019, 5, 1), announced_utc=ts(2019, 5, 1),
+                         available_to_researcher_utc=ts(2026, 12, 9))
+    ann = listing_event(a, ListingEventType.MERGER_ANNOUNCED, timing, symbol="TGT", exchange_mic="XNAS",
+                        source_id=SRC, source_record_id="ann", verification_status=V,
+                        counterparty_security_id=b.security_id)
+    u = HistoricalUniverse([a, b], [ev(a, ListingEventType.LISTED, ts(2014, 1, 2), "TGT"),
+                                    ev(b, ListingEventType.LISTED, ts(2014, 1, 2), "ACQ", ex="XNYS"), ann,
+                                    ev(a, ListingEventType.MERGER_COMPLETED, ts(2019, 8, 1), "TGT",
+                                       counterparty_security_id=b.security_id),
+                                    ev(a, ListingEventType.DELISTED, ts(2019, 8, 1), "TGT")])
+    assert u.book.state_as_of(a.security_id, ts(2019, 1, 2)).pending_merger_with is None
+    assert u.book.state_as_of(a.security_id, ts(2019, 6, 3)).pending_merger_with == b.security_id
+    assert a.security_id in {m[0] for m in members(u.snapshot(ts(2019, 7, 1)))}
+    assert a.security_id not in {m[0] for m in members(u.snapshot(ts(2019, 8, 2)))}
+    assert any("available_to_researcher_utc=2026-12-09" in x for x in ann.limitations)
+    assert u.category_counts()["acquired_or_merged_2016_2019"]["observed_in_loaded_evidence"] == 1
+
+
+def test_event_timing_distinguishes_the_four_times():
+    with pytest.raises(RequestValidationError):     # an announcement is itself a publication
+        EventTiming(effective_utc=ts(2018, 1, 2), published_utc=ts(2018, 1, 2), announced_utc=ts(2018, 2, 1))
+    with pytest.raises(RequestValidationError):     # the researcher cannot learn it before publication
+        EventTiming(effective_utc=ts(2018, 1, 2), published_utc=ts(2018, 3, 1),
+                    available_to_researcher_utc=ts(2018, 2, 1))
+    t = EventTiming(effective_utc=ts(2018, 1, 2), published_utc=ts(2018, 3, 1))   # late publication is legal
+    assert t.published_utc > t.effective_utc
+
+
+def test_unknown_effective_dates_fail_closed():
+    a = sec("0000000007")
+    with pytest.raises(RequestValidationError):
+        EventTiming(effective_utc=None, published_utc=ts(2018, 1, 2))
+    with pytest.raises(RequestValidationError):
+        EventTiming(effective_utc=datetime(2018, 1, 2), published_utc=ts(2018, 1, 2))   # naive
+    u = HistoricalUniverse([a], [])          # known to exist, no dated listing event
+    s = u.snapshot(ts(2017, 6, 1))
+    assert s["members"] == [] and [r["security_id"] for r in s["unresolved"]] == [a.security_id]
+
+
+def test_ticker_change_keeps_one_security():
+    a = sec("0000000008")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2012, 5, 18), "OLD"),
+                                 ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 2, 27), "NEW", previous_symbol="OLD")])
+    assert members(u.snapshot(ts(2017, 1, 3))) == [(a.security_id, "OLD", "XNAS")]
+    assert members(u.snapshot(ts(2019, 1, 3))) == [(a.security_id, "NEW", "XNAS")]
+    ids = u.symbol_identities(mapping_version="m1")
+    assert {i.security_id for i in ids} == {a.security_id} and [i.symbol for i in ids] == ["NEW", "OLD"]
+    assert u.category_counts()["symbol_changes_2016_2019"]["observed_in_loaded_evidence"] == 1
+
+
+def test_exchange_transfer_updates_membership():
+    a, b = sec("0000000009", venue="XNYS"), sec("0000000010", venue="XNYS")
+    u = HistoricalUniverse([a, b], [
+        ev(a, ListingEventType.LISTED, ts(2005, 1, 3), "PEPX", ex="XNYS"),
+        ev(a, ListingEventType.EXCHANGE_CHANGE, ts(2017, 12, 20), "PEPX", ex="XNAS", previous_exchange_mic="XNYS"),
+        ev(b, ListingEventType.LISTED, ts(2005, 1, 3), "MOVE", ex="XNYS"),
+        ev(b, ListingEventType.EXCHANGE_CHANGE, ts(2018, 4, 2), "MOVE", ex="ARCX", previous_exchange_mic="XNYS")])
+    s17 = u.snapshot(ts(2017, 6, 1))
+    assert sorted(m[2] for m in members(s17)) == ["XNYS", "XNYS"]
+    s19 = u.snapshot(ts(2019, 6, 3))
+    assert members(s19) == [(a.security_id, "PEPX", "XNAS")]
+    assert [r["security_id"] for r in s19["excluded"]] == [b.security_id]       # moved off NASDAQ/NYSE
+    assert u.category_counts()["exchange_transfers_2016_2019"]["observed_in_loaded_evidence"] == 2
+
+
+def test_relisting_gap_is_not_membership():
+    a = sec("0000000011")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2014, 1, 2), "RELI"),
+                                 ev(a, ListingEventType.DELISTED, ts(2016, 8, 1), "RELI"),
+                                 ev(a, ListingEventType.LISTED, ts(2018, 3, 1), "RELI", ex="XNYS")])
+    assert members(u.snapshot(ts(2016, 7, 1))) == [(a.security_id, "RELI", "XNAS")]
+    assert u.snapshot(ts(2017, 5, 1))["members"] == []
+    assert members(u.snapshot(ts(2018, 3, 2))) == [(a.security_id, "RELI", "XNYS")]
+    ids = u.symbol_identities(mapping_version="m1")
+    assert [(i.valid_from_utc, i.valid_to_utc) for i in ids] == [
+        (hu.TARGET_START_UTC, ts(2016, 8, 1)), (ts(2018, 3, 1), hu.TARGET_END_EXCLUSIVE_UTC)]
+
+
+def test_annual_snapshots_cover_every_target_year_and_are_deterministic():
+    secs = [sec(f"00000001{i:02d}") for i in range(6)]
+    evs = [ev(s, ListingEventType.LISTED, ts(2015 + i, 3, 1), f"S{i}") for i, s in enumerate(secs)]
+    u = HistoricalUniverse(secs, evs)
+    snaps = u.annual_snapshots()
+    assert sorted(snaps) == [f"{y}-{p}" for y in range(2016, 2020) for p in ("end", "start")]
+    assert [len(snaps[f"{y}-end"]["members"]) for y in range(2016, 2020)] == [2, 3, 4, 5]
+    assert len(snaps["2016-start"]["members"]) == 1
+    rnd = random.Random(3)
+    s2, e2 = secs[:], evs[:]
+    rnd.shuffle(s2), rnd.shuffle(e2)
+    u2 = HistoricalUniverse(s2, e2)
+    for k, snap in snaps.items():
+        assert u2.annual_snapshots()[k]["snapshot_sha256"] == snap["snapshot_sha256"]
+        ids = [m["security_id"] for m in snap["members"]]
+        assert ids == sorted(ids)
+    counts = u.category_counts()
+    assert [counts[f"first_listed_{y}"]["observed_in_loaded_evidence"] for y in range(2016, 2020)] == [1, 1, 1, 1]
+    assert counts["active_on_2016_01_01"]["observed_in_loaded_evidence"] == 1
+    assert set(counts) == set(hu.CATEGORY_KEYS)
+
+
+# ------------------------------------------------------------------------------------------------- identity
+def test_stable_ids_never_come_from_tickers():
+    a1 = hu.stable_security_id(cik="0000320193", instrument_class=InstrumentClass.COMMON_STOCK)
+    assert a1 == hu.stable_security_id(cik="0000320193", instrument_class=InstrumentClass.COMMON_STOCK)
+    assert a1 != hu.stable_security_id(cik="0000320193", instrument_class=InstrumentClass.ADR)
+    assert a1 != hu.stable_security_id(cik="0000320193", instrument_class=InstrumentClass.COMMON_STOCK,
+                                       share_class="B")
+    assert hu.stable_security_id(instrument_class=InstrumentClass.COMMON_STOCK) is None
+    assert hu.stable_security_id(cik="1", instrument_class=InstrumentClass.ETF) is None
+    with pytest.raises(RequestValidationError):
+        sec("0000000012", security_id="AAPL")
+    with pytest.raises(RequestValidationError):
+        sec("0000000012", security_id="UNRESOLVED#syn:x", vstate=CoverageState.VERIFIED)
+
+
+def test_duplicate_security_detection():
+    a = sec("0000000013")
+    with pytest.raises(DuplicateSecurityError):
+        HistoricalUniverse([a, a], [])
+    twin = replace(a, security_id="UNRESOLVED#syn:twin", verification_state=CoverageState.PARTIAL)
+    with pytest.raises(DuplicateSecurityError):
+        HistoricalUniverse([a, twin], [])
+    other_class = replace(a, security_id="UNRESOLVED#syn:b", share_class="B", verification_state=CoverageState.PARTIAL)
+    HistoricalUniverse([a, other_class], [])
+
+
+def test_ambiguous_mapping_rejected_but_disjoint_ticker_reuse_allowed():
+    a, b = sec("0000000014"), sec("0000000015")
+    with pytest.raises(AmbiguousMappingError):
+        HistoricalUniverse([a, b], [ev(a, ListingEventType.LISTED, ts(2016, 3, 1), "DUP"),
+                                    ev(b, ListingEventType.LISTED, ts(2017, 3, 1), "DUP")])
+    u = HistoricalUniverse([a, b], [ev(a, ListingEventType.LISTED, ts(2014, 3, 3), "DOWX"),
+                                    ev(a, ListingEventType.DELISTED, ts(2017, 9, 1), "DOWX"),
+                                    ev(b, ListingEventType.LISTED, ts(2019, 4, 2), "DOWX")])
+    assert members(u.snapshot(ts(2017, 1, 3))) == [(a.security_id, "DOWX", "XNAS")]
+    assert members(u.snapshot(ts(2019, 4, 3))) == [(b.security_id, "DOWX", "XNAS")]
+    res = StaticIdentityResolver(u.symbol_identities(mapping_version="m1"))
+    assert res.resolve("DOWX", ts(2017, 1, 3), ts(2017, 1, 4)).security_id == a.security_id
+    assert res.resolve("DOWX", ts(2019, 5, 1), ts(2019, 5, 2)).security_id == b.security_id
+
+
+# ---------------------------------------------------------------------------- classification & unknown coverage
+def test_classification_unknown_is_neither_included_nor_silently_excluded():
+    good = sec("0000000016")
+    unk = sec("0000000017", cls=InstrumentClass.UNKNOWN, cstate=CoverageState.UNKNOWN)
+    etf = sec("0000000018", cls=InstrumentClass.ETF)
+    soft = sec("0000000019", cstate=CoverageState.PARTIAL)        # common per a non-verified source
+    novenue = sec("0000000020", venue=None)
+    adr = sec("0000000021", cls=InstrumentClass.ADR, venue="XNYS")
+    allx = [good, unk, etf, soft, novenue, adr]
+    evs = [ev(s, ListingEventType.LISTED, ts(2015, 1, 5), f"T{i}", ex="XNYS" if s is adr else "XNAS")
+           for i, s in enumerate(allx)]
+    u = HistoricalUniverse(allx, evs)
+    s = u.snapshot(ts(2017, 1, 3))
+    assert {m[0] for m in members(s)} == {good.security_id, adr.security_id}
+    assert {r["security_id"] for r in s["excluded"]} == {etf.security_id}
+    assert {r["security_id"] for r in s["unresolved"]} == {unk.security_id, soft.security_id, novenue.security_id}
+    assert [x.eligibility for x in allx] == [Eligibility.ELIGIBLE, Eligibility.UNRESOLVED, Eligibility.EXCLUDED,
+                                             Eligibility.UNRESOLVED, Eligibility.UNRESOLVED, Eligibility.ELIGIBLE]
+    c = u.category_counts()
+    assert c["adrs_active_2016_2019"]["observed_in_loaded_evidence"] == 1
+    assert c["unresolved_exchange_membership"]["observed_in_loaded_evidence"] == 3
+
+
+def test_unknown_coverage_never_becomes_complete():
+    a = sec("0000000022")
+    cov = [ListingCoverage("fake", ("XNAS", "XNYS"), date(2010, 1, 1), date(2020, 12, 31),
+                           CoverageStatus.COMPLETE_VERIFIED, "caller-asserted")]
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2015, 1, 5), "AAA")], coverage=cov)
+    s = u.snapshot(ts(2017, 1, 3))
+    assert s["membership_completeness"] == "UNKNOWN" and s["survivorship_bias_free"] is False
+    assert all(v["exchange_wide"] == "UNKNOWN" for v in u.category_counts().values())
+    comp = hu.pit_universe_completeness()
+    assert comp["overall"] == "UNKNOWN" and all(v["sources"] == [] for k, v in comp.items() if k != "overall")
+    # the gate is real: a hypothetical fully verified source would flip it (and only for its years)
+    fully = SourceCapability("hypo", "hypothetical", "PRIMARY", False, "2016-2019", (2016, 2017, 2018, 2019),
+                             ("XNAS", "XNYS"), "COMMON/ADR", *(["VERIFIED"] * 7), "NONE", ())
+    assert hu.pit_universe_completeness((fully,))["overall"] == "VERIFIED"
+    assert hu.pit_universe_completeness((replace(fully, verified_years=(2016,)),))["overall"] == "UNKNOWN"
+    assert hu.pit_universe_completeness((replace(fully, data_rights=CoverageState.BLOCKED,
+                                                 limitations=("x",)),))["overall"] == "UNKNOWN"
+    # with a production listing source registered, the book's coverage (not the matrix) drives snapshot completeness
+    reg = ({"source_id": "fake2", "status": "PRODUCTION_READY", "coverage": "COMPLETE"},)
+    cov2 = [replace(cov[0], source_id="fake2")]
+    u2 = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2015, 1, 5), "AAA")], coverage=cov2,
+                            source_registry=reg)
+    assert u2.snapshot(ts(2017, 1, 3))["membership_completeness"] == "VERIFIED"
+
+
+def test_no_current_list_as_history_fallback():
+    with pytest.raises(CurrentListAsHistoryError):
+        DiscoveredSecurity("UNRESOLVED#nasdaq:AAA", InstrumentClass.COMMON_STOCK, CoverageState.PARTIAL, "XNAS",
+                           "nasdaq_symbol_directory", "2026-12-09", None, CoverageState.PARTIAL,
+                           first_listing_date=date(2016, 1, 4))
+    a = sec("0000000023")
+    t = EventTiming(effective_utc=ts(2016, 1, 4), published_utc=ts(2016, 1, 4))
+    for src in sorted(hu.SNAPSHOT_ONLY_SOURCE_IDS):
+        with pytest.raises(CurrentListAsHistoryError):
+            listing_event(a, ListingEventType.LISTED, t, symbol="AAA", exchange_mic="XNAS", source_id=src,
+                          source_record_id="r", verification_status=V)
+    raw = ListingHistoryEvent(a.security_id, ListingEventType.LISTED, ts(2016, 1, 4), ts(2016, 1, 4), "AAA", "XNAS",
+                              "alpaca_assets", "r", V)
+    with pytest.raises(CurrentListAsHistoryError):
+        HistoricalUniverse([a], [raw])
+    with pytest.raises(RequestValidationError):
+        SourceCapability("snap", "x", "PRIMARY", True, "now", (), ("XNAS",), "x", "UNKNOWN", "PARTIAL", "UNKNOWN",
+                         "UNKNOWN", "UNKNOWN", "UNKNOWN", "UNKNOWN", "NONE", ("current",))
+    assert {"nasdaq_symbol_directory", "alpaca_assets", "sec_company_tickers_exchange"} <= hu.SNAPSHOT_ONLY_SOURCE_IDS
+
+
+def test_source_matrix_provenance_and_honesty():
+    ids = [s.source_id for s in hu.SOURCE_CAPABILITY_MATRIX]
+    assert len(ids) == len(set(ids))
+    for s in hu.SOURCE_CAPABILITY_MATRIX:
+        assert s.limitations, s.source_id
+        assert not any(s.establishes_exchange_membership(x, y) for x in hu.TARGET_EXCHANGES for y in hu.TARGET_YEARS)
+        d = s.to_dict()
+        assert set(d) >= {"delisted_support", "pit_listing_history", "symbol_mappings", "effective_dates",
+                          "publication_dates", "provenance", "data_rights", "historical_coverage"}
+    by = {s.source_id: s for s in hu.SOURCE_CAPABILITY_MATRIX}
+    assert by["sec_edgar_submissions"].pit_listing_history is CoverageState.PARTIAL
+    assert by["nasdaq_daily_list"].data_rights is CoverageState.BLOCKED
+    with pytest.raises(RequestValidationError):     # unverified claims without stated limitations
+        SourceCapability("x", "x", "PRIMARY", False, "?", (), ("XNAS",), "x", "PARTIAL", "PARTIAL", "PARTIAL",
+                         "PARTIAL", "PARTIAL", "PARTIAL", "PARTIAL", "NONE", ())
+    with pytest.raises(RequestValidationError):
+        DiscoveredSecurity("UNRESOLVED#x:1", InstrumentClass.COMMON_STOCK, "VERIFIED", "XNAS", "", "v1", None,
+                           "PARTIAL")
+
+
+def test_state_vocabulary_never_defaults_optimistically():
+    assert hu.as_state(None) is CoverageState.UNKNOWN
+    with pytest.raises(RequestValidationError):
+        hu.as_state("OK")
+    assert hu.combine_states([]) is CoverageState.UNKNOWN
+    assert hu.combine_states(["VERIFIED", "PARTIAL"]) is CoverageState.PARTIAL
+    assert hu.combine_states(["VERIFIED", "UNKNOWN", "PARTIAL"]) is CoverageState.UNKNOWN
+    assert hu.combine_states(["NOT_SUPPORTED", "UNKNOWN"]) is CoverageState.NOT_SUPPORTED
+    assert hu.combine_states(["VERIFIED", "BLOCKED", "NOT_SUPPORTED"]) is CoverageState.BLOCKED
+
+
+# ------------------------------------------------------------------------------------------ coverage inventory
+def test_inventory_separates_existence_capability_entitlement_and_bars():
+    base = dict(security_id="US:SEC#" + "a" * 24, historical_symbols=("OLD", "NEW"), listing_exchanges=("XNAS",),
+                listing_interval=("2012-05-18", None), instrument_type="COMMON_STOCK",
+                requested_start_utc=hu.TARGET_START_UTC, requested_end_utc=hu.TARGET_END_EXCLUSIVE_UTC,
+                provider="alpaca", feed="sip", timeframes=("5m",))
+    r = CoverageInventoryRow(**base)
+    assert r.overall_readiness is CoverageState.UNKNOWN and r.feed_scope == "CONSOLIDATED_SIP"
+    assert all(v == "UNKNOWN" for k, v in r.to_dict().items() if k in CoverageInventoryRow._STATE_FIELDS)
+    r2 = CoverageInventoryRow(**base, existence="VERIFIED", published_source_coverage="VERIFIED", data_rights="BLOCKED")
+    assert r2.overall_readiness is CoverageState.BLOCKED and r2.actual_bar_availability is CoverageState.UNKNOWN
+    with pytest.raises(RequestValidationError):
+        CoverageInventoryRow(**base, existence="VERIFIED", actual_bar_availability="VERIFIED",
+                             published_source_coverage="VERIFIED")
+    with pytest.raises(RequestValidationError):
+        CoverageInventoryRow(**base, actual_bar_availability="VERIFIED", account_entitlement="VERIFIED",
+                             data_rights="VERIFIED")
+    assert CoverageInventoryRow(**dict(base, feed="iex")).feed_scope == "SINGLE_VENUE_IEX"
+    for bad in (dict(feed=""), dict(feed="otc"), dict(timeframes=("1h",)), dict(timeframes=())):
+        with pytest.raises(RequestValidationError):
+            CoverageInventoryRow(**dict(base, **bad))
+    full = CoverageInventoryRow(**base, **{f: "VERIFIED" for f in CoverageInventoryRow._STATE_FIELDS})
+    assert full.overall_readiness is CoverageState.VERIFIED
+
+
+# -------------------------------------------------------------------------------------------------- pilot spec
+def _authorised(**kw):
+    d = dict(stage=PilotStage.D_BOUNDED_PILOT, symbols=("BBB", "AAA"), o2_storage_confirmation_ref="O2-ref",
+             a1_entitlement_ref="A1-2026-12-10", owner_authorization_ref="OWNER-AUTH-2026-12-10-p1",
+             storage_root="E:/x", account_rpm_allocation=100)
+    d.update(kw)
+    return HistoricalPilotSpec(**d)
+
+
+def test_pilot_spec_is_dormant_and_fail_closed():
+    p = HistoricalPilotSpec(PilotStage.D_BOUNDED_PILOT, ("AAA",))
+    assert (p.timeframe, p.feed, p.adjustment, p.feed_scope) == ("5m", "sip", "raw", "CONSOLIDATED_SIP")
+    bl = " | ".join(p.blockers())
+    for k in ("O-2", "A1", "owner_authorization_ref", "storage root", "RPM", "Stage A"):
+        assert k in bl, k
+    with pytest.raises(PilotNotAuthorizedError):
+        p.assert_authorized()
+    with pytest.raises(PilotNotAuthorizedError):
+        p.bars_requests()
+    assert "O-1" in " ".join(HistoricalPilotSpec(PilotStage.A_METADATA_DISCOVERY, ()).blockers())
+    assert "Stage D" in " ".join(_authorised(stage=PilotStage.E_FULL_BACKFILL).blockers())
+    assert "owner_authorization_ref" in " ".join(_authorised(owner_authorization_ref="yes please").blockers())
+    for bad in (dict(adjustment="split"), dict(timeframe="1h"), dict(feed="best"), dict(start_date=date(2015, 6, 1)),
+                dict(end_date=date(2020, 1, 1)), dict(start_date=date(2019, 1, 2), end_date=date(2018, 1, 2))):
+        with pytest.raises((RequestValidationError,)):
+            _authorised(**bad)
+    with pytest.raises(RequestValidationError):
+        HistoricalPilotSpec(PilotStage.D_BOUNDED_PILOT, ())
+
+
+def test_pilot_requests_fit_the_window_and_downloader_policy(monkeypatch):
+    p = _authorised()
+    # even fully referenced, Stage A (universe discovery) is still incomplete -> blocked
+    assert any("Stage A" in b for b in p.blockers())
+    monkeypatch.setattr(HistoricalPilotSpec, "blockers", lambda self: [])
+    reqs = p.bars_requests()
+    assert len(reqs) == 48 and reqs[0].start_utc == hu.TARGET_START_UTC
+    assert reqs[-1].end_utc == hu.TARGET_END_EXCLUSIVE_UTC
+    assert all(r.symbols == ("AAA", "BBB") and r.feed == "sip" and r.adjustment == "raw" for r in reqs)
+    assert all(reqs[i].end_utc == reqs[i + 1].start_utc for i in range(47))
+    desc = alpaca_basic_descriptor()
+    for r in (reqs[0], reqs[-1]):
+        authorize_bars_request(desc, r, now_utc=datetime(2026, 12, 9, tzinfo=UTC))
+    short = _authorised(start_date=date(2017, 3, 15), end_date=date(2017, 4, 10))
+    rs = short.bars_requests()
+    assert [(r.start_utc.date(), r.end_utc.date()) for r in rs] == [(date(2017, 3, 15), date(2017, 4, 1)),
+                                                                    (date(2017, 4, 1), date(2017, 4, 11))]
+
+
+# ------------------------------------------------------------------------------- downloader compatibility
+def test_symbol_identities_feed_the_writer_resolver_and_a_synthetic_run(tmp_path):
+    from ml_data.ingestion.run import IngestionRun
+    from ml_data.ingestion.store import IngestionStore
+    from ml_data.tests.ingestion import _fx
+
+    a = sec("0000000024")
+    u = HistoricalUniverse([a], [ev(a, ListingEventType.LISTED, ts(2012, 5, 18), "OLDS"),
+                                 ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 2, 27), "NEWS",
+                                    previous_symbol="OLDS")])
+    res = StaticIdentityResolver(u.symbol_identities(mapping_version="hu-m1"))
+    assert res.resolve("OLDS", ts(2017, 3, 6), ts(2017, 3, 8)).security_id == a.security_id
+    assert res.resolve("NEWS", ts(2019, 3, 6), ts(2019, 3, 8)).security_id == a.security_id
+    assert res.resolve("OLDS", ts(2018, 2, 20), ts(2018, 3, 5)) is None     # spans the rename: unresolved
+    assert res.resolve("OLDS", ts(2020, 3, 2), ts(2020, 3, 3)) is None      # outside the window: unresolved
+
+    reg, clock = _fx.registry()
+    run = IngestionRun(str(tmp_path), run_id="hu1", provider=_fx.provider(reg), registry=reg, identities=res,
+                       calendar_id="XNYS", code_version="test", now_fn=lambda: _fx.NOW, sleeper=clock.sleep)
+    req = _fx.request(symbols=("OLDS",), start=datetime(2017, 3, 7, tzinfo=UTC), end=datetime(2017, 3, 9, tzinfo=UTC))
+    m = run.execute(req, chunk=timedelta(days=1))
+    assert m["status"] == "COMPLETE" and m["store"]["counts"]["bars"] == 2 * 78
+    rows = IngestionStore(str(tmp_path)).query("SELECT DISTINCT security_id, mapping_version FROM bars")
+    assert rows == [(a.security_id, "hu-m1")]
+
+
+# ------------------------------------------------------------------------------------- 93 baseline comparison
+def _bev(**kw):
+    d = dict(ticker="AAA", cik="0000000001", master_listing_effective=date(2019, 12, 31), boundary_symbol="AAA",
+             boundary_exchange="XNAS", master_lifecycle="ACTIVE", submissions_available=True, pages_complete=True,
+             earliest_filing="1994-01-05", filings=(), former_names=(), current_name="AAA CORP")
+    d.update(kw)
+    return BaselineEvidence(**d)
+
+
+def test_baseline_classification_rules():
+    assert classify_baseline(_bev(master_listing_effective=date(2020, 9, 16)))["presence"] == "NOT_YET_LISTED"
+    plain = classify_baseline(_bev())
+    assert plain["presence"] == "FILER_CONTINUOUS_LISTING_UNVERIFIED" and plain["presence_state"] == "PARTIAL"
+    ipo = classify_baseline(_bev(earliest_filing="2012-02-27",
+                                 filings=(("2019-04-11", "S-1", "", "a"), ("2019-05-13", "424B4", "", "b"))))
+    assert ipo["presence"] == "LISTED_PARTWAY" and "IPO_IN_WINDOW" in ipo["flags"]
+    debt = classify_baseline(_bev(filings=(("2017-11-08", "424B4", "", "c"),)))     # prospectus without S-1
+    assert debt["presence"] == "FILER_CONTINUOUS_LISTING_UNVERIFIED" and debt["flags"] == []
+    succ = classify_baseline(_bev(earliest_filing="2018-02-06",
+                                  filings=(("2018-04-04", "8-K12B", "1.01,3.03", "d"),)))
+    assert succ["presence"] == "IDENTITY_TRANSFORMED_OR_UNLINKED" and succ["identity_state"] == "UNKNOWN"
+    late = classify_baseline(_bev(earliest_filing="2024-02-20"))
+    assert "PREDECESSOR_REQUIRED" in late["flags"] and late["presence_state"] == "UNKNOWN"
+    t301 = classify_baseline(_bev(filings=(("2017-12-08", "8-K", "3.01,7.01,9.01", "e"),
+                                           ("2015-12-08", "8-K", "3.01", "f"))))
+    assert "ITEM_3_01_NOTICE_IN_WINDOW" in t301["flags"] and "2015" not in " ".join(t301["notes"])
+    case_only = classify_baseline(_bev(current_name="Apple Inc.", former_names=(("APPLE INC", "2007-01-10",
+                                                                                 "2019-08-05"),)))
+    assert "NAME_CHANGE_IN_WINDOW" not in case_only["flags"]
+    renamed = classify_baseline(_bev(current_name="Booking Holdings Inc.",
+                                     former_names=(("Priceline Group Inc.", "2014-04-01", "2018-02-16"),)))
+    assert "NAME_CHANGE_IN_WINDOW" in renamed["flags"] and "ticker change UNKNOWN" in " ".join(renamed["notes"])
+    sym = classify_baseline(_bev(ticker="RTX", boundary_symbol="UTX"))
+    assert "DIFFERENT_SYMBOL_AT_2019_12_31" in sym["flags"]
+    none = classify_baseline(_bev(submissions_available=False))
+    assert none["presence"] == "UNKNOWN" and none["presence_state"] == "UNKNOWN"
+
+
+def test_filings_from_submissions_merges_pages_deterministically():
+    main = {"filings": {"recent": {"filingDate": ["2019-01-02", "2018-01-02"], "form": ["8-K", "10-K"],
+                                   "items": ["5.03", ""], "accessionNumber": ["a1", "a2"]}}}
+    page = {"filingDate": ["2016-03-01", "2018-01-02"], "form": ["8-A12B", "10-K"], "items": ["", ""],
+            "accessionNumber": ["a3", "a2"]}
+    rows = filings_from_submissions(main, [page])
+    assert rows == sorted(rows) and len(rows) == 3 and rows[0] == ("2016-03-01", "8-A12B", "", "a3")
+
+
+# ------------------------------------------------------------------------------------------ calendars 2016-2019
+@pytest.mark.parametrize("cal", ["XNYS", "XNAS"])
+def test_verified_calendar_grid_covers_every_target_year(cal):
+    from ml_data.ingestion.quality import expected_grid
+
+    for y in hu.TARGET_YEARS:
+        slots, days, _ = expected_grid(cal, ny_start := hu.ny_midnight_utc(date(y, 1, 1)),
+                                       hu.ny_midnight_utc(date(y + 1, 1, 1)), "5m")
+        assert ny_start <= slots[0] and slots[-1] < hu.ny_midnight_utc(date(y + 1, 1, 1))
+        assert date(y, 12, 25).weekday() >= 5 or days[f"{y}-12-25"] == "CLOSED_HOLIDAY_OR_CLOSURE"
+        assert 250 <= sum(1 for v in days.values() if v in ("REGULAR", "EARLY_CLOSE")) <= 253
+    # DST: 2016-03-11 opens 14:30Z (EST), 2016-03-14 opens 13:30Z (EDT); 2019-11-01 13:30Z, 2019-11-04 14:30Z
+    s, _, _ = expected_grid(cal, ts(2016, 3, 11, 0, 0), ts(2016, 3, 15, 0, 0), "5m")
+    opens = sorted({x for x in s if x.hour in (13, 14) and x.minute == 30 and (x - timedelta(minutes=5)) not in s})
+    assert opens == [ts(2016, 3, 11, 14, 30), ts(2016, 3, 14, 13, 30)]
+    s, _, _ = expected_grid(cal, ts(2019, 11, 1, 0, 0), ts(2019, 11, 5, 0, 0), "5m")
+    assert s[0] == ts(2019, 11, 1, 13, 30) and ts(2019, 11, 4, 14, 30) in s and ts(2019, 11, 4, 13, 30) not in s
+    # early close (day after Thanksgiving 2017, 13:00 NY = 18:00Z): 42 five-minute bars, last starts 17:55Z
+    s, days, _ = expected_grid(cal, ts(2017, 11, 24, 0, 0), ts(2017, 11, 25, 0, 0), "5m")
+    assert days["2017-11-24"] == "EARLY_CLOSE" and len(s) == 42 and s[-1] == ts(2017, 11, 24, 17, 55)
