@@ -42,6 +42,12 @@ jobs:
           cache: pip
           cache-dependency-path: deploy/requirements.txt
       - run: pip install -r deploy/requirements.txt httpx
+      - name: Enable the offline network guard (dependencies are installed; nothing after this may reach the network)
+        run: |
+          echo "PYTHONPATH=${{ github.workspace }}/ci/netguard" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_NETGUARD=1" >> "$GITHUB_ENV"
+          echo "ML_OFFLINE_NETGUARD_LOG=${{ runner.temp }}/offline_netguard.log" >> "$GITHUB_ENV"
+          : > "${{ runner.temp }}/offline_netguard.log"
       - name: Compile every Python file
         run: python -m compileall -q -x '(node_modules|\.next)' .
       - name: API smoke test (local mode, no network)
@@ -110,6 +116,11 @@ jobs:
         run: python tests/test_cost_ok_sides.py
       - name: No daily trade-count limit on any paper account; the other guards still block (offline)
         run: python tests/test_no_daily_trade_cap.py
+      - name: Offline network guard - no unexpected network access
+        if: always()
+        run: |
+          if [ -s "$ML_OFFLINE_NETGUARD_LOG" ]; then cat "$ML_OFFLINE_NETGUARD_LOG"; echo "::error title=offline network guard::unexpected network access (see log above)"; exit 1; fi
+          echo "offline network guard: no violation recorded"
 
   v6:
     # Scanner V6 (research, PAPER ONLY: no broker or order path). Standard library + pytest only; no network.
@@ -124,6 +135,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest "fastapi==0.115.6" httpx
+      - name: Enable the offline network guard (dependencies are installed; nothing after this may reach the network)
+        run: |
+          echo "PYTHONPATH=${{ github.workspace }}/ci/netguard" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_NETGUARD=1" >> "$GITHUB_ENV"
+          echo "ML_OFFLINE_NETGUARD_LOG=${{ runner.temp }}/offline_netguard.log" >> "$GITHUB_ENV"
+          : > "${{ runner.temp }}/offline_netguard.log"
       - name: V6 full suite (pytest)
         run: python -B -m pytest -q -p no:cacheprovider -rs tests/scanner_v6
       - name: V6 paper runtime, backtesting, ledger, data adapters, API, deploy scripts and V4 isolation (offline)
@@ -141,6 +158,11 @@ jobs:
           done
           echo "script mode: $n files, 0 failures"
           test "$n" -ge 17
+      - name: Offline network guard - no unexpected network access
+        if: always()
+        run: |
+          if [ -s "$ML_OFFLINE_NETGUARD_LOG" ]; then cat "$ML_OFFLINE_NETGUARD_LOG"; echo "::error title=offline network guard::unexpected network access (see log above)"; exit 1; fi
+          echo "offline network guard: no violation recorded"
 
   shell:
     name: Shellcheck (deploy scripts)
@@ -164,6 +186,12 @@ jobs:
           cache: pip
           cache-dependency-path: ml_data/requirements.txt
       - run: pip install -r ml_data/requirements.txt
+      - name: Enable the offline network guard (dependencies are installed; nothing after this may reach the network)
+        run: |
+          echo "PYTHONPATH=${{ github.workspace }}/ci/netguard" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_NETGUARD=1" >> "$GITHUB_ENV"
+          echo "ML_OFFLINE_NETGUARD_LOG=${{ runner.temp }}/offline_netguard.log" >> "$GITHUB_ENV"
+          : > "${{ runner.temp }}/offline_netguard.log"
       - name: Core environment has no MLflow (optional extra, see ml_data_mlflow)
         run: python -c "import importlib.util, sys; sys.exit('mlflow must not be installed in the core job' if importlib.util.find_spec('mlflow') else 0)"
       - name: Compile ml_data
@@ -198,6 +226,11 @@ jobs:
                   msg = " ".join((bad.get("message") or "").split())[:400]
                   print("::error title=%s::%s::%s" % (case.get("name"), case.get("classname"), msg))
           EOF
+      - name: Offline network guard - no unexpected network access
+        if: always()
+        run: |
+          if [ -s "$ML_OFFLINE_NETGUARD_LOG" ]; then cat "$ML_OFFLINE_NETGUARD_LOG"; echo "::error title=offline network guard::unexpected network access (see log above)"; exit 1; fi
+          echo "offline network guard: no violation recorded"
 
   ml_data_mlflow:
     name: ML experiment tracking (optional MLflow extra, real local server)
@@ -221,8 +254,19 @@ jobs:
             ml_data/requirements-mlflow.lock.linux-py312.txt
       - name: Install core + MLflow extra (Linux / CPython 3.12 lock)
         run: pip install -r ml_data/requirements.txt -r ml_data/requirements-mlflow.txt -c ml_data/requirements-mlflow.lock.linux-py312.txt
+      - name: Enable the offline network guard (dependencies are installed; nothing after this may reach the network)
+        run: |
+          echo "PYTHONPATH=${{ github.workspace }}/ci/netguard" >> "$GITHUB_ENV"
+          echo "CI_OFFLINE_NETGUARD=1" >> "$GITHUB_ENV"
+          echo "ML_OFFLINE_NETGUARD_LOG=${{ runner.temp }}/offline_netguard.log" >> "$GITHUB_ENV"
+          : > "${{ runner.temp }}/offline_netguard.log"
       - run: python -c "import mlflow; assert mlflow.__version__ == '3.18.0', mlflow.__version__"
       - name: MLflow adapter, lineage, walk-forward integration and real-server tests
         run: python -B -m pytest -q -p no:cacheprovider -rs ml_data/tests/experiments ml_data/tests/test_repo_hygiene.py
       - name: Walk-forward pipeline tests with the extra installed
         run: python -B -m pytest -q -p no:cacheprovider ml_data/tests/models ml_data/tests/research ml_data/tests/pipeline/test_p1f_p1g_p1h_remediation.py
+      - name: Offline network guard - no unexpected network access
+        if: always()
+        run: |
+          if [ -s "$ML_OFFLINE_NETGUARD_LOG" ]; then cat "$ML_OFFLINE_NETGUARD_LOG"; echo "::error title=offline network guard::unexpected network access (see log above)"; exit 1; fi
+          echo "offline network guard: no violation recorded"

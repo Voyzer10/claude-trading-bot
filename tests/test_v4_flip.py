@@ -154,6 +154,7 @@ if __name__ == "__main__":
         P.book_of(led, "NSE")["cash"] = 48000.0
         P.save_json(P.LEDGER, led)
         P.fetch_price = lambda m, t: (995.0, datetime.now(timezone.utc))
+        P.fetch_minutes = lambda m, t, days: []   # offline: no 1-minute candle download (default CI has no network)
         P.session = lambda m, n: "open"
         P.past_flat_by = lambda m, acc, n: False
         s = {"setup": "v4_primary_short", "side": "short", "scanner": "v4", "name": "v4 primary short",

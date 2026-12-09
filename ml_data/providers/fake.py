@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .contracts import (
     CANONICAL_TIMEFRAMES,
@@ -89,8 +89,12 @@ class FakeBarsProvider:
     def __init__(self, *, descriptor: Optional[ProviderDescriptor] = None, seed: int = 7, exchange: str = "XNYS",
                  now_utc: datetime = datetime(2026, 12, 8, tzinfo=UTC), faults: Sequence[ProviderError] = (),
                  missing: Iterable[Tuple[str, datetime]] = (), no_trade: Iterable[Tuple[str, datetime]] = (),
-                 incomplete: bool = False, page_size: Optional[int] = None, max_pages: int = 10_000) -> None:
+                 incomplete: bool = False, page_size: Optional[int] = None, max_pages: int = 10_000,
+                 rate_limiter: Any = None) -> None:
         self._d = descriptor or fake_descriptor()
+        # Optional rate_limit.SharedRateLimiter: when set, every call and every page consumes the shared budget,
+        # exactly as a network adapter must (synthetic requests count like real ones, including failed attempts).
+        self.rate_limiter = rate_limiter
         self.seed, self.exchange, self.now_utc = seed, exchange, now_utc
         self._faults: List[ProviderError] = list(faults)
         self._missing: Set[Tuple[str, datetime]] = set(missing)
@@ -128,10 +132,18 @@ class FakeBarsProvider:
                 d += timedelta(days=1)
         return rows
 
+    def _acquire(self) -> None:
+        if self.rate_limiter is not None:
+            self.rate_limiter.acquire()
+
     def fetch_bars(self, request: BarsRequest) -> BarsResult:
         self.calls += 1
         authorize_bars_request(self._d, request, now_utc=self.now_utc)
+        if self.page_size is None:
+            self._acquire()            # one request
         if self._faults:
+            if self.page_size is not None:
+                self._acquire()        # the failed first-page request still consumed budget
             raise self._faults.pop(0)
         rows = self._all_rows(request)
         pages_fetched = 1
@@ -139,6 +151,7 @@ class FakeBarsProvider:
             size = self.page_size
 
             def page(token: Optional[str]) -> Tuple[Sequence[ProviderBar], Optional[str]]:
+                self._acquire()        # one request per page
                 self.page_requests += 1
                 i = int(token or 0)
                 nxt = i + size

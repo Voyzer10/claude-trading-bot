@@ -1,0 +1,180 @@
+"""Offline network guard for default test runs and CI (Downloader Readiness V2, section 3).
+
+``install()`` patches the following so that any non-loopback destination raises ``OfflineNetworkViolation``:
+
+* ``socket.socket.connect``
+* ``socket.socket.connect_ex``
+* ``socket.socket.sendto``
+* ``socket.getaddrinfo``
+
+Loopback and unix sockets stay allowed (local MLflow server, asyncio self-pipes). ``OfflineNetworkViolation`` is a
+RuntimeError, not an OSError, so ``except OSError`` handlers do not swallow it.
+
+Every violation is also appended to the file named by ``ML_OFFLINE_NETGUARD_LOG`` when that variable is set, and
+kept in ``VIOLATIONS``. The pytest plugin fails the session, and the CI check step fails the job, even when the code
+under test caught the exception.
+
+The guard is standard library only and has no dependency on the rest of ``ml_data``, so CI's ``sitecustomize`` can
+load it in every Python process. It never reads credentials and never opens a connection itself.
+
+``install_lazy()``, used by CI's ``sitecustomize``, does not import ``socket``. It patches the module when something
+first imports it. A process that never touches the network therefore never loads ``socket``, and existing tests that
+assert a module set (``tests/scanner_v6/test_models.py``) still hold.
+"""
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import traceback
+from typing import Any, List
+
+ENV_LOG = "ML_OFFLINE_NETGUARD_LOG"
+ENV_CI = "CI_OFFLINE_NETGUARD"
+ENV_LIVE = "ML_DATA_LIVE_INTEGRATION"
+_LOCAL_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+_BIND_ONLY = frozenset({"", "0.0.0.0", "::"})
+VIOLATIONS: List[str] = []
+_lock = threading.Lock()
+_installed = False
+
+
+class OfflineNetworkViolation(RuntimeError):
+    """A default (offline) run tried to reach the network."""
+
+
+def _is_local_host(host: Any) -> bool:
+    if host is None:
+        return True
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    h = str(host).strip().lower().strip("[]")
+    if h in _LOCAL_NAMES or h in _BIND_ONLY:
+        return True
+    h = h.split("%", 1)[0]
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _record(kind: str, target: Any) -> None:
+    where = "".join(traceback.format_stack(limit=8)[:-2]).strip().splitlines()
+    msg = f"OFFLINE NETWORK VIOLATION: {kind} to {target!r} (pid {os.getpid()}); last frame: {where[-1].strip() if where else '?'}"
+    with _lock:
+        VIOLATIONS.append(msg)
+        path = os.environ.get(ENV_LOG)
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as fh:
+                    fh.write(msg + "\n")
+            except OSError:
+                pass
+    raise OfflineNetworkViolation(msg)
+
+
+def _addr_host(sock: Any, address: Any) -> Any:
+    import socket
+
+    fam = getattr(sock, "family", None)
+    if hasattr(socket, "AF_UNIX") and fam == getattr(socket, "AF_UNIX"):
+        return None
+    if isinstance(address, tuple) and address:
+        return address[0]
+    return address
+
+
+def _patch(socket: Any) -> None:
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+    real_sendto, real_gai = socket.socket.sendto, socket.getaddrinfo
+
+    def connect(self, address):          # type: ignore[no-untyped-def]
+        h = _addr_host(self, address)
+        if not _is_local_host(h):
+            _record("connect", address)
+        return real_connect(self, address)
+
+    def connect_ex(self, address):       # type: ignore[no-untyped-def]
+        h = _addr_host(self, address)
+        if not _is_local_host(h):
+            _record("connect_ex", address)
+        return real_connect_ex(self, address)
+
+    def sendto(self, data, *args):       # type: ignore[no-untyped-def]
+        address = args[-1] if args else None
+        if address is not None and not _is_local_host(_addr_host(self, address)):
+            _record("sendto", address)
+        return real_sendto(self, data, *args)
+
+    def getaddrinfo(host, *args, **kw):  # type: ignore[no-untyped-def]
+        if not _is_local_host(host):
+            _record("getaddrinfo", host)
+        return real_gai(host, *args, **kw)
+
+    socket.socket.connect = connect
+    socket.socket.connect_ex = connect_ex
+    socket.socket.sendto = sendto
+    socket.getaddrinfo = getaddrinfo
+
+
+def _claim() -> bool:
+    global _installed
+    with _lock:
+        if _installed:
+            return False
+        _installed = True
+        return True
+
+
+def install() -> bool:
+    """Install the guard once per process (imports ``socket`` now). Returns False if it was already installed."""
+    if not _claim():
+        return False
+    import socket
+
+    _patch(socket)
+    return True
+
+
+class _SocketImportHook:
+    """Meta-path finder that patches ``socket`` right after its first import, then removes itself."""
+
+    def find_spec(self, name, path=None, target=None):  # type: ignore[no-untyped-def]
+        if name != "socket":
+            return None
+        from importlib.machinery import PathFinder
+
+        spec = PathFinder.find_spec(name, path)
+        if spec is None or spec.loader is None:
+            return None
+        real_exec = spec.loader.exec_module
+
+        def exec_module(module):  # type: ignore[no-untyped-def]
+            real_exec(module)
+            _patch(module)
+            if self in sys.meta_path:
+                sys.meta_path.remove(self)
+        spec.loader.exec_module = exec_module  # type: ignore[method-assign]
+        return spec
+
+
+def install_lazy() -> bool:
+    """Guard ``socket`` from its first import on, without importing it now (CI ``sitecustomize``)."""
+    if not _claim():
+        return False
+    if "socket" in sys.modules:
+        _patch(sys.modules["socket"])
+    else:
+        sys.meta_path.insert(0, _SocketImportHook())
+    return True
+
+
+def installed() -> bool:
+    return _installed
+
+
+def live_integration_allowed() -> bool:
+    """Live tests run only on explicit opt-in, never in the default CI workflow, never because credentials exist."""
+    return os.environ.get(ENV_LIVE, "").strip() == "1" and os.environ.get(ENV_CI, "").strip() != "1"

@@ -22,7 +22,12 @@ T = TypeVar("T")
 
 
 class RateLimiter:
-    """Minimum-interval limiter (requests_per_minute) with injectable clock and sleeper."""
+    """Legacy per-instance minimum-interval limiter (requests_per_minute) with injectable clock and sleeper.
+
+    It is not shared across adapter instances, so no provider adapter may use it as its budget: network adapters
+    use ``rate_limit.SharedRateLimiter`` from the run's ``RateLimiterRegistry`` (enforced by
+    ``rate_limit.require_shared_limiter``). Kept for backward compatibility of its unit test only.
+    """
 
     def __init__(self, policy: RateLimitPolicy, *, clock: Callable[[], float] = time.monotonic,
                  sleeper: Callable[[float], None] = time.sleep) -> None:
@@ -62,8 +67,13 @@ def backoff_delay(policy: RateLimitPolicy, attempt: int) -> float:
 
 
 def call_with_retries(fn: Callable[[], T], policy: RateLimitPolicy, *, sleeper: Callable[[float], None] = time.sleep,
-                      on_retry: Optional[Callable[[int, ProviderError], None]] = None) -> T:
-    """Retry only retryable ProviderErrors (rate limit / transient), deterministic exponential backoff."""
+                      on_retry: Optional[Callable[[int, ProviderError], None]] = None, limiter: Any = None) -> T:
+    """Retry only retryable ProviderErrors (rate limit / transient), deterministic exponential backoff.
+
+    Budget accounting happens at the request site: every attempt and page calls the provider's shared limiter
+    ``acquire()``. When ``limiter`` (a ``rate_limit.SharedRateLimiter``) is given, a RateLimitedError's Retry-After
+    hint blocks the whole scope through ``limiter.penalize`` and the backoff gets the limiter's bounded jitter.
+    """
     attempt = 0
     while True:
         try:
@@ -73,7 +83,11 @@ def call_with_retries(fn: Callable[[], T], policy: RateLimitPolicy, *, sleeper: 
                 raise
             if on_retry:
                 on_retry(attempt, exc)
-            sleeper(backoff_delay(policy, attempt))
+            ra = getattr(exc, "retry_after_s", None)
+            if limiter is not None and ra is not None:
+                limiter.penalize(float(ra))        # scope-wide; the next acquire() waits for it
+            delay = backoff_delay(policy, attempt) + (limiter.jitter() if limiter is not None else 0.0)
+            sleeper(delay)
             attempt += 1
 
 

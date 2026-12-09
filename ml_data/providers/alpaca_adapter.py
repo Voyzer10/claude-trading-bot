@@ -143,6 +143,16 @@ def _map_alpaca_error(exc: Exception) -> Exception:
     return PermanentProviderError(msg)
 
 
+def _require_shared_alpaca_limiter(client: Any) -> Any:
+    """The wrapped client must draw from a shared run budget (section 6): no per-client unbounded replacement."""
+    from .alpaca_rate_limit import SharedAlpacaRateLimiter
+
+    lim = getattr(client, "rate_limiter", None)
+    if not isinstance(lim, SharedAlpacaRateLimiter):
+        raise ProviderPolicyError("Alpaca client must use a SharedAlpacaRateLimiter bound to the run's RateLimiterRegistry")
+    return lim.shared
+
+
 class AlpacaBarsAdapter:
     """HistoricalBarsProvider over an injected AlpacaHistoricalStocks instance."""
 
@@ -156,6 +166,7 @@ class AlpacaBarsAdapter:
         require_free_provider(self._d)
         if getattr(historical, "checkpoint_dir", None):
             require_persistent_storage(self._d, purpose="alpaca raw-page checkpoints")
+        self.rate_limiter = _require_shared_alpaca_limiter(historical.client)
         self._h = historical
         self._now = now_fn
 
@@ -210,6 +221,7 @@ class AlpacaSecurityMetadataAdapter:
             raise ProviderPolicyError("an injected AlpacaDataClient instance is required (no implicit client/credentials)")
         self._d = descriptor or alpaca_basic_descriptor()
         require_free_provider(self._d)
+        self.rate_limiter = _require_shared_alpaca_limiter(client)
         self._c, self._now = client, now_fn
 
     @property

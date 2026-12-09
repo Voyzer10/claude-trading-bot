@@ -3,6 +3,18 @@
 Checkpoints hold only request fingerprints, chunk status, counts and content hashes (never prices), so they do not
 persist provider market data. Where fetched bars go is the caller's ``sink``; a persistent sink must call
 ``policy.require_persistent_storage`` itself. File-backed checkpoints reuse ``storage.checkpoints``.
+
+Durable mode (Downloader Readiness V2): pass ``durable_sink`` (``DurableSink``: ``commit`` / ``committed``) instead
+of ``sink``. Delivery is at-least-once into an idempotent sink:
+
+* the chunk ID is the request fingerprint, which is deterministic;
+* the checkpoint is saved COMPLETE only after ``commit`` returned a durable, clean acknowledgement;
+* on restart, a chunk whose checkpoint is missing but whose ledger entry exists is repaired from the ledger without a
+  network request (REPAIRED_FROM_LEDGER);
+* a COMPLETE checkpoint without a ledger entry is not trusted: the chunk is fetched again;
+* conflicts and DQ failures stop the run (fail closed).
+
+Network providers must expose a ``rate_limiter`` owned by the run's ``RateLimiterRegistry``.
 """
 from __future__ import annotations
 
@@ -10,7 +22,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
-from .contracts import BarsRequest, BarsResult, HistoricalBarsProvider, PaginationIncompleteError, ProviderError, canonical_sha256
+from .contracts import (BarsRequest, BarsResult, HistoricalBarsProvider, PaginationIncompleteError, ProviderError,
+                        ProviderPolicyError, canonical_sha256)
 from .policy import authorize_bars_request
 from .transport import call_with_retries, plan_time_chunks
 
@@ -19,6 +32,12 @@ UTC = timezone.utc
 
 def request_fingerprint(provider_id: str, adapter_version: str, request: BarsRequest) -> str:
     return canonical_sha256({"provider_id": provider_id, "adapter_version": adapter_version, "request": request.to_dict()})
+
+
+class DurableSink(Protocol):
+    def commit(self, chunk_id: str, result: BarsResult) -> Any: ...
+
+    def committed(self, chunk_id: str) -> Optional[Any]: ...
 
 
 class CheckpointBackend(Protocol):
@@ -46,7 +65,7 @@ class ChunkReport:
     start_utc: str
     end_utc: str
     fingerprint: str
-    status: str            # COMPLETE | SKIPPED_ALREADY_COMPLETE | FAILED
+    status: str            # COMPLETE | SKIPPED_ALREADY_COMPLETE | REPAIRED_FROM_LEDGER | FAILED | FAILED_DQ | CONFLICT
     bars: int
     content_sha256: Optional[str]
     error_category: Optional[str] = None
@@ -55,31 +74,63 @@ class ChunkReport:
 
 class ResumableBarsFetcher:
     def __init__(self, provider: HistoricalBarsProvider, checkpoints: CheckpointBackend, *,
-                 now_fn: Callable[[], datetime], sleeper: Callable[[float], None]) -> None:
-        self.provider, self.checkpoints, self.now_fn, self.sleeper = provider, checkpoints, now_fn, sleeper
+                 now_fn: Callable[[], datetime], sleeper: Callable[[float], None], limiter_registry: Any = None) -> None:
+        from .rate_limit import require_shared_limiter
 
-    def run(self, request: BarsRequest, *, chunk: timedelta, sink: Callable[[BarsResult], None],
-            stop_on_error: bool = True) -> List[ChunkReport]:
+        self.provider, self.checkpoints, self.now_fn, self.sleeper = provider, checkpoints, now_fn, sleeper
+        self.limiter = require_shared_limiter(provider, limiter_registry,
+                                              network_required=provider.descriptor.network_required)
+
+    def run(self, request: BarsRequest, *, chunk: timedelta, sink: Optional[Callable[[BarsResult], None]] = None,
+            stop_on_error: bool = True, durable_sink: Optional[DurableSink] = None,
+            on_event: Optional[Callable[[str, str], None]] = None) -> List[ChunkReport]:
+        if (sink is None) == (durable_sink is None):
+            raise ProviderPolicyError("give exactly one of sink / durable_sink")
         d = self.provider.descriptor
         authorize_bars_request(d, request, now_utc=self.now_fn())  # whole range first: fail before any chunk
+        ev = on_event or (lambda name, fp: None)
         out: List[ChunkReport] = []
         for s, e in plan_time_chunks(request.start_utc, request.end_utc, chunk):
             sub = replace(request, start_utc=s, end_utc=e)
             fp = request_fingerprint(d.provider_id, d.adapter_version, sub)
             key = {"fingerprint": fp}
             prev = self.checkpoints.load(key)
+            ledger = durable_sink.committed(fp) if durable_sink is not None else None
             if prev and prev["state"].get("status") == "COMPLETE":
                 st = prev["state"]
-                out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "SKIPPED_ALREADY_COMPLETE", st["bars"], st["content_sha256"]))
+                if durable_sink is None or ledger is not None:
+                    out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "SKIPPED_ALREADY_COMPLETE", st["bars"], st["content_sha256"]))
+                    continue
+                ev("checkpoint_without_ledger", fp)     # not trusted: fetch again (at-least-once)
+            elif ledger is not None and ledger.outcome in ("COMMITTED", "IDENTICAL_REDELIVERY"):
+                # acknowledged before a crash, checkpoint lost: repair from the durable ledger without a request
+                n = ledger.inserted + ledger.identical
+                self.checkpoints.save(key, {"status": "COMPLETE", "bars": n, "content_sha256": ledger.content_sha256,
+                                            "repaired_from_ledger": True})
+                out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "REPAIRED_FROM_LEDGER", n, ledger.content_sha256))
                 continue
             try:
-                res = call_with_retries(lambda: self.provider.fetch_bars(sub), d.rate_limit, sleeper=self.sleeper)
+                res = call_with_retries(lambda: self.provider.fetch_bars(sub), d.rate_limit, sleeper=self.sleeper,
+                                        limiter=self.limiter)
                 if not res.pagination_complete:
                     raise PaginationIncompleteError("provider returned an incomplete result")
-                sink(res)
                 n = sum(len(v) for v in res.bars_by_symbol.values())
                 h = res.content_sha256()
+                if durable_sink is None:
+                    sink(res)  # type: ignore[misc]
+                else:
+                    ack = durable_sink.commit(fp, res)
+                    ev("acked", fp)
+                    if not (ack.durable and ack.clean):
+                        status = "FAILED_DQ" if not ack.durable else "CONFLICT"
+                        self.checkpoints.save(key, {"status": status, "bars": 0, "content_sha256": h,
+                                                    "ack_outcome": ack.outcome, "dq_report_sha256": ack.dq_report_sha256})
+                        out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, status, n, h, status, ack.outcome))
+                        if stop_on_error:
+                            break
+                        continue
                 self.checkpoints.save(key, {"status": "COMPLETE", "bars": n, "content_sha256": h})
+                ev("checkpointed", fp)
                 out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "COMPLETE", n, h))
             except ProviderError as exc:
                 self.checkpoints.save(key, {"status": "FAILED", "bars": 0, "content_sha256": None, "error_category": exc.category.value})

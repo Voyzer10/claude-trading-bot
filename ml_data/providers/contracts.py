@@ -105,6 +105,10 @@ class RateLimitedError(ProviderError):
     category = ErrorCategory.RATE_LIMITED
     retryable = True
 
+    def __init__(self, *args: Any, retry_after_s: Optional[float] = None) -> None:
+        super().__init__(*args)
+        self.retry_after_s = retry_after_s     # provider Retry-After / reset hint (seconds), if any
+
 
 class TransientProviderError(ProviderError):
     category = ErrorCategory.TRANSIENT

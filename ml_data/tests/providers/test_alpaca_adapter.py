@@ -64,8 +64,21 @@ class BarsTransport:
             "next_page_token": "b2"}, HDR)
 
 
-def _hist(transport, **kw):
-    client = AlpacaDataClient(credential=TEST_CRED, transport=transport, sleeper=lambda s: None, max_retries=0)
+def _shared_limiter():
+    from ml_data.providers.alpaca_rate_limit import SharedAlpacaRateLimiter, alpaca_basic_budget
+    from ml_data.providers.rate_limit import RateLimiterRegistry
+
+    clock = {"t": 0.0}
+
+    def sleep(s):
+        clock["t"] += s
+    reg = RateLimiterRegistry(clock=lambda: clock["t"], sleeper=sleep)
+    return SharedAlpacaRateLimiter(reg.limiter(alpaca_basic_budget()), wall_clock=lambda: 1_700_000_000.0 + clock["t"])
+
+
+def _hist(transport, *, rate_limiter=None, **kw):
+    client = AlpacaDataClient(credential=TEST_CRED, transport=transport, sleeper=lambda s: None, max_retries=0,
+                              rate_limiter=rate_limiter or _shared_limiter())
     return AlpacaHistoricalStocks(client=client, calendar=build_verified_us_equity_calendar(), **kw)
 
 
@@ -166,7 +179,8 @@ def test_error_mapping():
 
 
 def test_security_metadata_in_memory():
-    client = AlpacaDataClient(credential=TEST_CRED, transport=FakeAlpacaTransport(), sleeper=lambda s: None)
+    client = AlpacaDataClient(credential=TEST_CRED, transport=FakeAlpacaTransport(), sleeper=lambda s: None,
+                              rate_limiter=_shared_limiter())
     m = AlpacaSecurityMetadataAdapter(client, now_fn=lambda: datetime(2025, 6, 2, tzinfo=UTC))
     assert isinstance(m, SecurityMetadataProvider)
     recs = m.list_securities()
@@ -186,3 +200,22 @@ def test_adapter_module_is_not_imported_by_package_init():
             "print(bad); sys.exit(1 if bad else 0)")
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_adapters_refuse_a_client_without_the_shared_budget():
+    from ml_data.us.config import AlpacaRateLimiter
+
+    plain = AlpacaDataClient(credential=TEST_CRED, transport=BarsTransport(), sleeper=lambda s: None,
+                             rate_limiter=AlpacaRateLimiter())
+    with pytest.raises(ProviderPolicyError):
+        AlpacaBarsAdapter(AlpacaHistoricalStocks(client=plain, calendar=build_verified_us_equity_calendar()))
+    with pytest.raises(ProviderPolicyError):
+        AlpacaSecurityMetadataAdapter(plain)
+
+
+def test_every_alpaca_page_draws_from_the_shared_budget():
+    lim = _shared_limiter()
+    a = AlpacaBarsAdapter(_hist(BarsTransport(), rate_limiter=lim), now_fn=lambda: NOW)
+    a.fetch_bars(_req())
+    assert lim.shared.granted == 2          # two pages -> two grants from the shared scope
+    assert a.rate_limiter is lim.shared

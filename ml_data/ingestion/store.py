@@ -1,0 +1,355 @@
+"""Durable, idempotent ingestion store (Downloader Readiness V2, sections 5 and 10).
+
+Layers under one root (``layout.IngestionLayout``):
+
+* ``raw/``: immutable, content-addressed JSON envelopes of each delivery, exactly as the provider adapter returned it.
+  They are written before the normalized transaction and never rewritten.
+* ``normalized/ingestion.sqlite3``: one SQLite database (WAL, ``synchronous=FULL``) holding
+
+  - the normalized ``bars`` table. Its primary key is the bar identity (provider, feed, security_id,
+    mapping_version, timeframe, adjustment, start_utc);
+  - the chunk ledger (``chunks``), which is the durable acknowledgement;
+  - every delivery attempt (``deliveries``);
+  - ``conflicts`` and ``quality_reports``;
+  - the ``raw_index`` of raw envelopes.
+
+Delivery semantics: at-least-once delivery into an idempotent sink. ``commit()`` runs in one ``BEGIN IMMEDIATE``
+transaction, which serializes writers across threads and processes:
+
+* a new primary key is inserted;
+* an identical row (same canonical body hash) is accepted and counted (``identical``);
+* a different row for an existing primary key is never overwritten. It is recorded in ``conflicts`` and the
+  acknowledgement carries the conflict count; the caller surfaces it as a DQ event;
+* the chunk ledger row is written in the same transaction, so "bars present" and "chunk acknowledged" cannot diverge.
+
+A failure anywhere inside the transaction rolls everything back, so a partial chunk can never be committed. The
+checkpoint (a separate file, see ``checkpoints``) advances only after ``commit()`` has returned its acknowledgement.
+
+Fault-injection points (``fault_hook(name)``) exist for the crash tests only:
+
+* ``before_write``
+* ``raw_written``
+* ``mid_write`` (after the first row of the transaction)
+* ``before_commit``
+* ``after_commit``
+
+Storage is restricted to a temporary directory unless an owner authorization reference is supplied. This task never
+supplies one, so nothing is written to the canonical datasets.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from ..providers.contracts import BarsResult, ProviderBar, ProviderPolicyError, canonical_sha256
+from ._fsutil import read_text_with_retry, replace_with_retry
+from .identity import SymbolIdentity
+
+STORE_SCHEMA_VERSION = "ingestion-store-1.0.0"
+_PK = ("provider_id", "feed", "security_id", "mapping_version", "timeframe", "adjustment", "start_utc")
+
+_DDL = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS bars (
+  provider_id TEXT NOT NULL, feed TEXT NOT NULL, security_id TEXT NOT NULL, mapping_version TEXT NOT NULL,
+  timeframe TEXT NOT NULL, adjustment TEXT NOT NULL, start_utc TEXT NOT NULL,
+  symbol TEXT NOT NULL, end_utc TEXT NOT NULL, open TEXT NOT NULL, high TEXT NOT NULL, low TEXT NOT NULL,
+  close TEXT NOT NULL, volume TEXT NOT NULL, trade_count INTEGER, vwap TEXT, session_class TEXT NOT NULL,
+  source_record_id TEXT NOT NULL, row_sha256 TEXT NOT NULL, chunk_id TEXT NOT NULL, run_id TEXT NOT NULL,
+  PRIMARY KEY (provider_id, feed, security_id, mapping_version, timeframe, adjustment, start_utc)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chunks (
+  chunk_id TEXT PRIMARY KEY, request_json TEXT NOT NULL, first_run_id TEXT NOT NULL, status TEXT NOT NULL,
+  bar_count INTEGER NOT NULL, inserted INTEGER NOT NULL, identical INTEGER NOT NULL, conflicts INTEGER NOT NULL,
+  content_sha256 TEXT NOT NULL, dq_report_sha256 TEXT NOT NULL, raw_sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS deliveries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, chunk_id TEXT NOT NULL, run_id TEXT NOT NULL, content_sha256 TEXT NOT NULL,
+  outcome TEXT NOT NULL, inserted INTEGER NOT NULL, identical INTEGER NOT NULL, conflicts INTEGER NOT NULL,
+  dq_status TEXT NOT NULL, dq_report_sha256 TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conflicts (
+  conflict_id TEXT PRIMARY KEY, pk_json TEXT NOT NULL, existing_row_sha256 TEXT NOT NULL,
+  incoming_row_sha256 TEXT NOT NULL, incoming_json TEXT NOT NULL, chunk_id TEXT NOT NULL, run_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quality_reports (
+  report_sha256 TEXT PRIMARY KEY, chunk_id TEXT NOT NULL, status TEXT NOT NULL, worst_severity TEXT NOT NULL,
+  report_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS raw_index (
+  raw_sha256 TEXT PRIMARY KEY, chunk_id TEXT NOT NULL, rel_path TEXT NOT NULL, record_count INTEGER NOT NULL
+);
+"""
+
+
+class StoreLocationError(ProviderPolicyError):
+    """The store root is outside temporary storage and no owner authorization was given."""
+
+
+class StoreIntegrityError(RuntimeError):
+    pass
+
+
+def dec_str(x: Optional[Decimal]) -> Optional[str]:
+    """Canonical Decimal text: equal values give equal text (170.50 == 170.5)."""
+    if x is None:
+        return None
+    s = format(x.normalize(), "f")
+    return "0" if s in ("-0", "") else s
+
+
+def bar_row(b: ProviderBar, ident: SymbolIdentity, session_class: str) -> Dict[str, Any]:
+    row = {"provider_id": b.provider_id, "feed": b.feed, "security_id": ident.security_id,
+           "mapping_version": ident.mapping_version, "timeframe": b.timeframe, "adjustment": b.adjustment,
+           "start_utc": b.start_utc.isoformat(), "symbol": b.symbol, "end_utc": b.end_utc.isoformat(),
+           "open": dec_str(b.open), "high": dec_str(b.high), "low": dec_str(b.low), "close": dec_str(b.close),
+           "volume": dec_str(b.volume), "trade_count": b.trade_count, "vwap": dec_str(b.vwap),
+           "session_class": session_class, "source_record_id": b.source_record_id}
+    body = {k: row[k] for k in ("end_utc", "open", "high", "low", "close", "volume", "trade_count", "vwap", "symbol")}
+    row["row_sha256"] = canonical_sha256(body)
+    return row
+
+
+def raw_envelope(chunk_id: str, result: BarsResult) -> Dict[str, Any]:
+    """Provider output as delivered (Decimal text kept verbatim, not canonicalized)."""
+    return {"chunk_id": chunk_id, "provider_id": result.provider_id, "adapter_version": result.adapter_version,
+            "descriptor_sha256": result.descriptor_sha256, "request": result.request.to_dict(),
+            "pages_fetched": result.pages_fetched, "pagination_complete": result.pagination_complete,
+            "duplicates_dropped": result.duplicates_dropped, "out_of_range_dropped": result.out_of_range_dropped,
+            "notes": list(result.notes),
+            "records": [{"symbol": b.symbol, "timeframe": b.timeframe, "start_utc": b.start_utc.isoformat(),
+                         "end_utc": b.end_utc.isoformat(), "open": str(b.open), "high": str(b.high), "low": str(b.low),
+                         "close": str(b.close), "volume": str(b.volume), "trade_count": b.trade_count,
+                         "vwap": None if b.vwap is None else str(b.vwap), "provider_id": b.provider_id, "feed": b.feed,
+                         "adjustment": b.adjustment, "source_record_id": b.source_record_id}
+                        for s in sorted(result.bars_by_symbol) for b in result.bars_by_symbol[s]]}
+
+
+@dataclass(frozen=True)
+class Ack:
+    chunk_id: str
+    outcome: str             # COMMITTED | IDENTICAL_REDELIVERY | COMMITTED_WITH_CONFLICTS | REJECTED_DQ
+    durable: bool            # True only after the transaction committed
+    inserted: int
+    identical: int
+    conflicts: int
+    content_sha256: str
+    dq_status: str
+    dq_report_sha256: str
+    raw_sha256: str
+
+    @property
+    def clean(self) -> bool:
+        return self.durable and self.outcome in ("COMMITTED", "IDENTICAL_REDELIVERY")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return dict(self.__dict__)
+
+
+def _is_under(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+class IngestionStore:
+    def __init__(self, root: str, *, owner_authorization_ref: Optional[str] = None,
+                 fault_hook: Optional[Callable[[str], None]] = None, busy_timeout_ms: int = 30000) -> None:
+        self.root = Path(root)
+        if not _is_under(self.root, Path(tempfile.gettempdir())) and not (owner_authorization_ref or "").strip():
+            raise StoreLocationError(f"store root {root!r} is outside temporary storage; persistent ingestion needs an "
+                                     "owner authorization reference (not granted in this task)")
+        self.owner_authorization_ref = owner_authorization_ref
+        self._hook = fault_hook or (lambda name: None)
+        self._busy = busy_timeout_ms
+        (self.root / "raw").mkdir(parents=True, exist_ok=True)
+        (self.root / "normalized").mkdir(parents=True, exist_ok=True)
+        self.db_path = self.root / "normalized" / "ingestion.sqlite3"
+        self._init_lock = threading.Lock()
+        with self._init_lock:
+            con = self._connect()
+            try:
+                con.executescript(_DDL)
+                cur = con.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+                if cur is None:
+                    con.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('schema_version', ?)", (STORE_SCHEMA_VERSION,))
+                elif cur[0] != STORE_SCHEMA_VERSION:
+                    raise StoreIntegrityError(f"store schema {cur[0]!r} != {STORE_SCHEMA_VERSION!r}")
+            finally:
+                con.close()
+
+    def _connect(self) -> sqlite3.Connection:
+        con = sqlite3.connect(str(self.db_path), timeout=self._busy / 1000.0, isolation_level=None)
+        con.execute(f"PRAGMA busy_timeout={int(self._busy)}")
+        # Switching a new database to WAL takes an exclusive lock and does not wait on busy_timeout: when two
+        # processes open a fresh store together one gets "database is locked". Retry within the busy budget.
+        deadline = time.monotonic() + self._busy / 1000.0
+        while True:
+            try:
+                con.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() or time.monotonic() > deadline:
+                    con.close()
+                    raise
+                time.sleep(0.05)
+        con.execute("PRAGMA synchronous=FULL")
+        con.execute("PRAGMA foreign_keys=ON")
+        return con
+
+    # ------------------------------------------------------------------ raw layer
+    def write_raw(self, chunk_id: str, result: BarsResult) -> Tuple[str, str, int]:
+        env = raw_envelope(chunk_id, result)
+        data = json.dumps(env, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        sha = canonical_sha256(env)
+        rel = f"raw/{result.provider_id}/{chunk_id[:2]}/{chunk_id}/{sha}.json"
+        p = self.root / rel
+        def same() -> bool:
+            return canonical_sha256(json.loads(read_text_with_retry(p))) == sha
+
+        if p.exists():
+            if not same():
+                raise StoreIntegrityError(f"raw envelope {rel} exists with different content")
+            return rel, sha, len(env["records"])
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_with_retry(str(tmp), str(p), same_content=same)
+        if not same():
+            raise StoreIntegrityError(f"raw envelope {rel} has different content after write")
+        return rel, sha, len(env["records"])
+
+    # ------------------------------------------------------------------ commit
+    def commit(self, *, chunk_id: str, run_id: str, result: BarsResult, rows: Sequence[Dict[str, Any]],
+               report: Mapping[str, Any]) -> Ack:
+        """Durably apply one delivery. ``rows`` must already be DQ-passed normalized rows; a FAIL report commits no rows."""
+        self._hook("before_write")
+        raw_rel, raw_sha, n_raw = self.write_raw(chunk_id, result)
+        self._hook("raw_written")
+        content = result.content_sha256()
+        dq_status, dq_sha = str(report["status"]), str(report["report_sha256"])
+        con = self._connect()
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                inserted = identical = conflicts = 0
+                if dq_status == "PASS":
+                    for i, r in enumerate(rows):
+                        key = tuple(r[k] for k in _PK)
+                        cur = con.execute("SELECT row_sha256 FROM bars WHERE provider_id=? AND feed=? AND security_id=? "
+                                          "AND mapping_version=? AND timeframe=? AND adjustment=? AND start_utc=?", key).fetchone()
+                        if cur is None:
+                            cols = list(r.keys()) + ["chunk_id", "run_id"]
+                            con.execute(f"INSERT INTO bars({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                                        [r[c] for c in r] + [chunk_id, run_id])
+                            inserted += 1
+                        elif cur[0] == r["row_sha256"]:
+                            identical += 1
+                        else:
+                            conflicts += 1
+                            cid = canonical_sha256([list(key), cur[0], r["row_sha256"]])
+                            con.execute("INSERT OR IGNORE INTO conflicts VALUES(?,?,?,?,?,?,?)",
+                                        (cid, json.dumps(list(key)), cur[0], r["row_sha256"],
+                                         json.dumps(r, sort_keys=True), chunk_id, run_id))
+                        if i == 0:
+                            self._hook("mid_write")
+                    outcome = ("COMMITTED_WITH_CONFLICTS" if conflicts else
+                               "IDENTICAL_REDELIVERY" if (identical and not inserted) else "COMMITTED")
+                else:
+                    outcome = "REJECTED_DQ"
+                con.execute("INSERT OR IGNORE INTO quality_reports VALUES(?,?,?,?,?)",
+                            (dq_sha, chunk_id, dq_status, str(report["worst_severity"]),
+                             json.dumps(report, sort_keys=True, separators=(",", ":"))))
+                con.execute("INSERT OR IGNORE INTO raw_index VALUES(?,?,?,?)", (raw_sha, chunk_id, raw_rel, n_raw))
+                con.execute("INSERT INTO deliveries(chunk_id, run_id, content_sha256, outcome, inserted, identical, "
+                            "conflicts, dq_status, dq_report_sha256) VALUES(?,?,?,?,?,?,?,?,?)",
+                            (chunk_id, run_id, content, outcome, inserted, identical, conflicts, dq_status, dq_sha))
+                if outcome != "REJECTED_DQ":
+                    prev = con.execute("SELECT status, conflicts FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
+                    if prev is None:
+                        con.execute("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                    (chunk_id, json.dumps(result.request.to_dict(), sort_keys=True), run_id, outcome,
+                                     len(rows), inserted, identical, conflicts, content, dq_sha, raw_sha))
+                    elif conflicts and prev[0] != "COMMITTED_WITH_CONFLICTS":
+                        con.execute("UPDATE chunks SET status='COMMITTED_WITH_CONFLICTS', conflicts=conflicts+? "
+                                    "WHERE chunk_id=?", (conflicts, chunk_id))
+                    elif inserted and prev is not None:
+                        con.execute("UPDATE chunks SET inserted=inserted+? WHERE chunk_id=?", (inserted, chunk_id))
+                self._hook("before_commit")
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+        self._hook("after_commit")
+        return Ack(chunk_id=chunk_id, outcome=outcome, durable=outcome != "REJECTED_DQ", inserted=inserted,
+                   identical=identical, conflicts=conflicts, content_sha256=content, dq_status=dq_status,
+                   dq_report_sha256=dq_sha, raw_sha256=raw_sha)
+
+    # ------------------------------------------------------------------ reads
+    def committed(self, chunk_id: str) -> Optional[Ack]:
+        con = self._connect()
+        try:
+            r = con.execute("SELECT status, bar_count, inserted, identical, conflicts, content_sha256, dq_report_sha256, "
+                            "raw_sha256 FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
+        finally:
+            con.close()
+        if r is None:
+            return None
+        return Ack(chunk_id=chunk_id, outcome=r[0], durable=True, inserted=r[2], identical=r[3], conflicts=r[4],
+                   content_sha256=r[5], dq_status="PASS", dq_report_sha256=r[6], raw_sha256=r[7])
+
+    def query(self, sql: str, params: Sequence[Any] = ()) -> List[Tuple[Any, ...]]:
+        if not sql.lstrip().upper().startswith("SELECT"):
+            raise StoreIntegrityError("query() is read-only")
+        con = self._connect()
+        try:
+            return con.execute(sql, tuple(params)).fetchall()
+        finally:
+            con.close()
+
+    def counts(self) -> Dict[str, int]:
+        return {t: self.query(f"SELECT COUNT(*) FROM {t}")[0][0]
+                for t in ("bars", "chunks", "deliveries", "conflicts", "quality_reports", "raw_index")}
+
+    def bars_digest(self) -> str:
+        rows = self.query("SELECT provider_id, feed, security_id, mapping_version, timeframe, adjustment, start_utc, "
+                          "row_sha256 FROM bars ORDER BY 1,2,3,4,5,6,7")
+        return canonical_sha256([list(r) for r in rows])
+
+    def verify_integrity(self) -> Dict[str, Any]:
+        """Recompute every row hash; check every chunk's raw envelope exists with its hash; SQLite integrity_check."""
+        problems: List[str] = []
+        ic = self.query("SELECT 1 FROM bars LIMIT 0")  # touch
+        del ic
+        con = self._connect()
+        try:
+            if con.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                problems.append("sqlite integrity_check failed")
+            cols = [c[1] for c in con.execute("PRAGMA table_info(bars)").fetchall()]
+            for r in con.execute("SELECT * FROM bars").fetchall():
+                d = dict(zip(cols, r))
+                body = {k: d[k] for k in ("end_utc", "open", "high", "low", "close", "volume", "trade_count", "vwap", "symbol")}
+                if canonical_sha256(body) != d["row_sha256"]:
+                    problems.append(f"row hash mismatch at {d['security_id']} {d['start_utc']}")
+            for sha, rel in con.execute("SELECT raw_sha256, rel_path FROM raw_index").fetchall():
+                p = self.root / rel
+                if not p.exists() or canonical_sha256(json.loads(read_text_with_retry(p))) != sha:
+                    problems.append(f"raw envelope missing or altered: {rel}")
+        finally:
+            con.close()
+        return {"ok": not problems, "problems": problems}
