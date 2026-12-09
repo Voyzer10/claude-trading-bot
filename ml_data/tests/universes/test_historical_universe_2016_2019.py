@@ -997,3 +997,176 @@ def test_delisted_securities_are_reported_as_inactive_not_dropped():
     s = u.snapshot(ts(2018, 1, 3))
     assert s["members"] == [] and [(r["security_id"], r["status"]) for r in s["inactive"]] == [(a.security_id,
                                                                                                 "DELISTED")]
+
+
+# ------------------------------------------------------------------------------ iteration-04 regressions (R3-*)
+def _exported_at(ids, sid, t):
+    return [i.symbol for i in ids if i.security_id == sid and i.valid_from_utc <= t < i.valid_to_utc]
+
+
+def _assert_export_matches_snapshots(u, sid, days):
+    """With every event published at its effective time, the export covers t iff the PIT snapshot has a member."""
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)
+    for t in days:
+        snap_syms = [m[1] for m in members(u.snapshot(t)) if m[0] == sid]
+        assert _exported_at(ids, sid, t) == snap_syms, t
+
+
+_DAYS = [ts(2016, 1, 4), ts(2016, 6, 1), ts(2016, 12, 30), ts(2017, 1, 4), ts(2017, 6, 1), ts(2018, 1, 4),
+         ts(2018, 6, 1), ts(2019, 6, 3), ts(2019, 12, 31)]
+
+
+def test_export_uses_the_same_class_and_merger_gates_as_snapshots():
+    """R3-01: class change, merger without delisting, and relisting after a merger."""
+    a = sec("0000000090")
+    chg = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2017, 1, 3), "CLS9",
+                              "XNAS", SRC, "c9", V, security_class=hu.SecurityClass.PREFERRED)
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "CLS9"), chg])
+    ids = u.symbol_identities(mapping_version="m1", allow_test_export=True)
+    assert [(i.symbol, i.valid_from_utc, i.valid_to_utc) for i in ids] == [("CLS9", hu.TARGET_START_UTC, ts(2017, 1, 3))]
+    _assert_export_matches_snapshots(u, a.security_id, _DAYS)
+
+    b, acq = sec("0000000091"), sec("0000000092", venue="XNYS")
+    u2 = HU([b, acq], [ev(b, ListingEventType.LISTED, ts(2015, 3, 2), "MRG9"),
+                       ev(acq, ListingEventType.LISTED, ts(2010, 1, 4), "ACQ9", ex="XNYS"),
+                       ev(b, ListingEventType.MERGER_COMPLETED, ts(2017, 1, 3), "MRG9",
+                          counterparty_security_id=acq.security_id)])
+    assert _exported_at(u2.symbol_identities(mapping_version="m1", allow_test_export=True), b.security_id,
+                        ts(2018, 1, 4)) == []
+    _assert_export_matches_snapshots(u2, b.security_id, _DAYS)
+
+    c, acq2 = sec("0000000093"), sec("0000000094", venue="XNYS")
+    u3 = HU([c, acq2], [ev(c, ListingEventType.LISTED, ts(2015, 3, 2), "OLD9"),
+                        ev(acq2, ListingEventType.LISTED, ts(2010, 1, 4), "AQ29", ex="XNYS"),
+                        ev(c, ListingEventType.MERGER_COMPLETED, ts(2016, 6, 1), "OLD9",
+                           counterparty_security_id=acq2.security_id),
+                        ev(c, ListingEventType.DELISTED, ts(2016, 6, 1), "OLD9", rid="d9"),
+                        ev(c, ListingEventType.LISTED, ts(2018, 1, 3), "NEW9", rid="r9")])
+    assert (c.security_id, "NEW9", "XNAS") in members(u3.snapshot(ts(2019, 1, 3)))   # R3-08: relisting is clean
+    assert c.security_id not in {r["security_id"] for r in u3.snapshot(ts(2019, 1, 3))["unresolved"]}
+    _assert_export_matches_snapshots(u3, c.security_id, _DAYS)
+
+
+def test_unknown_class_listing_events_are_members_consistently():
+    """R3-01 Q4 / Y06: a LISTED event built with the default UNKNOWN class does not change the class."""
+    a = sec("0000000095")
+    raw = ListingHistoryEvent(a.security_id, ListingEventType.LISTED, ts(2015, 3, 2), ts(2015, 3, 2), "UNK9", "XNAS",
+                              SRC, "u9", V)
+    u = HU([a], [raw])
+    assert members(u.snapshot(ts(2017, 1, 3))) == [(a.security_id, "UNK9", "XNAS")]
+    _assert_export_matches_snapshots(u, a.security_id, _DAYS)
+
+
+def test_class_change_is_not_reverted_by_later_events():
+    """R3-02: after CLASS_CHANGE to PREFERRED, a later ordinary event (stamped with the discovered class by
+    listing_event, or carrying PREFERRED) never makes it a common-stock member again."""
+    a = sec("0000000096")
+    chg = ListingHistoryEvent(a.security_id, ListingEventType.CLASS_CHANGE, ts(2017, 1, 3), ts(2017, 1, 3), "PRF9",
+                              "XNAS", SRC, "c96", V, security_class=hu.SecurityClass.PREFERRED)
+    sym = ev(a, ListingEventType.SYMBOL_CHANGE, ts(2018, 1, 3), "PRF0", previous_symbol="PRF9")
+    pref = ListingHistoryEvent(a.security_id, ListingEventType.SUSPENDED, ts(2018, 3, 1), ts(2018, 3, 1), "PRF0",
+                               "XNAS", SRC, "s96", V, security_class=hu.SecurityClass.PREFERRED)
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "PRF9"), chg, sym, pref])
+    for t in (ts(2017, 6, 1), ts(2018, 6, 1), ts(2019, 6, 3)):
+        s = u.snapshot(t)
+        assert s["members"] == [] and "point-in-time class PREFERRED" in s["unresolved"][0]["reason"]
+    _assert_export_matches_snapshots(u, a.security_id, _DAYS)
+
+
+def test_pit_hash_covers_event_and_security_content():
+    """R3-03, Y02, Y03"""
+    a = sec("0000000097")
+
+    def h(e, **kw):
+        return HU([a], [e], **kw).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"]
+    base = h(ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "HSH9", rid="same"))
+    assert base != h(ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "HSH9", ex="ARCX", rid="same"))
+    assert base != h(listing_event(a, ListingEventType.LISTED, EventTiming(effective_utc=ts(2015, 3, 2),
+                                                                           published_utc=ts(2015, 3, 2)),
+                                   symbol="HSH9", exchange_mic="XNAS", source_id=SRC, source_record_id="same",
+                                   verification_status=VerificationStatus.SYNTHETIC_TEST, allow_test_source=True))
+    part = [ListingCoverage("sec_edgar_submissions", ("XNAS",), date(2016, 1, 1), date(2016, 12, 31),
+                            CoverageStatus.PARTIAL, "partial")]
+    assert base != h(ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "HSH9", rid="same"), coverage=part)
+    real = replace(a, source_id="sec_edgar_submissions", test_fixture=False)
+    assert (HistoricalUniverse([real], []).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"]
+            != HistoricalUniverse([real], [], allow_test_sources=True).snapshot(ts(2017, 1, 3))["pit_knowledge_sha256"])
+
+
+def test_retrospective_categories_are_labelled():
+    """R3-04: a listing effective 2017 but published 2021 is counted retrospectively, and the label says so."""
+    a = sec("0000000098")
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2017, 3, 1), "RET9", pub=ts(2021, 3, 1))])
+    c = u.category_counts()
+    assert c["first_listed_2017"]["observed_in_loaded_evidence"] == 1
+    assert u.annual_snapshots()["2017-end"]["members"] == []
+    for k in ("first_listed_2017", "delisted_2016_2019", "acquired_or_merged_2016_2019", "symbol_changes_2016_2019"):
+        assert c[k]["basis"].startswith("RETROSPECTIVE"), k
+
+
+def test_holdout_dates_in_coverage_and_securities_are_refused():
+    """R3-07, Y12"""
+    a = sec("0000000099")
+    with pytest.raises(HoldoutAccessError):
+        HU([a], [], coverage=[ListingCoverage("sec_edgar_submissions", ("XNAS",), date(2019, 1, 1),
+                                              date(2026, 1, 1), CoverageStatus.PARTIAL, "x")])
+    with pytest.raises(HoldoutAccessError):
+        sec("0000000100", delisting_date=date(2026, 3, 2))
+    with pytest.raises(HoldoutAccessError):
+        sec("0000000101", published=hu.DEVELOPMENT_CUTOFF_UTC)
+
+
+def test_roster_known_through_an_early_event_and_merger_timing():
+    """Y01: a security first recorded 2018 but with an event published 2015 is known in 2016.
+    Y11: a merger published 2017 but effective 2018 does not affect 2017."""
+    a, acq = sec("0000000102", published=ts(2018, 3, 1)), sec("0000000103", venue="XNYS")
+    u = HU([a, acq], [ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "EAR9"),
+                      ev(acq, ListingEventType.LISTED, ts(2010, 1, 4), "AQ39", ex="XNYS"),
+                      ev(a, ListingEventType.MERGER_COMPLETED, ts(2018, 1, 3), "EAR9", pub=ts(2017, 3, 1),
+                         counterparty_security_id=acq.security_id)])
+    assert (a.security_id, "EAR9", "XNAS") in members(u.snapshot(ts(2016, 6, 1)))
+    assert (a.security_id, "EAR9", "XNAS") in members(u.snapshot(ts(2017, 6, 1)))
+    assert a.security_id in {r["security_id"] for r in u.snapshot(ts(2018, 6, 1))["unresolved"]}
+
+
+def test_test_source_gates_on_roster_security_and_regex(monkeypatch):
+    """Y07, Y14, Y15, Y24"""
+    a = sec("0000000104")
+    with pytest.raises(CurrentListAsHistoryError):                      # Y15: universe gate on the roster itself
+        HistoricalUniverse([a], [])
+    with pytest.raises(CurrentListAsHistoryError):                      # Y14: test_fixture is the security opt-in
+        replace(a, test_fixture=False)
+    with pytest.raises(CurrentListAsHistoryError):                      # Y24: only synthetic/fake + separator
+        hu.require_historical_source("fakeX", allow_test=True)
+    real_ev = listing_event(a, ListingEventType.LISTED, EventTiming(effective_utc=ts(2015, 3, 2),
+                                                                    published_utc=ts(2015, 3, 2)),
+                            symbol="REL9", exchange_mic="XNAS", source_id="sec_edgar_submissions",
+                            source_record_id="r", verification_status=V)
+    u = HU([a], [real_ev])                                              # Y07: test-source security, real event
+    assert u.symbol_identities(mapping_version="m1") == []
+    assert [i.source.startswith("TEST_ONLY:") for i in u.symbol_identities(mapping_version="m1",
+                                                                            allow_test_export=True)] == [True]
+
+
+def test_coverage_validation_checks_every_year(monkeypatch):
+    """Y05: a source verified for 2016 only cannot certify 2016-2017 coverage."""
+    cap = replace(hu._SOURCE_BY_ID["nasdaq_daily_list"], source_id="unit_cap", verified_years=(2016,),
+                  exchanges=("XNAS", "XNYS"), **{f: CoverageState.VERIFIED for f in (
+                      "delisted_support", "pit_listing_history", "symbol_mappings", "effective_dates",
+                      "publication_dates", "provenance", "data_rights")})
+    monkeypatch.setitem(hu._SOURCE_BY_ID, "unit_cap", cap)
+    monkeypatch.setattr(hu, "HISTORICAL_SOURCE_IDS", hu.HISTORICAL_SOURCE_IDS | {"unit_cap"})
+    ok = ListingCoverage("unit_cap", ("XNAS", "XNYS"), date(2016, 1, 1), date(2016, 12, 31),
+                         CoverageStatus.COMPLETE_VERIFIED, "x")
+    hu.require_coverage_source(ok)
+    with pytest.raises(CurrentListAsHistoryError):
+        hu.require_coverage_source(replace(ok, end=date(2017, 12, 31)))
+
+
+def test_first_listed_ignores_listings_on_other_venues():
+    """Y17"""
+    a = sec("0000000105")
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2017, 3, 1), "VEN9", ex="ARCX"),
+                 ev(a, ListingEventType.LISTED, ts(2018, 3, 1), "VEN9", rid="x18")])
+    c = u.category_counts()
+    assert [c[f"first_listed_{y}"]["observed_in_loaded_evidence"] for y in (2016, 2017, 2018, 2019)] == [0, 0, 1, 0]
