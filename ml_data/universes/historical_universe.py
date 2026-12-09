@@ -41,6 +41,7 @@ from ..providers.listing_history import (
     ListingStatus,
     SecurityClass,
 )
+from ..providers.corporate_actions import VerificationStatus
 from ..providers.policy import DEVELOPMENT_CUTOFF_UTC
 
 UTC = timezone.utc
@@ -120,6 +121,8 @@ def require_target_instant(t: datetime, name: str = "as_of_utc") -> datetime:
 def require_target_date(d: date) -> date:
     if not isinstance(d, date) or isinstance(d, datetime):
         raise RequestValidationError("expected a date")
+    if d >= DEVELOPMENT_CUTOFF_UTC.date():
+        raise HoldoutAccessError(f"{d} is inside the sealed 2026+ partition")
     if d > TARGET_END_DATE:
         raise FrozenArchiveBoundaryError(f"{d} is after 2019-12-31")
     if d < TARGET_START_DATE:
@@ -338,6 +341,19 @@ def pit_universe_completeness(matrix: Sequence[SourceCapability] = SOURCE_CAPABI
 
 
 SNAPSHOT_ONLY_SOURCE_IDS = frozenset(s.source_id for s in SOURCE_CAPABILITY_MATRIX if s.snapshot_only)
+HISTORICAL_SOURCE_IDS = frozenset(s.source_id for s in SOURCE_CAPABILITY_MATRIX if not s.snapshot_only)
+_TEST_SOURCE_RE = re.compile(r"^(synthetic|fake)([_:.-][A-Za-z0-9_.:-]*)?$")
+
+
+def require_historical_source(source_id: str) -> str:
+    """Dated listing facts may come only from a registered non-snapshot source (or an explicit synthetic/fake test
+    source). Snapshot sources and unregistered names (aliases such as 'nasdaqlisted') are refused."""
+    sid = (source_id or "").strip()
+    if sid in SNAPSHOT_ONLY_SOURCE_IDS:
+        raise CurrentListAsHistoryError(f"{sid} is a current snapshot and cannot provide historical listing facts")
+    if sid not in HISTORICAL_SOURCE_IDS and not _TEST_SOURCE_RE.match(sid):
+        raise CurrentListAsHistoryError(f"{sid!r} is not a registered historical source (see SOURCE_CAPABILITY_MATRIX)")
+    return sid
 
 
 # --------------------------------------------------------------------------------------------- securities
@@ -414,8 +430,8 @@ class DiscoveredSecurity:
             raise RequestValidationError("an UNRESOLVED identity cannot be VERIFIED")
         if not self.source_id.strip() or not self.source_version.strip():
             raise RequestValidationError("source_id and source_version are required")
-        if self.source_id in SNAPSHOT_ONLY_SOURCE_IDS and (self.first_listing_date or self.delisting_date):
-            raise CurrentListAsHistoryError(f"{self.source_id} is a current snapshot; it cannot date a listing")
+        if self.first_listing_date or self.delisting_date:
+            require_historical_source(self.source_id)
         if self.source_published_utc is not None:
             object.__setattr__(self, "source_published_utc", _utc(self.source_published_utc, "source_published_utc"))
         if self.first_listing_date and self.delisting_date and self.delisting_date <= self.first_listing_date:
@@ -429,14 +445,18 @@ class DiscoveredSecurity:
         return not self.security_id.startswith("UNRESOLVED#")
 
     @property
-    def eligibility(self) -> Eligibility:
+    def class_eligibility(self) -> Eligibility:
+        """Class and identity only. Venue is NOT decided here: it is point-in-time (``HistoricalUniverse``);
+        ``primary_venue`` is informational and undated."""
         if self.instrument_class is InstrumentClass.UNKNOWN or self.classification_state is not CoverageState.VERIFIED:
             return Eligibility.UNRESOLVED
         if self.instrument_class not in ELIGIBLE_CLASSES:
             return Eligibility.EXCLUDED
-        if not self.identity_resolved or self.primary_venue is None:
+        if not self.identity_resolved:
             return Eligibility.UNRESOLVED
-        return Eligibility.ELIGIBLE if self.primary_venue in TARGET_EXCHANGES else Eligibility.EXCLUDED
+        return Eligibility.ELIGIBLE
+
+    eligibility = class_eligibility
 
     def to_dict(self) -> Dict[str, Any]:
         return {"security_id": self.security_id, "instrument_class": self.instrument_class.value,
@@ -480,9 +500,8 @@ def listing_event(security: DiscoveredSecurity, event_type: ListingEventType, ti
                   previous_symbol: Optional[str] = None, previous_exchange_mic: Optional[str] = None,
                   counterparty_security_id: Optional[str] = None,
                   limitations: Tuple[str, ...] = ()) -> ListingHistoryEvent:
-    """Build a reviewed ``ListingHistoryEvent`` from a discovered security. Snapshot sources are refused."""
-    if source_id in SNAPSHOT_ONLY_SOURCE_IDS:
-        raise CurrentListAsHistoryError(f"{source_id} is a current snapshot and cannot produce historical events")
+    """Build a reviewed ``ListingHistoryEvent`` from a discovered security. Snapshot/unregistered sources refused."""
+    require_historical_source(source_id)
     extra = []
     if timing.announced_utc is not None:
         extra.append(f"announced_utc={timing.announced_utc.isoformat()}")
@@ -505,8 +524,17 @@ CATEGORY_KEYS = (
 )
 
 
+VERIFIED_EVENT_STATUSES = frozenset({VerificationStatus.VERIFIED_PRIMARY_SOURCE, VerificationStatus.CROSS_CHECKED})
+
+
 class HistoricalUniverse:
-    """2016-2019 NASDAQ/NYSE universe over a ``ListingHistoryBook``. Snapshots are point-in-time by default."""
+    """2016-2019 NASDAQ/NYSE universe over a ``ListingHistoryBook``. Snapshots are point-in-time.
+
+    A snapshot at ``t`` uses only events effective AND published by ``t``. Venue comes from that point-in-time state
+    (never from ``DiscoveredSecurity.primary_venue``, which is informational). A security with no listing state known
+    at ``t`` is ``unresolved`` (with id and reason) unless verified listing coverage for both exchanges says it was not
+    listed, or a LISTED event already published by ``t`` takes effect later (announced listing -> ``pre_listing``).
+    Adding events published after ``t`` never changes the snapshot at ``t``."""
 
     def __init__(self, securities: Sequence[DiscoveredSecurity], events: Sequence[ListingHistoryEvent], *,
                  coverage: Sequence[ListingCoverage] = (), source_registry: Optional[Sequence[Dict[str, str]]] = None
@@ -527,26 +555,25 @@ class HistoricalUniverse:
         for e in events:
             if e.security_id not in by_id:
                 raise RequestValidationError(f"event {e.event_id} references unknown security {e.security_id}")
-            if e.source_id in SNAPSHOT_ONLY_SOURCE_IDS:
-                raise CurrentListAsHistoryError(f"event {e.event_id} comes from current snapshot {e.source_id}")
+            require_historical_source(e.source_id)
             if e.effective_utc >= DEVELOPMENT_CUTOFF_UTC or e.published_utc >= DEVELOPMENT_CUTOFF_UTC:
                 raise HoldoutAccessError(f"event {e.event_id} is dated inside the sealed 2026+ partition")
         self.securities = dict(sorted(by_id.items()))
         kw = {} if source_registry is None else {"source_registry": source_registry}
         self.book = ListingHistoryBook(events, coverage, **kw)
-        self._first_listed: Dict[str, datetime] = {}
+        self._by_sec: Dict[str, Tuple[ListingHistoryEvent, ...]] = {}
         for e in self.book.events:
-            if e.event_type is ListingEventType.LISTED and e.security_id not in self._first_listed:
-                self._first_listed[e.security_id] = e.effective_utc
+            self._by_sec[e.security_id] = self._by_sec.get(e.security_id, ()) + (e,)
         self._check_ambiguous_symbols()
 
     # -- integrity
     def _check_ambiguous_symbols(self) -> None:
-        maps = self.book.symbol_mappings(provenance="ambiguity-check")
-        by_key: Dict[Tuple[str, str], List[Any]] = {}
-        for m in maps:
-            by_key.setdefault((m.ticker, m.exchange_mic), []).append(m)
-        for (tkr, ex), ms in by_key.items():
+        """One ticker, one security at a time, across BOTH venues (the consolidated tape and the downloader's
+        ``SymbolIdentity`` are keyed by symbol only)."""
+        by_key: Dict[str, List[Any]] = {}
+        for m in self.book.symbol_mappings(provenance="ambiguity-check"):
+            by_key.setdefault(m.ticker, []).append(m)
+        for tkr, ms in by_key.items():
             ms = sorted(ms, key=lambda m: m.effective_start_utc)
             for i in range(len(ms)):
                 for j in range(i + 1, len(ms)):
@@ -555,41 +582,56 @@ class HistoricalUniverse:
                         continue
                     if a.effective_end_utc is None or a.effective_end_utc > b.effective_start_utc:
                         raise AmbiguousMappingError(
-                            f"{tkr} on {ex} maps to {a.instrument_id} and {b.instrument_id} over overlapping intervals")
+                            f"{tkr} maps to {a.instrument_id} ({a.exchange_mic}) and {b.instrument_id} "
+                            f"({b.exchange_mic}) over overlapping intervals")
+
+    def _covered_all(self, d: date) -> bool:
+        return all(self.book._covered(x, d) for x in TARGET_EXCHANGES)
+
+    def _events_verified(self, sid: str, upto: Optional[datetime] = None) -> bool:
+        evs = [e for e in self._by_sec.get(sid, ()) if upto is None or e.published_utc <= upto]
+        return bool(evs) and all(e.verification_status in VERIFIED_EVENT_STATUSES for e in evs)
 
     # -- snapshots
     def snapshot(self, as_of_utc: datetime) -> Dict[str, Any]:
-        """Point-in-time snapshot: only events effective AND published by ``as_of_utc`` are used."""
         t = require_target_instant(as_of_utc)
-        members, excluded, unresolved, pre_listing = [], [], [], 0
+        ny_day = t.astimezone(NY).date()
+        complete = self._covered_all(ny_day)
+        members, excluded, unresolved, pre_listing, not_listed = [], [], [], [], 0
         for sid, sec in self.securities.items():
-            first = self._first_listed.get(sid)
-            if first is not None and t < first:
-                pre_listing += 1           # not yet listed: not a member, and not "unknown" either
-                continue
             st = self.book.state_as_of(sid, t)
-            active = st.status in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED)
             row = {"security_id": sid, "symbol": st.symbol, "exchange_mic": st.exchange_mic, "status": st.status.value,
                    "instrument_class": sec.instrument_class.value}
-            if st.status is ListingStatus.UNKNOWN and sec.eligibility is not Eligibility.EXCLUDED:
-                unresolved.append(dict(row, reason="listing state UNKNOWN at as-of (no known event)"))
+            cls = sec.class_eligibility
+            if cls is Eligibility.EXCLUDED:
+                excluded.append(dict(row, reason=f"class {sec.instrument_class.value} excluded"))
                 continue
-            if not active:
+            if st.status is ListingStatus.UNKNOWN:
+                announced = [e for e in self._by_sec.get(sid, ()) if e.event_type is ListingEventType.LISTED
+                             and e.published_utc <= t < e.effective_utc]
+                if announced:
+                    pre_listing.append(dict(row, reason="listing announced by as-of, effective "
+                                            + announced[0].effective_utc.isoformat()))
+                elif complete:
+                    not_listed += 1          # verified coverage: genuinely not listed on XNAS/XNYS at t
+                else:
+                    unresolved.append(dict(row, reason="no listing event known at as-of (point-in-time)"))
                 continue
-            elig = sec.eligibility
-            if elig is Eligibility.EXCLUDED or (st.exchange_mic is not None and st.exchange_mic not in TARGET_EXCHANGES):
-                excluded.append(dict(row, reason=f"{sec.instrument_class.value} @ {st.exchange_mic}"))
-            elif elig is Eligibility.UNRESOLVED or st.exchange_mic is None:
-                unresolved.append(dict(row, reason="classification, identity or venue unresolved"))
+            if st.status not in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED):
+                continue
+            if st.exchange_mic not in TARGET_EXCHANGES:
+                excluded.append(dict(row, reason=f"venue {st.exchange_mic} at as-of"))
+            elif cls is Eligibility.UNRESOLVED:
+                unresolved.append(dict(row, reason="classification or identity unresolved"))
             else:
-                members.append(row)
-        complete = all(self.book._covered(x, t.date()) for x in TARGET_EXCHANGES)
-        snap = {"version": HISTORICAL_UNIVERSE_VERSION, "as_of_utc": t.isoformat(), "knowledge": "point-in-time",
-                "exchanges": list(TARGET_EXCHANGES), "eligible_classes": sorted(c.value for c in ELIGIBLE_CLASSES),
+                members.append(dict(row, events_verified=self._events_verified(sid, t)))
+        snap = {"version": HISTORICAL_UNIVERSE_VERSION, "as_of_utc": t.isoformat(), "as_of_ny_date": ny_day.isoformat(),
+                "knowledge": "point-in-time", "exchanges": list(TARGET_EXCHANGES),
+                "eligible_classes": sorted(c.value for c in ELIGIBLE_CLASSES),
                 "membership_completeness": (CoverageState.VERIFIED if complete else CoverageState.UNKNOWN).value,
                 "survivorship_bias_free": complete,
-                "members": members, "excluded": excluded, "unresolved": unresolved, "pre_listing_count": pre_listing,
-                "book_sha256": self.book.version_sha256}
+                "members": members, "excluded": excluded, "unresolved": unresolved, "pre_listing": pre_listing,
+                "not_listed_count": not_listed, "book_sha256": self.book.version_sha256}
         snap["snapshot_sha256"] = canonical_sha256(snap)
         return snap
 
@@ -601,43 +643,53 @@ class HistoricalUniverse:
         return out
 
     # -- counts
-    def _events_in_window(self, kind: ListingEventType, year: Optional[int] = None) -> List[ListingHistoryEvent]:
-        out = []
-        for e in self.book.events:
-            if e.event_type is not kind or not (TARGET_START_UTC <= e.effective_utc < TARGET_END_EXCLUSIVE_UTC):
-                continue
-            if year is not None and e.effective_utc.astimezone(NY).year != year:
-                continue
-            out.append(e)
-        return out
+    def _window_instants(self, sid: str) -> List[datetime]:
+        ts_ = {TARGET_START_UTC}
+        for e in self._by_sec.get(sid, ()):
+            k = max(e.effective_utc, e.published_utc)
+            if TARGET_START_UTC <= k < TARGET_END_EXCLUSIVE_UTC:
+                ts_.add(k)
+        return sorted(ts_)
+
+    def _active_on_target_in_window(self, sid: str) -> bool:
+        for t in self._window_instants(sid):
+            st = self.book.state_as_of(sid, t)
+            if st.status in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED) and st.exchange_mic in TARGET_EXCHANGES:
+                return True
+        return False
 
     def category_counts(self) -> Dict[str, Dict[str, Any]]:
-        """Counts over the LOADED evidence only (retrospective: all loaded events, labelled). The exchange-wide
-        count stays UNKNOWN unless listing coverage is VERIFIED for both exchanges over the whole window."""
-        complete = all(self.book._covered(x, d) for x in TARGET_EXCHANGES
-                       for d in (TARGET_START_DATE, TARGET_END_DATE))
+        """Counts over the LOADED evidence only, restricted to class-eligible securities on XNAS/XNYS. Event categories
+        are retrospective over the window (labelled). ``exchange_wide`` stays UNKNOWN unless verified listing coverage
+        exists for both exchanges on EVERY NY date of the window."""
+        d, complete = TARGET_START_DATE, True
+        while d <= TARGET_END_DATE and complete:
+            complete = self._covered_all(d)
+            d += timedelta(days=1)
         scope = CoverageState.VERIFIED.value if complete else CoverageState.UNKNOWN.value
-        eligible = {s for s, sec in self.securities.items() if sec.eligibility is Eligibility.ELIGIBLE}
+        eligible = {s for s, sec in self.securities.items() if sec.class_eligibility is Eligibility.ELIGIBLE}
+
+        def in_window(e: ListingHistoryEvent) -> bool:
+            return TARGET_START_UTC <= e.effective_utc < TARGET_END_EXCLUSIVE_UTC
+
+        def on_target(e: ListingHistoryEvent) -> bool:
+            return e.exchange_mic in TARGET_EXCHANGES or (e.previous_exchange_mic or "") in TARGET_EXCHANGES
+
+        def distinct(kind: ListingEventType) -> int:
+            return len({e.security_id for e in self.book.events if e.event_type is kind and e.security_id in eligible
+                        and in_window(e) and on_target(e)})
 
         def firsts(year: int) -> int:
             n = 0
             for sid in eligible:
-                evs = [e for e in self.book.events if e.security_id == sid and e.event_type is ListingEventType.LISTED]
-                if evs and evs[0].effective_utc.astimezone(NY).year == year and \
-                        TARGET_START_UTC <= evs[0].effective_utc < TARGET_END_EXCLUSIVE_UTC:
+                lst = [e for e in self._by_sec.get(sid, ()) if e.event_type is ListingEventType.LISTED
+                       and e.exchange_mic in TARGET_EXCHANGES]
+                if lst and in_window(lst[0]) and lst[0].effective_utc.astimezone(NY).year == year:
                     n += 1
             return n
 
-        def distinct(kind: ListingEventType) -> int:
-            return len({e.security_id for e in self._events_in_window(kind)})
-
         start_snap = self.snapshot(TARGET_START_UTC)
-        adrs = set()
-        for e in self.book.events:
-            sec = self.securities[e.security_id]
-            if sec.instrument_class is InstrumentClass.ADR and sec.eligibility is Eligibility.ELIGIBLE \
-                    and e.effective_utc < TARGET_END_EXCLUSIVE_UTC:
-                adrs.add(e.security_id)
+        snaps = self.annual_snapshots()
         observed = {
             "active_on_2016_01_01": len(start_snap["members"]),
             "first_listed_2016": firsts(2016), "first_listed_2017": firsts(2017),
@@ -646,27 +698,35 @@ class HistoricalUniverse:
             "acquired_or_merged_2016_2019": distinct(ListingEventType.MERGER_COMPLETED),
             "exchange_transfers_2016_2019": distinct(ListingEventType.EXCHANGE_CHANGE),
             "symbol_changes_2016_2019": distinct(ListingEventType.SYMBOL_CHANGE),
-            "adrs_active_2016_2019": len(adrs),
+            "adrs_active_2016_2019": sum(1 for sid in eligible
+                                         if self.securities[sid].instrument_class is InstrumentClass.ADR
+                                         and self._active_on_target_in_window(sid)),
             "incomplete_identity_history": sum(1 for s in self.securities.values()
                                                if not s.identity_resolved or s.known_gaps),
-            "unresolved_exchange_membership": sum(1 for s in self.securities.values()
-                                                  if s.primary_venue is None
-                                                  or s.eligibility is Eligibility.UNRESOLVED),
+            "unresolved_exchange_membership": len({r["security_id"] for sn in snaps.values()
+                                                   for r in sn["unresolved"]}),
         }
+        basis = {"active_on_2016_01_01": "point-in-time snapshot at 2016-01-01T00:00 NY",
+                 "unresolved_exchange_membership": "securities unresolved in any annual PIT snapshot",
+                 "incomplete_identity_history": "UNRESOLVED identity or declared known_gaps",
+                 "adrs_active_2016_2019": "eligible ADRs ACTIVE/SUSPENDED on XNAS/XNYS at some instant in the window"}
         return {k: {"observed_in_loaded_evidence": observed[k], "exchange_wide": scope,
-                    "basis": "loaded events, hindsight (all published events)" if k != "active_on_2016_01_01"
-                    else "point-in-time snapshot at 2016-01-01T00:00 NY"} for k in CATEGORY_KEYS}
+                    "basis": basis.get(k, "class-eligible securities, XNAS/XNYS events effective in the window "
+                                          "(retrospective, all loaded events)")} for k in CATEGORY_KEYS}
 
     # -- downloader hand-off
     def symbol_identities(self, *, mapping_version: str) -> List[Any]:
-        """PIT ticker intervals as the writer's ``SymbolIdentity`` rows, clipped to the target window. Only ELIGIBLE,
-        VERIFIED identities are emitted; unresolved ones are left out (the resolver then refuses them)."""
+        """PIT ticker intervals as the writer's ``SymbolIdentity`` rows, clipped to the target window. Emitted only for
+        class-ELIGIBLE securities with a VERIFIED identity whose every loaded event is VERIFIED_PRIMARY_SOURCE or
+        CROSS_CHECKED, and only for intervals on XNAS/XNYS; everything else is left out (the resolver refuses it)."""
         from ..ingestion.identity import SymbolIdentity
 
         out = []
         for m in self.book.symbol_mappings(provenance=f"{HISTORICAL_UNIVERSE_VERSION}:{mapping_version}"):
             sec = self.securities[m.instrument_id]
-            if sec.eligibility is not Eligibility.ELIGIBLE or sec.verification_state is not CoverageState.VERIFIED:
+            if sec.class_eligibility is not Eligibility.ELIGIBLE or sec.verification_state is not CoverageState.VERIFIED:
+                continue
+            if not self._events_verified(m.instrument_id):
                 continue
             if m.exchange_mic not in TARGET_EXCHANGES:
                 continue
@@ -713,6 +773,8 @@ class CoverageInventoryRow:
                      "data_rights")
 
     def __post_init__(self) -> None:
+        if not _SID_RE.match(self.security_id or ""):
+            raise RequestValidationError("inventory security_id must be a permanent US:SEC# id or UNRESOLVED#...")
         for f in self._STATE_FIELDS:
             object.__setattr__(self, f, as_state(getattr(self, f)))
         s, e = require_target_window(self.requested_start_utc, self.requested_end_utc)
@@ -757,7 +819,19 @@ class PilotStage(str, Enum):
     E_FULL_BACKFILL = "E_FULL_BACKFILL"
 
 
-_OWNER_REF_RE = re.compile(r"^OWNER-AUTH-\d{4}-\d{2}-\d{2}-[A-Za-z0-9]+$")
+_OWNER_REF_RE = re.compile(r"^OWNER-AUTH-(\d{4}-\d{2}-\d{2})-[A-Za-z0-9]+$")
+BAR_STAGES = frozenset({PilotStage.D_BOUNDED_PILOT, PilotStage.E_FULL_BACKFILL})
+
+
+def valid_owner_ref(ref: Optional[str]) -> bool:
+    m = _OWNER_REF_RE.match(ref or "")
+    if not m:
+        return False
+    try:
+        date.fromisoformat(m.group(1))
+    except ValueError:
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -795,7 +869,10 @@ class HistoricalPilotSpec:
             raise RequestValidationError("adjusted history is BLOCKED: no production corporate-action source")
         if self.stage in (PilotStage.D_BOUNDED_PILOT, PilotStage.E_FULL_BACKFILL) and not self.symbols:
             raise RequestValidationError("stages D/E need an explicit symbol list")
-        object.__setattr__(self, "symbols", tuple(sorted(dict.fromkeys(s.strip().upper() for s in self.symbols))))
+        syms = tuple(str(x).strip().upper() for x in self.symbols)
+        if any(not x for x in syms):
+            raise RequestValidationError("blank symbol in pilot symbol list")
+        object.__setattr__(self, "symbols", tuple(sorted(dict.fromkeys(syms))))
 
     @property
     def start_utc(self) -> datetime:
@@ -811,15 +888,17 @@ class HistoricalPilotSpec:
 
     def blockers(self) -> List[str]:
         b: List[str] = []
-        if self.stage in (PilotStage.A_METADATA_DISCOVERY,) and not self.o1_sec_contact_ref:
+        if self.stage is PilotStage.A_METADATA_DISCOVERY and not self.o1_sec_contact_ref:
             b.append("O-1: SEC EDGAR User-Agent contact not provided (network discovery blocked)")
+        if self.stage is PilotStage.B_PROVIDER_COVERAGE and not self.a1_entitlement_ref:
+            b.append("A1: account entitlement probe not executed/authorised (entitlement and actual coverage UNKNOWN)")
         if self.stage in (PilotStage.D_BOUNDED_PILOT, PilotStage.E_FULL_BACKFILL, PilotStage.C_OWNER_PERMISSIONS):
             if not self.o2_storage_confirmation_ref:
                 b.append("O-2: written storage/retention permission missing")
             if not self.a1_entitlement_ref:
                 b.append("A1: account entitlement probe not executed/authorised")
         if self.stage in (PilotStage.D_BOUNDED_PILOT, PilotStage.E_FULL_BACKFILL):
-            if not (self.owner_authorization_ref and _OWNER_REF_RE.match(self.owner_authorization_ref)):
+            if not valid_owner_ref(self.owner_authorization_ref):
                 b.append("owner_authorization_ref (OWNER-AUTH-YYYY-MM-DD-<id>) missing")
             if not self.storage_root:
                 b.append("storage root not authorised")
@@ -827,7 +906,7 @@ class HistoricalPilotSpec:
                 b.append("account RPM allocation vs live bot not decided")
         if self.stage is PilotStage.E_FULL_BACKFILL and not self.stage_d_pass_ref:
             b.append("Stage D bounded pilot has not passed")
-        if self.stage is not PilotStage.A_METADATA_DISCOVERY:
+        if self.stage in BAR_STAGES:
             b.append("universe discovery (Stage A) incomplete: PIT membership UNKNOWN")
         return b
 
@@ -837,7 +916,10 @@ class HistoricalPilotSpec:
             raise PilotNotAuthorizedError("; ".join(bl))
 
     def bars_requests(self, *, months_per_chunk: int = 1) -> List[BarsRequest]:
-        """Planned requests (only after authorisation). Every request is clipped to the 2016-2019 window."""
+        """Planned requests for stages D/E only, after authorisation. Stages A/B/C never produce bar requests.
+        Every request is clipped to the 2016-2019 window."""
+        if self.stage not in BAR_STAGES:
+            raise PilotNotAuthorizedError(f"{self.stage.value} is metadata/permission work: it never produces bar requests")
         self.assert_authorized()
         out: List[BarsRequest] = []
         y, m = self.start_date.year, self.start_date.month
@@ -864,6 +946,7 @@ class HistoricalPilotSpec:
 
 # ------------------------------------------------------------------------------- 93-symbol baseline comparison
 WINDOW_FORMS_IPO = frozenset({"S-1", "F-1"})
+PERIODIC_FORMS = frozenset({"10-K", "10-Q", "20-F", "40-F"})
 _NAME_NORM_RE = re.compile(r"[^A-Z0-9]")
 
 
@@ -922,6 +1005,7 @@ def classify_baseline(ev: BaselineEvidence) -> Dict[str, Any]:
                            "boundary_exchange_2019_12_31": ev.boundary_exchange}
 
     if ev.master_listing_effective > TARGET_END_DATE:
+        out.update(boundary_symbol_2019_12_31=None, boundary_exchange_2019_12_31=None)
         out.update(presence="NOT_YET_LISTED", presence_state=CoverageState.VERIFIED.value,
                    flags=["LISTED_AFTER_2019"], notes=[f"master listing effective {ev.master_listing_effective}"],
                    identity_state=CoverageState.VERIFIED.value, subsequently_delisted="NO (master lifecycle "
@@ -933,8 +1017,28 @@ def classify_baseline(ev: BaselineEvidence) -> Dict[str, Any]:
                    subsequently_delisted="UNKNOWN")
         return out
 
-    ipo = sorted(f[0] for f in inwin if f[1] in WINDOW_FORMS_IPO)
     prosp = sorted(f[0] for f in inwin if f[1] == "424B4")
+    a12b = sorted(f[0] for f in inwin if f[1] == "8-A12B")
+
+    def _periodic_before(d: str) -> bool:
+        return any(f[1] in PERIODIC_FORMS and f[0] < d for f in ev.filings)
+
+    def _reg_within_year_before(d: str) -> List[str]:
+        y = (date.fromisoformat(d) - timedelta(days=365)).isoformat()
+        return sorted(f[0] for f in ev.filings if f[1] in WINDOW_FORMS_IPO and y <= f[0] <= d)
+
+    # IPO: a 424B4 in the window, an S-1/F-1 within the prior year (may be before 2016), and no periodic report
+    # (10-K/10-Q/20-F/40-F) before it -> excludes follow-on offerings by existing registrants.
+    ipo: List[str] = []
+    for d in prosp:
+        regs = _reg_within_year_before(d)
+        if regs and not _periodic_before(d):
+            ipo, prosp = regs, [d]
+            break
+    if not ipo:
+        prosp = []
+    # direct listing candidate: S-1/F-1 and 8-A12B in the window, no 424B4, no periodic report before the 8-A12B
+    direct = [d for d in a12b if not _periodic_before(d) and _reg_within_year_before(d) and not ipo]
     spin = sorted(f[0] for f in inwin if f[1] == "10-12B")
     succ = sorted(f[0] for f in inwin if f[1] == "8-K12B")
     item301 = sorted(f[0] for f in inwin if f[1].startswith("8-K") and "3.01" in f[2].split(","))
@@ -942,6 +1046,9 @@ def classify_baseline(ev: BaselineEvidence) -> Dict[str, Any]:
     if ipo and prosp:
         flags.append("IPO_IN_WINDOW")
         notes.append(f"S-1/F-1 {ipo[0]}, 424B4 {prosp[0]} (filing dates, not listing effective dates)")
+    if direct:
+        flags.append("POSSIBLE_DIRECT_LISTING_IN_WINDOW")
+        notes.append(f"S-1/F-1 + 8-A12B {direct[0]} without 424B4 or prior periodic reports (needs the document)")
     if spin:
         flags.append("SPINOFF_REGISTRATION_IN_WINDOW")
         notes.append(f"Form 10-12B {spin[0]}")
@@ -964,13 +1071,13 @@ def classify_baseline(ev: BaselineEvidence) -> Dict[str, Any]:
     if ev.boundary_symbol and ev.boundary_symbol != ev.ticker:
         flags.append("DIFFERENT_SYMBOL_AT_2019_12_31")
         notes.append(f"symbol at 2019-12-31 was {ev.boundary_symbol} (verified Phase 1 mapping)")
-    if filer_new and not (ipo and prosp):
+    if filer_new and not (ipo and prosp) and not direct:
         flags.append("FILER_CREATED_IN_WINDOW_OR_LATER")
         notes.append(f"earliest filing {ev.earliest_filing}: the 2016 trading entity is a different, unlinked filer")
     if filer_new and ev.earliest_filing and ev.earliest_filing > hi:
         flags.append("PREDECESSOR_REQUIRED")
 
-    if "IPO_IN_WINDOW" in flags or "SPINOFF_REGISTRATION_IN_WINDOW" in flags:
+    if any(f in flags for f in ("IPO_IN_WINDOW", "SPINOFF_REGISTRATION_IN_WINDOW", "POSSIBLE_DIRECT_LISTING_IN_WINDOW")):
         presence, pstate = "LISTED_PARTWAY", CoverageState.PARTIAL
     elif flags and any(f in flags for f in ("SUCCESSOR_ISSUER_IN_WINDOW", "FILER_CREATED_IN_WINDOW_OR_LATER",
                                             "PREDECESSOR_REQUIRED")):
