@@ -41,7 +41,7 @@ from ..providers.listing_history import (
     ListingStatus,
     SecurityClass,
 )
-from ..providers.corporate_actions import VerificationStatus
+from ..providers.corporate_actions import CoverageStatus, VerificationStatus
 from ..providers.policy import DEVELOPMENT_CUTOFF_UTC
 
 UTC = timezone.utc
@@ -341,19 +341,49 @@ def pit_universe_completeness(matrix: Sequence[SourceCapability] = SOURCE_CAPABI
 
 
 SNAPSHOT_ONLY_SOURCE_IDS = frozenset(s.source_id for s in SOURCE_CAPABILITY_MATRIX if s.snapshot_only)
-HISTORICAL_SOURCE_IDS = frozenset(s.source_id for s in SOURCE_CAPABILITY_MATRIX if not s.snapshot_only)
+# Sources that may supply listing facts or seed the historical roster: registered, not a current snapshot, and with
+# some point-in-time listing-history capability (pit_listing_history not NOT_SUPPORTED). This refuses e.g. the
+# survivor-selected security_master_v4_2 and the Alpaca asof/corporate-action feeds (iteration 03, R2-03).
+HISTORICAL_SOURCE_IDS = frozenset(s.source_id for s in SOURCE_CAPABILITY_MATRIX
+                                  if not s.snapshot_only and s.pit_listing_history is not CoverageState.NOT_SUPPORTED)
+_SOURCE_BY_ID = {s.source_id: s for s in SOURCE_CAPABILITY_MATRIX}
 _TEST_SOURCE_RE = re.compile(r"^(synthetic|fake)([_:.-][A-Za-z0-9_.:-]*)?$")
 
 
-def require_historical_source(source_id: str) -> str:
-    """Dated listing facts may come only from a registered non-snapshot source (or an explicit synthetic/fake test
-    source). Snapshot sources and unregistered names (aliases such as 'nasdaqlisted') are refused."""
+def is_test_source(source_id: str) -> bool:
+    return bool(_TEST_SOURCE_RE.fullmatch((source_id or "").strip()))
+
+
+def require_historical_source(source_id: str, *, allow_test: bool = False) -> str:
+    """Listing facts and roster entries may come only from ``HISTORICAL_SOURCE_IDS``. Snapshot sources, unregistered
+    names (aliases such as 'nasdaqlisted') and sources without PIT listing capability are refused. ``synthetic*`` /
+    ``fake*`` test sources are refused unless the caller opts in explicitly with ``allow_test=True``."""
     sid = (source_id or "").strip()
     if sid in SNAPSHOT_ONLY_SOURCE_IDS:
         raise CurrentListAsHistoryError(f"{sid} is a current snapshot and cannot provide historical listing facts")
-    if sid not in HISTORICAL_SOURCE_IDS and not _TEST_SOURCE_RE.match(sid):
-        raise CurrentListAsHistoryError(f"{sid!r} is not a registered historical source (see SOURCE_CAPABILITY_MATRIX)")
+    if is_test_source(sid):
+        if not allow_test:
+            raise CurrentListAsHistoryError(f"{sid!r} is a test source; test sources need an explicit opt-in")
+        return sid
+    if sid not in HISTORICAL_SOURCE_IDS:
+        raise CurrentListAsHistoryError(f"{sid!r} is not a registered source with point-in-time listing capability "
+                                        "(see SOURCE_CAPABILITY_MATRIX)")
     return sid
+
+
+def require_coverage_source(cov: ListingCoverage, *, allow_test: bool = False) -> None:
+    """A COMPLETE_VERIFIED coverage record can make a snapshot survivorship-bias free, so its source must establish
+    exchange membership for every covered exchange and year (``SourceCapability.establishes_exchange_membership``).
+    No source in this task does; test sources only with an explicit opt-in."""
+    sid = require_historical_source(cov.source_id, allow_test=allow_test)
+    if cov.status is not CoverageStatus.COMPLETE_VERIFIED or is_test_source(sid):
+        return
+    cap = _SOURCE_BY_ID[sid]
+    for ex in cov.exchanges:
+        for y in range(cov.start.year, cov.end.year + 1):
+            if not cap.establishes_exchange_membership(ex, y):
+                raise CurrentListAsHistoryError(f"coverage from {sid} cannot be COMPLETE_VERIFIED for {ex} {y}: the "
+                                                "source does not establish exchange membership")
 
 
 # --------------------------------------------------------------------------------------------- securities
@@ -396,7 +426,10 @@ def stable_security_id(*, cik: Optional[str] = None, cusip: Optional[str] = None
     return sid if status == "VERIFIED_PERMANENT_ID" else None
 
 
-_SID_RE = re.compile(r"^(US:SEC#[0-9a-f]{24}|UNRESOLVED#[A-Za-z0-9_.:-]{3,120})$")
+_SID_RE = re.compile(r"^(US:SEC#[0-9a-f]{24}|UNRESOLVED#(?!(?:ticker|symbol|sym|tkr):)[a-z][a-z0-9_.-]{1,40}:"
+                     r"[A-Za-z0-9_.:-]{1,120})$")
+# UNRESOLVED ids must be namespaced ``UNRESOLVED#<source-namespace>:<record>``; a bare ``UNRESOLVED#AAPL`` or a
+# ``ticker:``/``symbol:`` namespace is a ticker label and is refused (iteration 03, R2-07).
 
 
 @dataclass(frozen=True)
@@ -416,13 +449,14 @@ class DiscoveredSecurity:
     first_listing_date: Optional[date] = None
     delisting_date: Optional[date] = None
     known_gaps: Tuple[str, ...] = ()
+    test_fixture: bool = False          # explicit opt-in for synthetic/fake sources (tests only)
 
     def __post_init__(self) -> None:
         if not isinstance(self.instrument_class, InstrumentClass):
             raise RequestValidationError("instrument_class must be an InstrumentClass")
         object.__setattr__(self, "classification_state", as_state(self.classification_state))
         object.__setattr__(self, "verification_state", as_state(self.verification_state))
-        if not _SID_RE.match(self.security_id or ""):
+        if not _SID_RE.fullmatch(self.security_id or ""):
             raise RequestValidationError(
                 f"security_id {self.security_id!r} must be a permanent ID (US:SEC#...) or an explicit UNRESOLVED#...; "
                 "a ticker is never a security identity")
@@ -430,10 +464,12 @@ class DiscoveredSecurity:
             raise RequestValidationError("an UNRESOLVED identity cannot be VERIFIED")
         if not self.source_id.strip() or not self.source_version.strip():
             raise RequestValidationError("source_id and source_version are required")
-        if self.first_listing_date or self.delisting_date:
-            require_historical_source(self.source_id)
-        if self.source_published_utc is not None:
-            object.__setattr__(self, "source_published_utc", _utc(self.source_published_utc, "source_published_utc"))
+        # the roster itself is historical knowledge: a current list cannot even seed it (iteration 03, R2-03)
+        require_historical_source(self.source_id, allow_test=self.test_fixture)
+        if self.source_published_utc is None:
+            raise RequestValidationError("source_published_utc is required: it is when the security first became "
+                                         "knowable (earliest public record), and gates point-in-time snapshots")
+        object.__setattr__(self, "source_published_utc", _utc(self.source_published_utc, "source_published_utc"))
         if self.first_listing_date and self.delisting_date and self.delisting_date <= self.first_listing_date:
             raise RequestValidationError("delisting_date must be after first_listing_date")
         ids = tuple(sorted((str(k).upper(), str(v).strip()) for k, v in self.identifiers if str(v).strip()))
@@ -499,9 +535,9 @@ def listing_event(security: DiscoveredSecurity, event_type: ListingEventType, ti
                   exchange_mic: str, source_id: str, source_record_id: str, verification_status: Any,
                   previous_symbol: Optional[str] = None, previous_exchange_mic: Optional[str] = None,
                   counterparty_security_id: Optional[str] = None,
-                  limitations: Tuple[str, ...] = ()) -> ListingHistoryEvent:
+                  limitations: Tuple[str, ...] = (), allow_test_source: bool = False) -> ListingHistoryEvent:
     """Build a reviewed ``ListingHistoryEvent`` from a discovered security. Snapshot/unregistered sources refused."""
-    require_historical_source(source_id)
+    require_historical_source(source_id, allow_test=allow_test_source)
     extra = []
     if timing.announced_utc is not None:
         extra.append(f"announced_utc={timing.announced_utc.isoformat()}")
@@ -534,16 +570,22 @@ class HistoricalUniverse:
     (never from ``DiscoveredSecurity.primary_venue``, which is informational). A security with no listing state known
     at ``t`` is ``unresolved`` (with id and reason) unless verified listing coverage for both exchanges says it was not
     listed, or a LISTED event already published by ``t`` takes effect later (announced listing -> ``pre_listing``).
-    Adding events published after ``t`` never changes the snapshot at ``t``."""
+    The roster is point-in-time too: a security enters snapshots only from its ``source_published_utc`` (earliest
+    public record) or its first event publication. Adding securities or events published after ``t`` never changes the
+    snapshot at ``t``, including ``snapshot_sha256``. Synthetic/fake sources need ``allow_test_sources=True``."""
 
     def __init__(self, securities: Sequence[DiscoveredSecurity], events: Sequence[ListingHistoryEvent], *,
-                 coverage: Sequence[ListingCoverage] = (), source_registry: Optional[Sequence[Dict[str, str]]] = None
-                 ) -> None:
+                 coverage: Sequence[ListingCoverage] = (), source_registry: Optional[Sequence[Dict[str, str]]] = None,
+                 allow_test_sources: bool = False) -> None:
+        self.allow_test_sources = bool(allow_test_sources)
         by_id: Dict[str, DiscoveredSecurity] = {}
         anchors: Dict[Tuple[str, str, str, str], str] = {}
         for s in securities:
             if s.security_id in by_id:
                 raise DuplicateSecurityError(f"duplicate security_id {s.security_id}")
+            require_historical_source(s.source_id, allow_test=self.allow_test_sources)
+            if s.source_published_utc >= DEVELOPMENT_CUTOFF_UTC:
+                raise HoldoutAccessError(f"security {s.security_id} was published inside the sealed 2026+ partition")
             by_id[s.security_id] = s
             for k, v in s.identifiers:
                 key = (k, v, s.instrument_class.value, s.share_class.upper())
@@ -555,9 +597,17 @@ class HistoricalUniverse:
         for e in events:
             if e.security_id not in by_id:
                 raise RequestValidationError(f"event {e.event_id} references unknown security {e.security_id}")
-            require_historical_source(e.source_id)
+            require_historical_source(e.source_id, allow_test=self.allow_test_sources)
+            want = _LISTING_CLASS.get(by_id[e.security_id].instrument_class, SecurityClass.UNKNOWN)
+            if (e.event_type is not ListingEventType.CLASS_CHANGE and e.security_class is not SecurityClass.UNKNOWN
+                    and e.security_class is not want):
+                raise RequestValidationError(f"event {e.event_id} class {e.security_class.value} contradicts the "
+                                             f"security's class {by_id[e.security_id].instrument_class.value}")
             if e.effective_utc >= DEVELOPMENT_CUTOFF_UTC or e.published_utc >= DEVELOPMENT_CUTOFF_UTC:
                 raise HoldoutAccessError(f"event {e.event_id} is dated inside the sealed 2026+ partition")
+        for c in coverage:
+            require_coverage_source(c, allow_test=self.allow_test_sources)
+        self.coverage = tuple(coverage)
         self.securities = dict(sorted(by_id.items()))
         kw = {} if source_registry is None else {"source_registry": source_registry}
         self.book = ListingHistoryBook(events, coverage, **kw)
@@ -593,12 +643,29 @@ class HistoricalUniverse:
         return bool(evs) and all(e.verification_status in VERIFIED_EVENT_STATUSES for e in evs)
 
     # -- snapshots
+    def _known_at(self, sid: str, t: datetime) -> bool:
+        """The security is part of the roster at ``t`` only if its earliest public record was published by ``t``
+        (iteration 03, R2-01). An event published by ``t`` also makes it known."""
+        sec = self.securities[sid]
+        return sec.source_published_utc <= t or any(e.published_utc <= t for e in self._by_sec.get(sid, ()))
+
+    def _pit_knowledge_sha256(self, t: datetime, known: Sequence[str]) -> str:
+        """Digest of exactly what a snapshot at ``t`` may see: roster known by ``t``, events published by ``t``, and
+        the coverage records. Information published later cannot change it (iteration 03, R2-02)."""
+        evs = sorted(e.event_id for e in self.book.events if e.published_utc <= t and e.security_id in known)
+        cov = sorted([c.source_id, list(c.exchanges), c.start.isoformat(), c.end.isoformat(), c.status.value]
+                     for c in self.coverage)
+        return canonical_sha256({"securities": sorted(known), "events": evs, "coverage": cov,
+                                 "test_sources_allowed": self.allow_test_sources})
+
     def snapshot(self, as_of_utc: datetime) -> Dict[str, Any]:
         t = require_target_instant(as_of_utc)
         ny_day = t.astimezone(NY).date()
         complete = self._covered_all(ny_day)
-        members, excluded, unresolved, pre_listing, not_listed = [], [], [], [], 0
-        for sid, sec in self.securities.items():
+        members, excluded, unresolved, pre_listing, inactive, not_listed = [], [], [], [], [], 0
+        known = [sid for sid in self.securities if self._known_at(sid, t)]
+        for sid in known:
+            sec = self.securities[sid]
             st = self.book.state_as_of(sid, t)
             row = {"security_id": sid, "symbol": st.symbol, "exchange_mic": st.exchange_mic, "status": st.status.value,
                    "instrument_class": sec.instrument_class.value}
@@ -606,32 +673,42 @@ class HistoricalUniverse:
             if cls is Eligibility.EXCLUDED:
                 excluded.append(dict(row, reason=f"class {sec.instrument_class.value} excluded"))
                 continue
+            seen = [e for e in self._by_sec.get(sid, ()) if e.published_utc <= t]
             if st.status is ListingStatus.UNKNOWN:
-                announced = [e for e in self._by_sec.get(sid, ()) if e.event_type is ListingEventType.LISTED
-                             and e.published_utc <= t < e.effective_utc]
+                announced = [e for e in seen if e.event_type is ListingEventType.LISTED and t < e.effective_utc
+                             and e.exchange_mic in TARGET_EXCHANGES]
                 if announced:
                     pre_listing.append(dict(row, reason="listing announced by as-of, effective "
-                                            + announced[0].effective_utc.isoformat()))
+                                            + announced[0].effective_utc.isoformat() + " on "
+                                            + announced[0].exchange_mic))
                 elif complete:
                     not_listed += 1          # verified coverage: genuinely not listed on XNAS/XNYS at t
                 else:
                     unresolved.append(dict(row, reason="no listing event known at as-of (point-in-time)"))
                 continue
             if st.status not in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED):
+                inactive.append(row)
                 continue
             if st.exchange_mic not in TARGET_EXCHANGES:
                 excluded.append(dict(row, reason=f"venue {st.exchange_mic} at as-of"))
             elif cls is Eligibility.UNRESOLVED:
                 unresolved.append(dict(row, reason="classification or identity unresolved"))
+            elif st.security_class != _LISTING_CLASS[sec.instrument_class].value:
+                unresolved.append(dict(row, reason=f"point-in-time class {st.security_class} differs from "
+                                                   f"discovered class {sec.instrument_class.value}"))
+            elif any(e.event_type is ListingEventType.MERGER_COMPLETED and e.effective_utc <= t for e in seen):
+                unresolved.append(dict(row, reason="merger completed but no delisting record: listing state "
+                                                   "inconsistent"))
             else:
                 members.append(dict(row, events_verified=self._events_verified(sid, t)))
         snap = {"version": HISTORICAL_UNIVERSE_VERSION, "as_of_utc": t.isoformat(), "as_of_ny_date": ny_day.isoformat(),
                 "knowledge": "point-in-time", "exchanges": list(TARGET_EXCHANGES),
                 "eligible_classes": sorted(c.value for c in ELIGIBLE_CLASSES),
                 "membership_completeness": (CoverageState.VERIFIED if complete else CoverageState.UNKNOWN).value,
-                "survivorship_bias_free": complete,
+                "survivorship_bias_free": complete, "test_sources_allowed": self.allow_test_sources,
                 "members": members, "excluded": excluded, "unresolved": unresolved, "pre_listing": pre_listing,
-                "not_listed_count": not_listed, "book_sha256": self.book.version_sha256}
+                "inactive": inactive, "not_listed_count": not_listed,
+                "pit_knowledge_sha256": self._pit_knowledge_sha256(t, known)}
         snap["snapshot_sha256"] = canonical_sha256(snap)
         return snap
 
@@ -702,20 +779,26 @@ class HistoricalUniverse:
                                          if self.securities[sid].instrument_class is InstrumentClass.ADR
                                          and self._active_on_target_in_window(sid)),
             "incomplete_identity_history": sum(1 for s in self.securities.values()
-                                               if not s.identity_resolved or s.known_gaps),
+                                               if s.class_eligibility is not Eligibility.EXCLUDED
+                                               and (not s.identity_resolved or s.known_gaps)),
             "unresolved_exchange_membership": len({r["security_id"] for sn in snaps.values()
                                                    for r in sn["unresolved"]}),
         }
         basis = {"active_on_2016_01_01": "point-in-time snapshot at 2016-01-01T00:00 NY",
                  "unresolved_exchange_membership": "securities unresolved in any annual PIT snapshot",
-                 "incomplete_identity_history": "UNRESOLVED identity or declared known_gaps",
+                 "incomplete_identity_history": "not class-EXCLUDED, and UNRESOLVED identity or declared known_gaps "
+                                                "(all loaded securities, retrospective)",
+                 "first_listed_2016": "first LISTED event on XNAS/XNYS effective in that NY year (earlier listings on "
+                                      "other venues are ignored)",
                  "adrs_active_2016_2019": "eligible ADRs ACTIVE/SUSPENDED on XNAS/XNYS at some instant in the window"}
+        for y in TARGET_YEARS:
+            basis[f"first_listed_{y}"] = basis["first_listed_2016"]
         return {k: {"observed_in_loaded_evidence": observed[k], "exchange_wide": scope,
                     "basis": basis.get(k, "class-eligible securities, XNAS/XNYS events effective in the window "
                                           "(retrospective, all loaded events)")} for k in CATEGORY_KEYS}
 
     # -- downloader hand-off
-    def symbol_identities(self, *, mapping_version: str) -> List[Any]:
+    def symbol_identities(self, *, mapping_version: str, allow_test_export: bool = False) -> List[Any]:
         """PIT ticker intervals as the writer's ``SymbolIdentity`` rows, clipped to the target window. Emitted only for
         class-ELIGIBLE securities with a VERIFIED identity whose every loaded event is VERIFIED_PRIMARY_SOURCE or
         CROSS_CHECKED, and only for intervals on XNAS/XNYS; everything else is left out (the resolver refuses it)."""
@@ -728,6 +811,10 @@ class HistoricalUniverse:
                 continue
             if not self._events_verified(m.instrument_id):
                 continue
+            test_src = is_test_source(sec.source_id) or any(is_test_source(e.source_id)
+                                                             for e in self._by_sec.get(m.instrument_id, ()))
+            if test_src and not allow_test_export:
+                continue                 # test-source facts never reach the downloader without explicit opt-in
             if m.exchange_mic not in TARGET_EXCHANGES:
                 continue
             s = max(m.effective_start_utc, TARGET_START_UTC)
@@ -737,7 +824,7 @@ class HistoricalUniverse:
                 continue
             out.append(SymbolIdentity(symbol=m.ticker, security_id=m.instrument_id, mapping_version=mapping_version,
                                       identity_status="VERIFIED_PERMANENT_ID", valid_from_utc=s, valid_to_utc=e,
-                                      source=m.source_provenance))
+                                      source=("TEST_ONLY:" if test_src else "") + m.source_provenance))
         return sorted(out, key=lambda i: (i.symbol, i.valid_from_utc, i.security_id))
 
 
@@ -773,7 +860,7 @@ class CoverageInventoryRow:
                      "data_rights")
 
     def __post_init__(self) -> None:
-        if not _SID_RE.match(self.security_id or ""):
+        if not _SID_RE.fullmatch(self.security_id or ""):
             raise RequestValidationError("inventory security_id must be a permanent US:SEC# id or UNRESOLVED#...")
         for f in self._STATE_FIELDS:
             object.__setattr__(self, f, as_state(getattr(self, f)))
@@ -824,7 +911,7 @@ BAR_STAGES = frozenset({PilotStage.D_BOUNDED_PILOT, PilotStage.E_FULL_BACKFILL})
 
 
 def valid_owner_ref(ref: Optional[str]) -> bool:
-    m = _OWNER_REF_RE.match(ref or "")
+    m = _OWNER_REF_RE.fullmatch(ref or "")
     if not m:
         return False
     try:
