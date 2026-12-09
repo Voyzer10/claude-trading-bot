@@ -525,6 +525,17 @@ def test_filings_from_submissions_merges_pages_deterministically():
     assert rows == sorted(rows) and len(rows) == 3 and rows[0] == ("2016-03-01", "8-A12B", "", "a3")
 
 
+def test_only_verified_identities_reach_the_downloader():
+    good, soft = sec("0000000025"), sec("0000000026", vstate=CoverageState.PARTIAL)
+    assert soft.eligibility is Eligibility.ELIGIBLE          # eligible class/venue, but identity only PARTIAL
+    u = HistoricalUniverse([good, soft], [ev(good, ListingEventType.LISTED, ts(2015, 1, 5), "GOOD"),
+                                          ev(soft, ListingEventType.LISTED, ts(2015, 1, 5), "SOFT")])
+    assert {m[1] for m in members(u.snapshot(ts(2017, 1, 3)))} == {"GOOD", "SOFT"}
+    ids = u.symbol_identities(mapping_version="m1")
+    assert [(i.symbol, i.security_id) for i in ids] == [("GOOD", good.security_id)]
+    assert StaticIdentityResolver(ids).resolve("SOFT", ts(2017, 1, 3), ts(2017, 1, 4)) is None
+
+
 # ------------------------------------------------------------------------------------------ calendars 2016-2019
 @pytest.mark.parametrize("cal", ["XNYS", "XNAS"])
 def test_verified_calendar_grid_covers_every_target_year(cal):
