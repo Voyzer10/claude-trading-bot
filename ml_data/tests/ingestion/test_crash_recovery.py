@@ -241,6 +241,12 @@ def test_8e_backfill_needs_every_acknowledged_key_not_just_the_count(tmp_path):
     # the honest superset (every acknowledged key + the missing ones) is NOT backfilled from a mismatch status
     a3 = w.commit("c1", _fx.result(req, {"AAPL": full}))
     assert a3.outcome == "REDELIVERY_CONTENT_MISMATCH" and a3.inserted == 0 and store.bars_digest() == digest
+    # more keys than acknowledged but one acknowledged key missing (drop 75, add 76 and 77): not a superset
+    store2, w2 = _writer(tmp_path / "s2")
+    w2.commit("c1", _fx.result(req, {"AAPL": full[:76]}))
+    d2 = store2.bars_digest()
+    b = w2.commit("c1", _fx.result(req, {"AAPL": full[:75] + full[76:]}))
+    assert b.outcome == "REDELIVERY_CONTENT_MISMATCH" and b.inserted == 0 and store2.bars_digest() == d2
 
 
 def test_8f_superset_without_recheck_or_after_a_conflict_is_never_backfilled(tmp_path):
