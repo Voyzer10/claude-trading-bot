@@ -216,6 +216,104 @@ def test_8d_quarantine_backfill_and_partial_redelivery(tmp_path):
     assert a3.outcome == "COMMITTED" and a3.clean and a3.inserted == 78 and store.counts()["bars"] == 156
 
 
+def _march8(n=78, c="100.50"):
+    from datetime import datetime, timezone
+
+    utc = timezone.utc
+    req = _fx.request(start=datetime(2024, 3, 8, tzinfo=utc), end=datetime(2024, 3, 9, tzinfo=utc))
+    return req, [_fx.bar("AAPL", t, c=c) for t in _fx.session_slots(datetime(2024, 3, 8, 14, 30, tzinfo=utc), n)]
+
+
+def test_8e_backfill_needs_every_acknowledged_key_not_just_the_count(tmp_path):
+    """R3-01: acknowledged {0..75} (re-check required). A delivery that drops bar 75, repeats bar 0 (an identical
+    in-batch duplicate, a DQ WARNING only) and adds 76 has as many matching rows as the ledger count. It must not
+    be backfilled: it is a key-set mismatch, nothing is inserted."""
+    store, w = _writer(tmp_path)
+    req, full = _march8()
+    a1 = w.commit("c1", _fx.result(req, {"AAPL": full[:76]}))
+    assert a1.outcome == "COMMITTED" and store.recheck_required_chunks() == ["c1"]
+    digest = store.bars_digest()
+    abuse = full[:75] + [full[0], full[76]]
+    a2 = w.commit("c1", _fx.result(req, {"AAPL": abuse}))
+    assert a2.outcome == "REDELIVERY_CONTENT_MISMATCH" and not a2.clean and a2.inserted == 0
+    assert a2.batch_duplicates == 1 and a2.withheld == 1
+    assert store.bars_digest() == digest and not store.committed("c1").clean
+    # the honest superset (every acknowledged key + the missing ones) is NOT backfilled from a mismatch status
+    a3 = w.commit("c1", _fx.result(req, {"AAPL": full}))
+    assert a3.outcome == "REDELIVERY_CONTENT_MISMATCH" and a3.inserted == 0 and store.bars_digest() == digest
+
+
+def test_8f_superset_without_recheck_or_after_a_conflict_is_never_backfilled(tmp_path):
+    """R3-02: the two guards of RECHECK_BACKFILLED. (i) the acknowledged report did not ask for a re-check;
+    (ii) the ledger is quarantined (conflict). Both supersets are refused and insert nothing."""
+    store, w = _writer(tmp_path)
+    req, full = _march8()
+    # (i) a full clean chunk, no re-check needed; a superset of it (extended-hours bar) is a mismatch
+    a1 = w.commit("c1", _fx.result(req, {"AAPL": full}))
+    assert a1.outcome == "COMMITTED" and store.recheck_required_chunks() == []
+    from datetime import timedelta as _td
+    extra = _fx.bar("AAPL", full[0].start_utc - _td(minutes=5))              # pre-market slot, new key
+    digest = store.bars_digest()
+    sup = w.commit("c1", _fx.result(req, {"AAPL": [extra] + full}))
+    assert sup.dq_status == "PASS", "fixture must reach the store"
+    assert sup.outcome == "REDELIVERY_CONTENT_MISMATCH" and sup.inserted == 0 and store.bars_digest() == digest
+    # (ii) a re-check chunk that took a conflict: a later clean superset stays held, the conflict is sticky (R3-06)
+    store2, w2 = _writer(tmp_path / "s2")
+    w2.commit("c2", _fx.result(req, {"AAPL": full[:76]}))
+    assert store2.recheck_required_chunks() == ["c2"]
+    bad = list(full[:76])
+    bad[3] = _fx.bar("AAPL", full[3].start_utc, c="99.00")
+    q = w2.commit("c2", _fx.result(req, {"AAPL": bad}))
+    assert q.outcome == "CONFLICT_QUARANTINED" and q.conflicts == 1
+    d2 = store2.bars_digest()
+    held = w2.commit("c2", _fx.result(req, {"AAPL": full}))
+    assert held.outcome == "REDELIVERY_CONTENT_MISMATCH" and not held.clean and held.inserted == 0
+    assert held.withheld == 2
+    assert store2.bars_digest() == d2
+    assert store2.query("SELECT status FROM chunks WHERE chunk_id=?", ["c2"])[0][0] == "CONFLICT_QUARANTINED"
+
+
+def test_8g_a_conflict_is_sticky_against_an_identical_redelivery(tmp_path):
+    """R3-06: after CONFLICT_QUARANTINED, a redelivery identical to the acknowledged one does not clear the status;
+    the ledger stays unclean, so neither checkpoint repair nor a backfill can treat the chunk as acknowledged."""
+    store, w = _writer(tmp_path)
+    fp, res = _one_chunk(seed=7)
+    _fp, other = _one_chunk(seed=99)
+    w.commit(fp, res)
+    w.commit(fp, other)
+    again = w.commit(fp, res)
+    assert again.outcome == "CONFLICT_UNRESOLVED" and not again.clean and again.durable
+    led = store.committed(fp)
+    assert led.outcome == "CONFLICT_QUARANTINED" and not led.clean
+    outcomes = [r[0] for r in store.query("SELECT outcome FROM deliveries WHERE chunk_id=? ORDER BY seq", [fp])]
+    assert outcomes == ["COMMITTED", "CONFLICT_QUARANTINED", "CONFLICT_UNRESOLVED"]
+
+
+def test_8h_in_batch_duplicates_are_dropped_or_quarantined_never_crash(tmp_path):
+    """R3-03: an identical copy inside one delivery is dropped and counted (no IntegrityError); a different copy of
+    the same key inside one delivery (reaching the store) quarantines the whole delivery."""
+    from ml_data.ingestion.store import bar_row
+
+    store, w = _writer(tmp_path)
+    req, full = _march8()
+    a = w.commit("c1", _fx.result(req, {"AAPL": full + [full[10], full[20]]}))
+    assert a.outcome == "COMMITTED" and a.clean and a.inserted == 78 and a.batch_duplicates == 2
+    assert store.counts()["bars"] == 78 and store.verify_integrity()["ok"]
+    assert store.query("SELECT bar_count FROM chunks WHERE chunk_id=?", ["c1"])[0][0] == 78
+    again = w.commit("c1", _fx.result(req, {"AAPL": full}))                   # same key set: identical
+    assert again.outcome == "IDENTICAL_REDELIVERY" and again.clean
+    # store level (DQ would reject this batch first): two different rows for one new key
+    idents, _u = _fx.identities().resolve_all(("AAPL",), req.start_utc, req.end_utc)
+    from datetime import timedelta as _td
+    t = full[-1].start_utc + _td(hours=3)
+    r1 = bar_row(_fx.bar("AAPL", t, c="100.50"), idents["AAPL"], "EXTENDED")
+    r2 = bar_row(_fx.bar("AAPL", t, c="100.75"), idents["AAPL"], "EXTENDED")
+    rep = {"status": "PASS", "report_sha256": "e" * 64, "worst_severity": "INFO"}
+    q = store.commit(chunk_id="c9", run_id="w", result=_fx.result(req, {"AAPL": []}), rows=[r1, r2], report=rep)
+    assert q.outcome == "CONFLICT_QUARANTINED" and q.conflicts == 1 and q.inserted == 0
+    assert store.committed("c9") is None and store.counts()["bars"] == 78
+
+
 def test_8b_conflicting_redelivery_stops_the_run_visibly(tmp_path):
     _run(tmp_path, run_id="first", seed=7)
     for p in (tmp_path / "checkpoints").glob("ckpt_*.json"):

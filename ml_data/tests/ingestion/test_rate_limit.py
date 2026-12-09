@@ -245,6 +245,23 @@ def test_sip_comparator_network_transport_needs_the_shared_budget():
     with pytest.raises(DelayedSipTransportError):
         t("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
     assert lim.shared.granted == 1                                           # the attempt drew from the budget
+    # R3-05 (a): injecting an opener alone does not skip the budget; only the explicit offline test flag does
+    with pytest.raises(DelayedSipTransportError):
+        build_strict_https_sip_transport(opener=_Opener())
+    build_strict_https_sip_transport(opener=_Opener(), unbudgeted_test_opener=True)
+    # R3-05 (b): a 429 with Retry-After is fed to the shared budget, so every user of the scope slows down
+    import urllib.error
+    from email.message import Message
+
+    class _Opener429:
+        def open(self, req, timeout):
+            h = Message()
+            h["Retry-After"] = "7"
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", h, None)
+    t429 = build_strict_https_sip_transport(opener=_Opener429(), rate_limiter=lim)
+    with pytest.raises(DelayedSipTransportError):
+        t429("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
+    assert lim.shared.granted == 2 and [p["retry_after_s"] for p in lim.shared.penalties] == [7.0]
 
 
 def test_no_universal_alpaca_default_reaches_the_network():

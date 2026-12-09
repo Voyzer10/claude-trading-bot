@@ -53,7 +53,9 @@ class OfflineNetworkViolation(RuntimeError):
     """A default (offline) run tried to reach the network."""
 
 
-def _is_local_host(host: Any) -> bool:
+def _is_local_host(host: Any, *, lookup: bool = False) -> bool:
+    """Loopback, unspecified/bind-only and local names. ``lookup=True`` (name resolution only: getaddrinfo,
+    gethostby*) also accepts this machine's own host name; a connect or send to it is never exempt (R3-04)."""
     if host is None:
         return True
     if isinstance(host, bytes):
@@ -67,7 +69,7 @@ def _is_local_host(host: Any) -> bool:
     try:
         ip = ipaddress.ip_address(h)
     except ValueError:
-        return h in _own_hostnames()
+        return lookup and h in _own_hostnames()
     mapped = getattr(ip, "ipv4_mapped", None)            # ::ffff:127.0.0.1 is loopback too
     return ip.is_loopback or (mapped is not None and mapped.is_loopback)
 
@@ -137,7 +139,7 @@ def _patch(socket: Any) -> None:
         return real_sendto(self, data, *args)
 
     def getaddrinfo(host, *args, **kw):  # type: ignore[no-untyped-def]
-        if not _is_local_host(host):
+        if not _is_local_host(host, lookup=True):
             _record("getaddrinfo", host)
         return real_gai(host, *args, **kw)
 
@@ -158,7 +160,7 @@ def _audit(event: str, args: Any) -> None:
         return
     if event in _AUDIT_HOST_ARG:
         host = args[_AUDIT_HOST_ARG[event]] if args else None
-        if not _is_local_host(host):
+        if not _is_local_host(host, lookup=True):
             _record(event, host)
     elif event in _AUDIT_SOCKADDR_ARG:
         sa = args[0] if args else None

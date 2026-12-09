@@ -346,7 +346,7 @@ def test_f05_sip_redirect_rejection_and_decimal_parsing():
             return _FakeResp(self.status, b"")
 
     for status in (301, 302, 303, 307, 308):
-        t = build_strict_https_sip_transport(opener=_RedirectOpener(status))
+        t = build_strict_https_sip_transport(opener=_RedirectOpener(status), unbudgeted_test_opener=True)
         with pytest.raises(ShadowSafetyError, match="redirect"):
             t("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
 
@@ -360,7 +360,8 @@ def test_f05_sip_redirect_rejection_and_decimal_parsing():
 
     # Decimal JSON payload without binary float round-trip
     good_t = build_strict_https_sip_transport(
-        opener=_JsonOpener(200, b'{"bars":[{"t":"2026-12-07T20:50:00Z","o":190.123,"h":191.5,"l":189.9,"c":190.75,"v":50000}]}')
+        opener=_JsonOpener(200, b'{"bars":[{"t":"2026-12-07T20:50:00Z","o":190.123,"h":191.5,"l":189.9,"c":190.75,"v":50000}]}'),
+        unbudgeted_test_opener=True,
     )
     cred = ShadowDataCredential(key_id="PKTEST000", secret_key="SECRET", source="unit-test")
     bars = fetch_delayed_sip_bars(
@@ -377,7 +378,7 @@ def test_f05_sip_redirect_rejection_and_decimal_parsing():
     # Non-finite JSON constants and HTTP 500 fail closed
     with pytest.raises(DelayedSipTransportError):
         parse_sip_json_payload(b'{"bars":[{"o":NaN}]}')
-    err_t = build_strict_https_sip_transport(opener=_JsonOpener(500, b'{"error":"server"}'))
+    err_t = build_strict_https_sip_transport(opener=_JsonOpener(500, b'{"error":"server"}'), unbudgeted_test_opener=True)
     with pytest.raises(DelayedSipTransportError, match="500"):
         err_t("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
 

@@ -98,6 +98,13 @@ if hasattr(socket.socket, "sendmsg"):
 attempt("gethostbyname_localhost", lambda: socket.gethostbyname("localhost"))
 attempt("getnameinfo_external", lambda: socket.getnameinfo(("203.0.113.6", 80), 0))
 attempt("getfqdn_own_host", lambda: socket.getfqdn())
+own = socket.gethostname()
+c1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM); c1.settimeout(0.2)
+attempt("connect_own_host", lambda: c1.connect((own, 9)))
+c2 = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM); c2.settimeout(0.2)
+attempt("raw_connect_own_host", lambda: c2.connect((own, 9)))
+out["own_host_local_for_connect"] = netguard._is_local_host(own)
+out["own_host_local_for_lookup"] = netguard._is_local_host(own, lookup=True)
 out["ipv4_mapped_loopback_local"] = netguard._is_local_host("::ffff:127.0.0.1")
 out["ipv4_mapped_external_local"] = netguard._is_local_host("::ffff:203.0.113.4")
 out["patch_layer_active"] = socket.socket.connect is not _socket.socket.connect
@@ -118,10 +125,12 @@ def test_guard_covers_c_level_and_resolver_paths(tmp_path, mode):
                            "raw_getaddrinfo", "sendmsg", "getnameinfo_external") if k in out]
     assert all(out[k] == "blocked" for k in blocked), out
     assert out["gethostbyname_localhost"] == "allowed"
-    assert out["getfqdn_own_host"] == "allowed"           # own host name is local (R2-06)
+    assert out["getfqdn_own_host"] == "allowed"           # own host name resolves locally (R2-06) ...
+    assert out["connect_own_host"] == out["raw_connect_own_host"] == "blocked"   # ... but is not a connect target (R3-04)
+    assert out["own_host_local_for_connect"] is False and out["own_host_local_for_lookup"] is True
     assert out["ipv4_mapped_loopback_local"] is True and out["ipv4_mapped_external_local"] is False
     assert out["patch_layer_active"] is True             # both layers, not the audit hook alone
-    assert len(log.read_text(encoding="utf-8").splitlines()) == out["violations"] == len(blocked)
+    assert len(log.read_text(encoding="utf-8").splitlines()) == out["violations"] == len(blocked) + 2
 
 
 def test_ci_sitecustomize_guards_every_python_process(tmp_path):

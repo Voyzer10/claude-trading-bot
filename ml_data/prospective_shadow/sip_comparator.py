@@ -88,21 +88,24 @@ def build_strict_https_sip_transport(
     timeout_seconds: float = 15.0,
     opener: Optional[Any] = None,
     rate_limiter: Optional[Any] = None,
+    unbudgeted_test_opener: bool = False,
 ) -> Transport:
     """Build strict HTTPS GET delayed SIP transport (redirect-proof & Decimal-safe JSON).
 
     Intended only for later authorized online parity checks or offline mock-opener unit tests.
 
-    Downloader Readiness V2, section 6: the real network opener (no ``opener`` injected) needs the run's shared
-    Alpaca budget (``SharedAlpacaRateLimiter``); every request, each page included, acquires from it. Without one the
-    builder refuses before anything can be sent. An injected opener is the offline test seam.
+    Downloader Readiness V2, section 6: the transport needs the run's shared Alpaca budget
+    (``SharedAlpacaRateLimiter``); every request, each page included, acquires from it, and every response's headers
+    (success or HTTP error, e.g. 429 with Retry-After) are fed back to it so the other users of the budget slow down
+    too. Without one the builder refuses before anything can be sent. The only exception is an injected offline test
+    opener, which must say so explicitly (``unbudgeted_test_opener=True``): injecting an opener alone no longer
+    skips the budget (R3-05).
     """
-    if opener is None:
-        from ..providers.alpaca_rate_limit import SharedAlpacaRateLimiter
+    from ..providers.alpaca_rate_limit import SharedAlpacaRateLimiter
 
-        if not isinstance(rate_limiter, SharedAlpacaRateLimiter):
-            raise DelayedSipTransportError("network SIP transport requires rate_limiter=SharedAlpacaRateLimiter "
-                                           "(the run's shared Alpaca budget)")
+    if not isinstance(rate_limiter, SharedAlpacaRateLimiter) and not (opener is not None and unbudgeted_test_opener):
+        raise DelayedSipTransportError("SIP transport requires rate_limiter=SharedAlpacaRateLimiter (the run's shared "
+                                       "Alpaca budget); only an explicit offline test opener may run without it")
     strict_opener = opener or urllib.request.build_opener(_StrictNoRedirectHandler)
 
     def _transport(method: str, url: str, headers: Mapping[str, str]) -> Mapping[str, Any]:
@@ -116,6 +119,7 @@ def build_strict_https_sip_transport(
         )
         try:
             with strict_opener.open(req, timeout=float(timeout_seconds)) as resp:  # noqa: S310
+                _feed_headers(rate_limiter, getattr(resp, "headers", None))
                 status = getattr(resp, "status", 200)
                 if int(status) in (301, 302, 303, 307, 308):
                     raise ShadowSafetyError(f"HTTP redirect status {status} rejected by delayed SIP guard")
@@ -125,10 +129,20 @@ def build_strict_https_sip_transport(
         except (ShadowSafetyError, DelayedSipTransportError):
             raise
         except Exception as exc:
+            _feed_headers(rate_limiter, getattr(exc, "headers", None))     # HTTPError (e.g. 429) carries headers
             raise DelayedSipTransportError(f"Delayed SIP request failed: {type(exc).__name__}") from exc
         return parse_sip_json_payload(body)
 
     return _transport
+
+
+def _feed_headers(rate_limiter: Optional[Any], headers: Optional[Any]) -> None:
+    """Pass response headers (Retry-After, X-RateLimit-*) to the shared budget, if there is one."""
+    update = getattr(rate_limiter, "update_from_headers", None)
+    if update is None or headers is None:
+        return
+    items = headers.items() if hasattr(headers, "items") else ()
+    update({str(k): str(v) for k, v in items})
 
 
 @dataclass(frozen=True)
