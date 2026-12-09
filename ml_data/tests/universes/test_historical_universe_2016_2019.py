@@ -1352,3 +1352,12 @@ def test_adr_count_uses_the_snapshot_classifier():
            counterparty_security_id=acq.security_id)])
     c = u.category_counts()["adrs_active_2016_2019"]
     assert c["observed_in_loaded_evidence"] == 1 and c["basis"].startswith("POINT-IN-TIME")
+
+
+def test_adr_first_recorded_mid_window_is_counted_from_its_record():
+    """M118: an ADR listed in 2012 whose own record is first published 2017-05-01 (no events inside the window) is a
+    member of the PIT snapshot from 2017-05-01, so it is counted."""
+    adr = sec("0000000144", cls=InstrumentClass.ADR, venue="XNYS", published=ts(2017, 5, 1))
+    u = HU([adr], [ev(adr, ListingEventType.LISTED, ts(2012, 1, 4), "MWA9", ex="XNYS")])
+    assert u.snapshot(ts(2017, 1, 3))["members"] == []
+    assert u.category_counts()["adrs_active_2016_2019"]["observed_in_loaded_evidence"] == 1
