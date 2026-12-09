@@ -125,6 +125,10 @@ def test_ticker_change_date_from_changed_ticker_symbol_statement() -> None:
     assert IC.stated_ticker_change_date(UTX_8K.replace("On April 3, 2020, ", ""), "RTX") is None   # no stated date
     began = "Our common stock began trading under the symbol “ABC” on the NYSE on May 2, 2022."
     assert IC.stated_ticker_change_date(began, "ABC") == "2022-05-02"
+    meta_8k = ("On May 31, 2022, Meta Platforms, Inc. issued a press release announcing that its Class A common stock "
+               "will begin trading on The Nasdaq Global Select Market under the new ticker symbol 'META' prior to "
+               "market open on June 9, 2022.")
+    assert IC.stated_ticker_change_date(meta_8k, "META") == "2022-06-09"
     assert IC.ny_midnight(__import__("datetime").date(2020, 4, 3)).isoformat() == "2020-04-03T04:00:00+00:00"
 
 

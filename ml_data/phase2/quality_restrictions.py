@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Sequence, Tuple
 
 RESTRICTIONS_VERSION = "phase2-candidate-quality-restrictions-v1"
 COMPLETE = "COMPLETE_INPUT_WINDOW"
@@ -92,13 +93,45 @@ def validate_registry(reg: Mapping[str, Any]) -> None:
         raise QualityRestrictionError("quarantined id list does not match the records")
 
 
+@dataclass(frozen=True, slots=True)
+class ValidatedRegistry:
+    """Immutable, once-validated snapshot of a quality-restrictions registry for O(1) candidate lookups."""
+
+    version: str
+    registry_sha256: str
+    quarantined_ids: FrozenSet[str]
+
+    def ml_training_eligible(self, candidate_id: str) -> bool:
+        return candidate_id not in self.quarantined_ids
+
+    def assert_training_eligible(self, candidate_ids: Sequence[str]) -> None:
+        bad = sorted(set(candidate_ids) & self.quarantined_ids)
+        if bad:
+            raise QualityRestrictionError(f"{len(bad)} quarantined candidate(s) in a training set: {bad}")
+
+
+def prepare_registry(reg: Mapping[str, Any]) -> ValidatedRegistry:
+    """Validate `reg` once and return an immutable ValidatedRegistry for repeated eligibility checks."""
+    validate_registry(reg)
+    return ValidatedRegistry(
+        version=str(reg["version"]),
+        registry_sha256=str(reg["registry_sha256"]),
+        quarantined_ids=frozenset(reg["quarantined_candidate_ids"]),
+    )
+
+
 def ml_training_eligible(candidate_id: str, reg: Mapping[str, Any]) -> bool:
+    if isinstance(reg, ValidatedRegistry):
+        return reg.ml_training_eligible(candidate_id)
     validate_registry(reg)
     return candidate_id not in set(reg["quarantined_candidate_ids"])
 
 
 def assert_training_eligible(candidate_ids: Sequence[str], reg: Mapping[str, Any]) -> None:
     """Gate for a future training-dataset builder: any quarantined id is an error (never silently dropped)."""
+    if isinstance(reg, ValidatedRegistry):
+        reg.assert_training_eligible(candidate_ids)
+        return
     validate_registry(reg)
     bad = sorted(set(candidate_ids) & set(reg["quarantined_candidate_ids"]))
     if bad:

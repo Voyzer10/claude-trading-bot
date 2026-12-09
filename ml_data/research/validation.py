@@ -19,6 +19,9 @@ from .exceptions import ValidationProtocolError
 VALIDATION_PROTOCOL_VERSION = "1.0.0"
 DIRECTION_CLASSES: Tuple[int, ...] = (1, -1, 0)  # LONG (+1), SHORT (-1), NO_TRADE (0)
 _ALLOWED_LABEL_STATUSES = frozenset({"COMPLETE", "AMBIGUOUS_BARRIER"})
+HOLDOUT_POLICY_ACCESSIBLE = "ACCESSIBLE_HOLDOUT"
+HOLDOUT_POLICY_SEALED_COUNT_ONLY = "SEALED_COUNT_ONLY"
+_ALLOWED_HOLDOUT_POLICIES = frozenset({HOLDOUT_POLICY_ACCESSIBLE, HOLDOUT_POLICY_SEALED_COUNT_ONLY})
 
 
 class SplitStrategy(str, Enum):
@@ -63,6 +66,7 @@ class ValidationProtocolConfig:
     min_test_samples: int
     min_trades_for_eval: int
     final_holdout_start_utc: datetime
+    holdout_policy: str = HOLDOUT_POLICY_ACCESSIBLE
 
     def __post_init__(self) -> None:
         if self.protocol_version != VALIDATION_PROTOCOL_VERSION:
@@ -89,6 +93,10 @@ class ValidationProtocolConfig:
             or self.final_holdout_start_utc.utcoffset() != timedelta(0)
         ):
             raise ValidationProtocolError("final_holdout_start_utc must be normalized to UTC (+00:00)")
+        if not isinstance(self.holdout_policy, str) or self.holdout_policy not in _ALLOWED_HOLDOUT_POLICIES:
+            raise ValidationProtocolError(
+                f"Unsupported holdout_policy {self.holdout_policy!r}; expected one of {sorted(_ALLOWED_HOLDOUT_POLICIES)}"
+            )
 
 
 @dataclass(frozen=True)
@@ -115,6 +123,8 @@ class WalkForwardPlan:
     final_holdout_start_utc: datetime
     final_holdout_records: Tuple[LabelRecord, ...]
     plan_sha256: str
+    holdout_policy: str = HOLDOUT_POLICY_ACCESSIBLE
+    sealed_holdout_count: Optional[int] = None
 
 
 def _hash_records(records: Sequence[LabelRecord]) -> str:
@@ -262,6 +272,7 @@ def build_walk_forward_folds(
     config: ValidationProtocolConfig,
     *,
     reject_incomplete: bool = True,
+    sealed_holdout_count: Optional[int] = None,
 ) -> WalkForwardPlan:
     """Build non-overlapping half-open [start, end) chronological walk-forward folds before final_holdout_start_utc."""
     if not records:
@@ -273,8 +284,22 @@ def build_walk_forward_folds(
     ordered = sorted(complete_records, key=lambda r: (r.decision_ts_utc, r.instrument_id, r.horizon_bars))
 
     holdout_records = tuple(r for r in ordered if r.decision_ts_utc >= config.final_holdout_start_utc)
-    if not holdout_records:
-        raise ValidationProtocolError("Final holdout partition [final_holdout_start_utc, ...) is empty")
+    if config.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY:
+        if holdout_records:
+            raise ValidationProtocolError(
+                "SEALED_COUNT_ONLY forbids loading or passing accessible holdout LabelRecords at/after final_holdout_start_utc"
+            )
+        if sealed_holdout_count is None or isinstance(sealed_holdout_count, bool) or not isinstance(sealed_holdout_count, int) or sealed_holdout_count < 0:
+            raise ValidationProtocolError(
+                "SEALED_COUNT_ONLY requires an explicit non-negative integer sealed_holdout_count"
+            )
+    else:
+        if sealed_holdout_count is not None:
+            raise ValidationProtocolError(
+                "sealed_holdout_count may only be provided when holdout_policy == 'SEALED_COUNT_ONLY'"
+            )
+        if not holdout_records:
+            raise ValidationProtocolError("Final holdout partition [final_holdout_start_utc, ...) is empty")
     dev_records = [
         r for r in ordered
         if r.decision_ts_utc < config.final_holdout_start_utc
@@ -345,39 +370,47 @@ def build_walk_forward_folds(
     if not folds:
         raise ValidationProtocolError("No walk-forward folds met minimum sample requirements")
 
-    plan_sha = sha256_of_payload(
-        {
-            "protocol": {
-                "protocol_version": config.protocol_version,
-                "split_strategy": config.split_strategy.value,
-                "train_window_seconds": _td_seconds_canonical(config.train_window),
-                "val_window_seconds": _td_seconds_canonical(config.val_window),
-                "test_window_seconds": _td_seconds_canonical(config.test_window),
-                "step_size_seconds": _td_seconds_canonical(config.step_size),
-                "embargo_delta_seconds": _td_seconds_canonical(config.embargo_delta),
-                "min_train_samples": config.min_train_samples,
-                "min_val_samples": config.min_val_samples,
-                "min_test_samples": config.min_test_samples,
-                "min_trades_for_eval": config.min_trades_for_eval,
-            },
-            "final_holdout_start_utc": config.final_holdout_start_utc.isoformat(),
-            "holdout_hash": _hash_records(holdout_records),
-            "folds": [
-                {
-                    "fold_index": f.fold_index,
-                    "train": _hash_records(f.train_records),
-                    "val": _hash_records(f.val_records),
-                    "test": _hash_records(f.test_records),
-                }
-                for f in folds
-            ],
-        }
-    )
+    plan_payload: Dict[str, Any] = {
+        "protocol": {
+            "protocol_version": config.protocol_version,
+            "split_strategy": config.split_strategy.value,
+            "train_window_seconds": _td_seconds_canonical(config.train_window),
+            "val_window_seconds": _td_seconds_canonical(config.val_window),
+            "test_window_seconds": _td_seconds_canonical(config.test_window),
+            "step_size_seconds": _td_seconds_canonical(config.step_size),
+            "embargo_delta_seconds": _td_seconds_canonical(config.embargo_delta),
+            "min_train_samples": config.min_train_samples,
+            "min_val_samples": config.min_val_samples,
+            "min_test_samples": config.min_test_samples,
+            "min_trades_for_eval": config.min_trades_for_eval,
+        },
+        "final_holdout_start_utc": config.final_holdout_start_utc.isoformat(),
+        "holdout_hash": (
+            sha256_of_payload({"holdout_policy": HOLDOUT_POLICY_SEALED_COUNT_ONLY, "sealed_holdout_count": sealed_holdout_count})
+            if config.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY
+            else _hash_records(holdout_records)
+        ),
+        "folds": [
+            {
+                "fold_index": f.fold_index,
+                "train": _hash_records(f.train_records),
+                "val": _hash_records(f.val_records),
+                "test": _hash_records(f.test_records),
+            }
+            for f in folds
+        ],
+    }
+    if config.holdout_policy != HOLDOUT_POLICY_ACCESSIBLE:
+        plan_payload["holdout_policy"] = config.holdout_policy
+        plan_payload["sealed_holdout_count"] = sealed_holdout_count
+    plan_sha = sha256_of_payload(plan_payload)
     return WalkForwardPlan(
         folds=tuple(folds),
         final_holdout_start_utc=config.final_holdout_start_utc,
         final_holdout_records=holdout_records,
         plan_sha256=plan_sha,
+        holdout_policy=config.holdout_policy,
+        sealed_holdout_count=sealed_holdout_count if config.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY else None,
     )
 
 
@@ -498,9 +531,20 @@ def run_leakage_audit(
             label_ok = False
             issues.append(f"LABEL_LEAKAGE_FOLD_{f.fold_index}:{exc}")
 
-        if any(r.decision_ts_utc >= plan.final_holdout_start_utc for r in (f.train_records + f.val_records + f.test_records)):
+        if any(
+            r.decision_ts_utc >= plan.final_holdout_start_utc
+            or (r.label_available_ts_utc or r.decision_ts_utc) >= plan.final_holdout_start_utc
+            for r in (f.train_records + f.val_records + f.test_records)
+        ):
             holdout_ok = False
             issues.append(f"HOLDOUT_LEAK_FOLD_{f.fold_index}")
+    if plan.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY and (
+        plan.final_holdout_records or plan.sealed_holdout_count is None or plan.sealed_holdout_count < 0
+    ):
+        holdout_ok = False
+        issues.append("INVALID_SEALED_HOLDOUT_STATE")
+
+    for f in plan.folds:
 
         if feature_timestamps_by_fold is not None:
             if f.fold_index not in feature_timestamps_by_fold:
@@ -623,9 +667,13 @@ class PredictionOutcomeSample:
             or isinstance(self.fold_index, bool) or not isinstance(self.fold_index, int) or self.fold_index < -1
         ):
             raise ValidationProtocolError("sample instrument_id must be non-empty, horizon_bars positive int and fold_index >= -1")
-        expected_r = self.actual_net_return / self.risk_unit_return
-        if self.net_r != expected_r:
-            raise ValidationProtocolError("net_r must equal actual_net_return / risk_unit_return")
+        if self.predicted_direction == 0:
+            if self.net_r != Decimal("0"):
+                raise ValidationProtocolError("NO_TRADE predictions (predicted_direction == 0) must have net_r == 0")
+        else:
+            expected_r = self.actual_net_return / self.risk_unit_return
+            if self.net_r != expected_r:
+                raise ValidationProtocolError("net_r must equal actual_net_return / risk_unit_return")
 
 
 @dataclass(frozen=True)
@@ -862,6 +910,10 @@ def bind_oos_samples_to_plan(samples: Sequence[PredictionOutcomeSample], plan: W
 
 def bind_holdout_samples_to_plan(samples: Sequence[PredictionOutcomeSample], plan: WalkForwardPlan) -> SampleBindingReport:
     """Require exact, complete final-holdout coverage and bind every sample to its full LabelRecord."""
+    if plan.holdout_policy == HOLDOUT_POLICY_SEALED_COUNT_ONLY or not plan.final_holdout_records:
+        raise ValidationProtocolError(
+            "Final holdout evaluation is unavailable under SEALED_COUNT_ONLY or empty final_holdout_records"
+        )
     expected = {
         (record.instrument_id, record.decision_ts_utc, record.horizon_bars): (-1, record)
         for record in plan.final_holdout_records

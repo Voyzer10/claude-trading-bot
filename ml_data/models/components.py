@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import struct
 import zlib
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from ..charts.png import validate_chart_png
 from ..features.builder import FeatureSnapshot
+from ..features.indicators import FEATURE_NAMES, FEATURE_SCHEMA_VERSION
 from ..predictions.prediction import (
     CalibrationRef,
     DirectionProbabilities,
@@ -37,6 +39,96 @@ from .base import (
 )
 
 REGIME_LABELS: Tuple[str, ...] = ("TREND", "RANGE", "HIGH_VOL", "ILLIQUID")
+
+
+class FeatureConsumerValidationError(ValueError):
+    """Raised when a FeatureSnapshot fails schema, ordering, warm-up, CA, or validity-mask consumer validation."""
+
+
+def validate_and_extract_feature_vector(
+    snapshot: FeatureSnapshot,
+    *,
+    expected_n_features: Optional[int] = None,
+    expected_feature_names: Sequence[str] = FEATURE_NAMES,
+    expected_schema_version: str = FEATURE_SCHEMA_VERSION,
+) -> List[float]:
+    """Validate FeatureSnapshot integrity and extract float vector strictly from masked_values."""
+    if not isinstance(snapshot, FeatureSnapshot):
+        raise FeatureConsumerValidationError(
+            f"Expected FeatureSnapshot instance, got {type(snapshot).__name__}"
+        )
+    if snapshot.feature_schema_version != expected_schema_version:
+        raise FeatureConsumerValidationError(
+            f"Unsupported feature_schema_version {snapshot.feature_schema_version!r}; "
+            f"expected {expected_schema_version!r}"
+        )
+    exp_names = tuple(expected_feature_names)
+    if tuple(snapshot.feature_names) != exp_names:
+        raise FeatureConsumerValidationError(
+            "FeatureSnapshot feature_names count or ordering mismatch with declared canonical schema"
+        )
+    n_feat = len(exp_names)
+    if expected_n_features is not None and n_feat != expected_n_features:
+        raise FeatureConsumerValidationError(
+            f"Model expects {expected_n_features} features, but FeatureSnapshot schema has {n_feat}"
+        )
+    if snapshot.unresolved_ca_invalid() or "UNRESOLVED_CORPORATE_ACTION" in snapshot.invalid_reasons:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            "unresolved corporate action"
+        )
+    if snapshot.warmup_valid is not True:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            f"warmup_valid is False (reasons={snapshot.invalid_reasons})"
+        )
+    if snapshot.all_features_valid is not True:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            f"all_features_valid is False (reasons={snapshot.invalid_reasons})"
+        )
+    if not snapshot.valid_mask or len(snapshot.valid_mask) != n_feat:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            f"missing or invalid valid_mask length (expected {n_feat}, got {len(snapshot.valid_mask)})"
+        )
+    if not snapshot.masked_values or len(snapshot.masked_values) != n_feat:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            f"missing or invalid masked_values length (expected {n_feat}, got {len(snapshot.masked_values)})"
+        )
+    if len(snapshot.values) != n_feat:
+        raise FeatureConsumerValidationError(
+            f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+            f"values length {len(snapshot.values)} != expected {n_feat}"
+        )
+
+    vec: List[float] = []
+    for name, mask_ok, raw_val in zip(exp_names, snapshot.valid_mask, snapshot.masked_values):
+        if mask_ok is not True:
+            raise FeatureConsumerValidationError(
+                f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+                f"feature {name!r} marked invalid in valid_mask"
+            )
+        if raw_val is None or isinstance(raw_val, bool):
+            raise FeatureConsumerValidationError(
+                f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+                f"feature {name!r} is missing (refusing silent zero substitution)"
+            )
+        f_val = float(raw_val)
+        if not math.isfinite(f_val):
+            raise FeatureConsumerValidationError(
+                f"Rejected FeatureSnapshot {snapshot.instrument_id}@{snapshot.as_of_utc.isoformat()}: "
+                f"feature {name!r} is non-finite ({raw_val!r})"
+            )
+        vec.append(f_val)
+    return vec
+
+
+def validate_and_extract_feature_dict(snapshot: FeatureSnapshot) -> Dict[str, float]:
+    """Validate FeatureSnapshot integrity and return canonical feature-name mapping."""
+    vec = validate_and_extract_feature_vector(snapshot)
+    return dict(zip(snapshot.feature_names, vec))
 
 
 def _extract_png_visual_features(png_bytes: bytes, *, width_px: int, height_px: int) -> List[float]:
@@ -114,14 +206,17 @@ class NumericalModel:
         temperature: float = 1.0,
         calibration: Optional[CalibrationRef] = None,
     ) -> "NumericalModel":
+        if not snapshots or len(snapshots) != len(directions):
+            raise FeatureConsumerValidationError("snapshots and directions must be non-empty and equal length")
         dir_to_idx = {1: 0, -1: 1, 0: 2}
-        X = [[float(v) for v in s.values] for s in snapshots]
+        X = [validate_and_extract_feature_vector(s) for s in snapshots]
         y = [dir_to_idx[d] for d in directions]
         core = SoftmaxLinearModel.fit(X, y, n_classes=3, epochs=epochs, lr=lr, temperature=temperature)
         return cls(core, calibration=calibration)
 
     def predict(self, snapshot: FeatureSnapshot) -> NumericalModelOutput:
-        probs = self.core.predict_proba([float(v) for v in snapshot.values])
+        feats = validate_and_extract_feature_vector(snapshot, expected_n_features=self.core.n_features)
+        probs = self.core.predict_proba(feats)
         p_long, p_short, p_flat = probs_to_exact_decimal_triple(probs)
         kind = ProbabilityKind.CALIBRATED if self.calibration is not None else ProbabilityKind.UNCALIBRATED_SCORE
         return NumericalModelOutput(
@@ -152,7 +247,7 @@ class RegimeModel:
     @staticmethod
     def derive_regime_label(snapshot: FeatureSnapshot) -> int:
         """Heuristic weak-label rule derived from point-in-time volatility/volume/trend indicators."""
-        d = snapshot.as_dict()
+        d = validate_and_extract_feature_dict(snapshot)
         rvol = float(d["realized_vol_12"])
         rel_vol = float(d["rel_volume_20"])
         ema_sp = abs(float(d["ema_9_21_spread"]))
@@ -166,14 +261,19 @@ class RegimeModel:
 
     @classmethod
     def fit(cls, snapshots: Sequence[FeatureSnapshot], labels: Optional[Sequence[int]] = None) -> "RegimeModel":
-        X = [[float(v) for v in s.values] for s in snapshots]
+        if not snapshots:
+            raise FeatureConsumerValidationError("snapshots must be non-empty")
+        if labels is not None and len(labels) != len(snapshots):
+            raise FeatureConsumerValidationError("snapshots and labels must have equal length")
+        X = [validate_and_extract_feature_vector(s) for s in snapshots]
         y = list(labels) if labels is not None else [cls.derive_regime_label(s) for s in snapshots]
         kind = "EXPLICIT_LABELS" if labels is not None else cls.LABELING_KIND
         core = SoftmaxLinearModel.fit(X, y, n_classes=4, epochs=60, lr=0.15)
         return cls(core, labeling_kind=kind)
 
     def predict(self, snapshot: FeatureSnapshot) -> RegimeStateDistribution:
-        probs = self.core.predict_proba([float(v) for v in snapshot.values])
+        feats = validate_and_extract_feature_vector(snapshot, expected_n_features=self.core.n_features)
+        probs = self.core.predict_proba(feats)
         p_tr, p_rg, p_hv, p_il = probs_to_exact_decimal_quad(probs)
         best_idx = max(range(4), key=lambda i: (p_tr, p_rg, p_hv, p_il)[i])
         return RegimeStateDistribution(
@@ -252,13 +352,16 @@ class OutcomeModel:
         *,
         calibration: Optional[CalibrationRef] = None,
     ) -> "OutcomeModel":
-        X = [[float(v) for v in s.values] for s in snapshots]
+        if not snapshots or len(snapshots) != len(outcomes):
+            raise FeatureConsumerValidationError("snapshots and outcomes must be non-empty and equal length")
+        X = [validate_and_extract_feature_vector(s) for s in snapshots]
         core = SoftmaxLinearModel.fit(X, outcomes, n_classes=3, epochs=70, lr=0.15)
         avg_move = (sum(horizon_moves, Decimal("0")) / Decimal(len(horizon_moves))) if horizon_moves else Decimal("0")
         return cls(core, mean_horizon_exit_move=avg_move.quantize(Decimal("0.000001")), calibration=calibration)
 
     def predict(self, snapshot: FeatureSnapshot) -> OutcomeModelOutput:
-        probs = self.core.predict_proba([float(v) for v in snapshot.values])
+        feats = validate_and_extract_feature_vector(snapshot, expected_n_features=self.core.n_features)
+        probs = self.core.predict_proba(feats)
         p_t, p_s, p_h = probs_to_exact_decimal_triple(probs)
         kind = ProbabilityKind.CALIBRATED if self.calibration is not None else ProbabilityKind.UNCALIBRATED_SCORE
         return OutcomeModelOutput(
@@ -418,7 +521,7 @@ class ControlledOnlineLearner:
         new_b = list(base_model.biases)
         n = len(new_snapshots)
         for snap, d in zip(new_snapshots, new_directions):
-            x = [float(v) for v in snap.values]
+            x = validate_and_extract_feature_vector(snap, expected_n_features=base_model.n_features)
             xn = [(x[j] - base_model.means[j]) / base_model.stds[j] for j in range(base_model.n_features)]
             probs = base_model.predict_proba(x)
             target = dir_to_idx[d]

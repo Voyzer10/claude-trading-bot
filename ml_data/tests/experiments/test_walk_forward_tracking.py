@@ -55,9 +55,9 @@ def pipeline_kwargs(tmp_path: Path, out: str = "out") -> Dict[str, Any]:
                                            cost_profile=cp, cost_profile_sha256=compute_cost_profile_sha256(cp))
     vcfg = ValidationProtocolConfig(
         protocol_version=VALIDATION_PROTOCOL_VERSION, split_strategy=SplitStrategy.WALK_FORWARD_EXPANDING,
-        train_window=timedelta(minutes=90), val_window=timedelta(minutes=30), test_window=timedelta(minutes=30),
+        train_window=timedelta(hours=18), val_window=timedelta(minutes=30), test_window=timedelta(minutes=30),
         step_size=timedelta(minutes=30), embargo_delta=timedelta(minutes=10), min_train_samples=16, min_val_samples=4,
-        min_test_samples=4, min_trades_for_eval=1, final_holdout_start_utc=t0 + timedelta(hours=4, minutes=30))
+        min_test_samples=4, min_trades_for_eval=1, final_holdout_start_utc=datetime(2024, 1, 4, 19, 0, tzinfo=UTC))
     thresholds = ModelAcceptanceThresholds(
         min_precision=D("0.5"), min_recall=D("0.5"), min_f1=D("0.5"), max_brier_score=D("0.5"), max_ece=D("0.5"),
         min_oos_positive_folds_ratio=D("0.5"), min_net_expectancy_r=D("0.1"), min_profit_factor=D("1.1"),
@@ -70,6 +70,7 @@ def pipeline_kwargs(tmp_path: Path, out: str = "out") -> Dict[str, Any]:
     return dict(candles_5m=bars_5m, candles_15m=bars_15m, candles_1h=bars_1h, label_config=lcfg,
                 execution_contract=contract, protocol_config=vcfg, thresholds=thresholds, policy_artifact=policy,
                 dataset_id="multi_p0c_pilot", run_id="wf-smoke", output_dir=str(tmp_path / out),
+                holdout_ledger_path=str(tmp_path / f"{out}_holdout_ledger.sqlite3"), isolated_test_ledger=True,
                 validation_artifact=art_path)
 
 

@@ -64,7 +64,8 @@ def test_option_archive_policy_dry_run_dedup_and_expired_retention(tmp_path):
     )
 
     # Without policy: dry_run_report flags policy_required, select_contracts refuses
-    dr_none = arch.dry_run_report()
+    # Fixed as-of date (snapshot date) instead of the wall clock: expiry 2026-12-03 must stay "active".
+    dr_none = arch.dry_run_report(as_of_date=d0)
     assert dr_none["eligible_active_options"] == 4 and dr_none["policy_required"] is True
     with pytest.raises(KiteInputError):
         arch.select_contracts(None)
@@ -78,10 +79,10 @@ def test_option_archive_policy_dry_run_dedup_and_expired_retention(tmp_path):
         max_strike=Decimal("25000"),
         include_expiries=[date(2026, 12, 3)],
     )
-    dr = arch.dry_run_report(pol)
+    dr = arch.dry_run_report(pol, as_of_date=d0)
     assert dr["selected_count"] == 2
 
-    nifty_ce = [c for c in arch.select_contracts(pol) if c.canonical_symbol == "NIFTY26D0324500CE"]
+    nifty_ce = [c for c in arch.select_contracts(pol, as_of_date=d0) if c.canonical_symbol == "NIFTY26D0324500CE"]
     f_dt = datetime(2026, 12, 3, 9, 15, tzinfo=IST_TZ)
     t_dt = datetime(2026, 12, 3, 15, 30, tzinfo=IST_TZ)
     res = arch.archive_contracts(nifty_ce, interval="minute", from_datetime=f_dt, to_datetime=t_dt)
