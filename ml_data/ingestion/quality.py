@@ -351,6 +351,7 @@ def assess_batch(result: BarsResult, *, calendar_id: str, thresholds: DQThreshol
         "evidence_used": sorted({f"{e.symbol}|{e.slot_start_utc.astimezone(UTC).isoformat()}|{e.cause.value}|{e.source}"
                                  for e in accepted}),
         "evidence_rejected": len(evidence) - len(accepted),
+        "evidence_sources": sorted(allowed_sources),          # the allow-list actually used (R2-05)
         "recheck_required": bool(tot_missing.get(GapCause.UNKNOWN.value, 0)) or not (calendar_ok and grid_ok),
     }
     body["report_sha256"] = canonical_sha256(body)

@@ -180,6 +180,8 @@ class ListingHistoryBook:
         self.coverage = tuple(coverage)
         # A caller-asserted COMPLETE_VERIFIED status is not enough: only production sources count.
         self._verified_coverage = tuple(c for c in self.coverage if is_production_listing_source(c.source_id, source_registry))
+        self.source_registry_sha256 = canonical_sha256([dict(r) for r in source_registry])
+        self.registry_is_default = tuple(source_registry) == tuple(LISTING_SOURCE_REGISTRY)
         self.version_sha256 = canonical_sha256([[e.event_id, e.published_utc.isoformat()] for e in self.events])
 
     def _covered(self, exchange: Optional[str], d: date) -> bool:
@@ -237,48 +239,49 @@ class ListingHistoryBook:
         complete = all(self._covered(x, eff.date()) for x in exchanges)
         snap = {"contract": LISTING_CONTRACT_VERSION, "as_of_utc": eff.isoformat(), "exchanges": sorted(exchanges),
                 "completeness": "COMPLETE_VERIFIED" if complete else "UNKNOWN",
-                "survivorship_bias_free": complete, "members": members, "book_sha256": self.version_sha256}
+                "survivorship_bias_free": complete, "members": members, "book_sha256": self.version_sha256,
+                "source_registry_sha256": self.source_registry_sha256, "registry_is_default": self.registry_is_default}
         snap["snapshot_sha256"] = canonical_sha256(snap)
         return snap
 
     def symbol_mappings(self, *, provenance: str, knowledge_at_utc: Optional[datetime] = None) -> List[Any]:
-        """Half-open ticker intervals as existing ``SymbolMappingRecord``s.
+        """Half-open ticker intervals as existing ``SymbolMappingRecord``s, derived from ``state_as_of`` so the two can
+        never disagree.
 
-        Default (point-in-time): a change takes effect at max(effective_utc, published_utc), the first moment it could
-        have been known, so no interval starts or ends before its event was published.
+        Default (point-in-time): the state can change only when an event becomes known, at max(effective_utc,
+        published_utc). At each such time the state is ``state_as_of(t)`` (knowledge = t). An interval is a run of
+        constant (symbol, exchange) while the security is ACTIVE or SUSPENDED.
 
-        With ``knowledge_at_utc`` (hindsight, labelled): only events published at or before that time are used, at
-        their effective times, and every record's provenance says ``[hindsight knowledge_at=...]``."""
+        With ``knowledge_at_utc`` (hindsight, labelled): only events published at or before that time are used, the
+        state at each effective time is ``state_as_of(t, knowledge_at_utc=...)``, and every record's provenance says
+        ``[hindsight knowledge_at=...]``."""
         from ..universes.security_master import SymbolMappingRecord
 
-        if knowledge_at_utc is None:
-            prov = provenance
-            def when(e: ListingHistoryEvent) -> datetime:
-                return max(e.effective_utc, e.published_utc)
-            pool = list(self.events)
-        else:
-            know = _utc(knowledge_at_utc, "knowledge_at_utc")
-            prov = f"{provenance} [hindsight knowledge_at={know.isoformat()}]"
-            def when(e: ListingHistoryEvent) -> datetime:
-                return e.effective_utc
-            pool = [e for e in self.events if e.published_utc <= know]
+        know: Optional[datetime] = None if knowledge_at_utc is None else _utc(knowledge_at_utc, "knowledge_at_utc")
+        prov = provenance if know is None else f"{provenance} [hindsight knowledge_at={know.isoformat()}]"
         out: List[Any] = []
-        for sid in sorted({e.security_id for e in pool}):
-            evs = sorted((e for e in pool if e.security_id == sid), key=lambda e: (when(e), e.event_id))
+        for sid in sorted({e.security_id for e in self.events}):
+            evs = [e for e in self.events if e.security_id == sid]
+            if know is None:
+                times = sorted({max(e.effective_utc, e.published_utc) for e in evs})
+            else:
+                times = sorted({e.effective_utc for e in evs if e.published_utc <= know})
             cur: Optional[Tuple[str, str, datetime, str]] = None
-            for e in evs:
-                t, at = e.event_type, when(e)
-                if t is ListingEventType.LISTED:
-                    cur = (e.symbol, e.exchange_mic, at, "INITIAL_LISTING")
-                elif t in (ListingEventType.SYMBOL_CHANGE, ListingEventType.EXCHANGE_CHANGE) and cur is not None:
-                    if at > cur[2]:
-                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], at, cur[3], prov))
-                    reason = "TICKER_CHANGE" if t is ListingEventType.SYMBOL_CHANGE else "EXCHANGE_TRANSFER"
-                    cur = (e.symbol, e.exchange_mic, at, reason)
-                elif t is ListingEventType.DELISTED and cur is not None:
-                    if at > cur[2]:
-                        out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], at, cur[3], prov))
+            for t in times:
+                st = (self.state_as_of(sid, t) if know is None
+                      else self.state_as_of(sid, t, knowledge_at_utc=know, allow_hindsight=True))
+                active = st.status in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED) and st.symbol and st.exchange_mic
+                key = (st.symbol, st.exchange_mic) if active else None
+                if cur is not None and key == (cur[0], cur[1]):
+                    continue
+                if cur is not None:
+                    out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], t, cur[3], prov))
+                if key is None:
                     cur = None
+                    continue
+                reason = ("INITIAL_LISTING" if cur is None else
+                          "EXCHANGE_TRANSFER" if key[0] == cur[0] else "TICKER_CHANGE")
+                cur = (key[0], key[1], t, reason)
             if cur is not None:
                 out.append(SymbolMappingRecord(sid, cur[0], cur[1], cur[2], None, cur[3], prov))
         return out

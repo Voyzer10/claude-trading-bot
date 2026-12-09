@@ -87,15 +87,28 @@ def build_strict_https_sip_transport(
     *,
     timeout_seconds: float = 15.0,
     opener: Optional[Any] = None,
+    rate_limiter: Optional[Any] = None,
 ) -> Transport:
     """Build strict HTTPS GET delayed SIP transport (redirect-proof & Decimal-safe JSON).
 
     Intended only for later authorized online parity checks or offline mock-opener unit tests.
+
+    Downloader Readiness V2, section 6: the real network opener (no ``opener`` injected) needs the run's shared
+    Alpaca budget (``SharedAlpacaRateLimiter``); every request, each page included, acquires from it. Without one the
+    builder refuses before anything can be sent. An injected opener is the offline test seam.
     """
+    if opener is None:
+        from ..providers.alpaca_rate_limit import SharedAlpacaRateLimiter
+
+        if not isinstance(rate_limiter, SharedAlpacaRateLimiter):
+            raise DelayedSipTransportError("network SIP transport requires rate_limiter=SharedAlpacaRateLimiter "
+                                           "(the run's shared Alpaca budget)")
     strict_opener = opener or urllib.request.build_opener(_StrictNoRedirectHandler)
 
     def _transport(method: str, url: str, headers: Mapping[str, str]) -> Mapping[str, Any]:
         check_data_only_http_request(method, url)
+        if rate_limiter is not None:
+            rate_limiter.acquire()
         req = urllib.request.Request(
             url,
             headers={**dict(headers), "Accept": "application/json"},

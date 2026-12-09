@@ -9,14 +9,15 @@
 
 A second layer, a ``sys.addaudithook`` hook, covers what the Python-level patches cannot: the C-level audit events
 ``socket.connect`` (also ``connect_ex``), ``socket.sendto``, ``socket.sendmsg``, ``socket.getaddrinfo``,
-``socket.gethostbyname`` (also ``gethostbyname_ex``) and ``socket.gethostbyaddr``. These fire for ``_socket`` used
+``socket.gethostbyname`` (also ``gethostbyname_ex``), ``socket.gethostbyaddr`` and ``socket.getnameinfo``. These fire for ``_socket`` used
 directly and for the ``gethostby*`` resolvers. Audit hooks cannot be removed once added.
 
 Scope (honest): the guard covers Python processes only. Non-Python processes (``curl``, ``git``, ``npm``) are not
 guarded, and a Python child started with ``-I`` (isolated mode) skips ``sitecustomize``, so it is guarded only if
 it installs the guard itself.
 
-Loopback and unix sockets stay allowed (local MLflow server, asyncio self-pipes). ``OfflineNetworkViolation`` is a
+Loopback (IPv4-mapped included), this machine's own host name (``socket.gethostname()``, so ``getfqdn()`` works;
+its resolution normally uses the hosts file) and unix sockets stay allowed (local MLflow server, asyncio self-pipes). ``OfflineNetworkViolation`` is a
 RuntimeError, not an OSError, so ``except OSError`` handlers do not swallow it.
 
 Every violation is also appended to the file named by ``ML_OFFLINE_NETGUARD_LOG`` when that variable is set, and
@@ -64,9 +65,27 @@ def _is_local_host(host: Any) -> bool:
     import ipaddress
 
     try:
-        return ipaddress.ip_address(h).is_loopback
+        ip = ipaddress.ip_address(h)
     except ValueError:
-        return False
+        return h in _own_hostnames()
+    mapped = getattr(ip, "ipv4_mapped", None)            # ::ffff:127.0.0.1 is loopback too
+    return ip.is_loopback or (mapped is not None and mapped.is_loopback)
+
+
+_OWN: List[str] = []
+
+
+def _own_hostnames() -> frozenset:
+    """This machine's own host name (``socket.gethostname()``): ``getfqdn()`` and similar resolve it locally (hosts
+    file / local resolver), so it is not treated as external. Computed once; the call itself makes no request."""
+    if not _OWN:
+        import socket
+
+        try:
+            _OWN.append(socket.gethostname().strip().lower())
+        except OSError:
+            _OWN.append("")
+    return frozenset(n for n in _OWN if n)
 
 
 def _record(kind: str, target: Any) -> None:
@@ -129,6 +148,7 @@ def _patch(socket: Any) -> None:
 
 
 _AUDIT_HOST_ARG = {"socket.getaddrinfo": 0, "socket.gethostbyname": 0, "socket.gethostbyaddr": 0}
+_AUDIT_SOCKADDR_ARG = {"socket.getnameinfo": 0}         # reverse DNS: args (sockaddr, flags)
 _AUDIT_ADDR_ARG = {"socket.connect": 1, "socket.sendto": 1, "socket.sendmsg": 1}
 
 
@@ -140,6 +160,11 @@ def _audit(event: str, args: Any) -> None:
         host = args[_AUDIT_HOST_ARG[event]] if args else None
         if not _is_local_host(host):
             _record(event, host)
+    elif event in _AUDIT_SOCKADDR_ARG:
+        sa = args[0] if args else None
+        host = sa[0] if isinstance(sa, tuple) and sa else sa
+        if not _is_local_host(host):
+            _record(event, sa)
     elif event in _AUDIT_ADDR_ARG:
         sock, address = (args[0], args[1]) if len(args) > 1 else (None, None)
         if address is None:

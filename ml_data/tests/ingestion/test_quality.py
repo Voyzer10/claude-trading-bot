@@ -58,6 +58,7 @@ def test_missing_cause_is_unknown_unless_authoritative_evidence():
     assert rep["symbols"]["AAPL"]["missing_by_cause"] == {"HALT": 1, "UNKNOWN": 1} and rep["evidence_rejected"] == 1
     assert ("MISSING_UNKNOWN_CAUSE", "WARNING") in _codes(rep) and ("MISSING_HALT", "INFO") in _codes(rep)
     assert rep["status"] == "PASS" and rep["recheck_required"] is True
+    assert rep["evidence_sources"] == ["synthetic halt record"] and dflt["evidence_sources"] == []
     full = assess_batch(_fx.result(req, {"AAPL": [_fx.bar("AAPL", t) for t in slots]}), calendar_id="XNYS")
     assert full["recheck_required"] is False
     with pytest.raises(ValueError):

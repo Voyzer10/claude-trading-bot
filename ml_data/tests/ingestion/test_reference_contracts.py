@@ -147,7 +147,10 @@ def test_verified_needs_a_production_source_not_a_caller_asserted_status():
     for src in ("fake", "alpaca_corporate_actions", "unregistered"):
         with pytest.raises(AdjustmentRefusedError):
             build_adjustment_table([good], coverage=[cov(source=src)], source_registry=REG, **kw)
-    assert build_adjustment_table([good], coverage=[cov()], source_registry=REG, **kw).status == "VERIFIED_COVERAGE"
+    v = build_adjustment_table([good], coverage=[cov()], source_registry=REG, **kw)
+    assert v.status == "VERIFIED_COVERAGE" and v.registry_is_default is False     # the override is recorded (R2-05)
+    assert t.registry_is_default is False and v.source_registry_sha256 != build_adjustment_table(
+        [good], coverage=[cov()], allow_unverified_coverage=True, **kw).source_registry_sha256
 
 
 def test_from_b1_lifts_the_minimal_contract():
@@ -231,7 +234,9 @@ def test_unknown_stays_unknown_without_verified_coverage():
     assert covered.state_as_of("US:SEC#a", d(2015, 6, 1), exchange_hint="XNAS").status is ListingStatus.NOT_LISTED
     u = b.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])
     assert u["completeness"] == "UNKNOWN" and u["survivorship_bias_free"] is False and len(u["members"]) == 1
-    assert covered.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])["completeness"] == "COMPLETE_VERIFIED"
+    cu = covered.universe_as_of(d(2017, 6, 1), exchanges=["XNAS"])
+    assert cu["completeness"] == "COMPLETE_VERIFIED" and cu["registry_is_default"] is False
+    assert u["registry_is_default"] is True and u["source_registry_sha256"] != cu["source_registry_sha256"]
     assert covered.universe_as_of(d(2017, 6, 1), exchanges=["XNAS", "XNYS"])["completeness"] == "UNKNOWN"
 
 
@@ -265,3 +270,33 @@ def test_listing_event_validation_and_bridge_to_security_master():
     lm = late.symbol_mappings(provenance="fixture")
     assert [(m.ticker, m.effective_start_utc) for m in lm] == [("OLD", d(2010, 1, 4)), ("NEW", d(2016, 6, 1))]
     assert late.state_as_of("US:SEC#n", d(2015, 6, 1)).symbol == "OLD"
+
+
+def _agrees(book_, sid, maps, times):
+    """At every sample time the open mapping interval (if any) names exactly the state_as_of symbol and exchange."""
+    for t in times:
+        st = book_.state_as_of(sid, t)
+        live = [m for m in maps if m.effective_start_utc <= t and (m.effective_end_utc is None or t < m.effective_end_utc)]
+        if st.status in (ListingStatus.ACTIVE, ListingStatus.SUSPENDED):
+            assert [(m.ticker, m.exchange_mic) for m in live] == [(st.symbol, st.exchange_mic)], (t, live, st)
+        else:
+            assert live == [], (t, live, st)
+
+
+def test_symbol_mappings_agree_with_state_as_of_under_out_of_order_publication():
+    """R2-03: a late-published older change must not reappear as the open-ended ticker."""
+    sid = "US:SEC#o"
+    b = ListingHistoryBook([
+        L(ListingEventType.LISTED, d(2010, 1, 4), security_id=sid, symbol="OLD"),
+        L(ListingEventType.SYMBOL_CHANGE, d(2015, 1, 2), d(2016, 6, 1), security_id=sid, symbol="NEW",
+          previous_symbol="OLD"),
+        L(ListingEventType.SYMBOL_CHANGE, d(2016, 1, 4), security_id=sid, symbol="NEWER", previous_symbol="NEW"),
+        L(ListingEventType.DELISTED, d(2020, 3, 2), d(2020, 3, 20), security_id=sid, symbol="NEWER"),
+    ])
+    maps = b.symbol_mappings(provenance="fixture")
+    assert [(m.ticker, m.effective_start_utc, m.effective_end_utc) for m in maps] == [
+        ("OLD", d(2010, 1, 4), d(2016, 1, 4)), ("NEWER", d(2016, 1, 4), d(2020, 3, 20))]
+    times = [d(y, m, 1) for y in range(2009, 2022) for m in (1, 4, 7, 10)] + [d(2016, 1, 4), d(2016, 6, 1), d(2020, 3, 20)]
+    _agrees(b, sid, maps, times)
+    _agrees(book(), "US:SEC#a", book().symbol_mappings(provenance="fixture"),
+            [d(y, m, 1) for y in range(2015, 2025) for m in range(1, 13)] + [d(2018, 5, 1), d(2023, 2, 15)])

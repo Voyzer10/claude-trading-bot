@@ -186,12 +186,16 @@ def test_unpaginated_requests_and_failed_attempts_consume_the_budget():
 
 # ---------------------------------------------------------------- legacy entry points (R1-01)
 ML_DATA = Path(__file__).resolve().parents[2]
-_NET_PRIMITIVES = re.compile(r"urlopen|requests\.(Session|get|post|request)\b|http\.client|aiohttp|httpx|websockets?\b")
+_NET_PRIMITIVES = re.compile(r"urlopen|build_opener|OpenerDirector|requests\.(Session|get|post|put|delete|head|request)\b|"
+                             r"http\.client|aiohttp|httpx|websockets?\b|urllib3|pycurl|ftplib|smtplib|"
+                             r"create_connection|wrap_socket|socket\.socket\(")
 
 # Every module of ml_data (tests excluded) that can open a network connection, and how section 6 treats it. A new
 # network entry point fails this test until it is classified here and in PROVIDER_RATE_LIMITING.md.
 NETWORK_ENTRY_POINTS = {
     "us/client.py": "ALPACA_SHARED_BUDGET_ENFORCED",           # refuses a real request without SharedAlpacaRateLimiter
+    "prospective_shadow/sip_comparator.py": "ALPACA_SHARED_BUDGET_ENFORCED",   # network opener needs the shared budget
+    "pipeline/b2_2_reclassify.py": "NETWORK_BLOCKER_ONLY",      # patches socket to *forbid* connections
     "pipeline/security_identity_evidence.py": "LEGACY_NOT_COVERED",   # SEC/exchange dirs; own per-archive pacing
     "crypto/config.py": "LEGACY_NOT_COVERED",
     "futures/client.py": "LEGACY_NOT_COVERED",
@@ -220,6 +224,27 @@ def test_every_network_entry_point_in_ml_data_is_classified():
             found.add(rel)
     assert found == set(NETWORK_ENTRY_POINTS), (sorted(found - set(NETWORK_ENTRY_POINTS)),
                                                 sorted(set(NETWORK_ENTRY_POINTS) - found))
+
+
+def test_sip_comparator_network_transport_needs_the_shared_budget():
+    from ml_data.prospective_shadow.sip_comparator import DelayedSipTransportError, build_strict_https_sip_transport
+    from ml_data.providers.alpaca_rate_limit import SharedAlpacaRateLimiter, alpaca_basic_budget
+    from ml_data.us.config import AlpacaRateLimiter
+
+    with pytest.raises(DelayedSipTransportError):
+        build_strict_https_sip_transport()                                   # real opener, no budget: refused
+    with pytest.raises(DelayedSipTransportError):
+        build_strict_https_sip_transport(rate_limiter=AlpacaRateLimiter())  # a private limiter is not enough
+
+    class _Opener:
+        def open(self, req, timeout):
+            raise OSError("offline test opener")
+    reg, _ = _fx.registry()
+    lim = SharedAlpacaRateLimiter(reg.limiter(alpaca_basic_budget(jitter_max_s=0.0)), wall_clock=lambda: 0.0)
+    t = build_strict_https_sip_transport(opener=_Opener(), rate_limiter=lim)
+    with pytest.raises(DelayedSipTransportError):
+        t("GET", "https://data.alpaca.markets/v2/stocks/AAPL/bars?feed=sip", {})
+    assert lim.shared.granted == 1                                           # the attempt drew from the budget
 
 
 def test_no_universal_alpaca_default_reaches_the_network():

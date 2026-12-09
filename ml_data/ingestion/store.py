@@ -22,9 +22,14 @@ transaction, which serializes writers across threads and processes:
   whole delivery is quarantined: none of its new rows is inserted either (outcome ``CONFLICT_QUARANTINED``, the
   held-back rows are counted in ``withheld``). A chunk is therefore never half-applied;
 * a redelivery of an acknowledged chunk whose rows all match but whose row set differs (a subset or a superset of
-  the first delivery) is not an identical redelivery: it is quarantined the same way
-  (``REDELIVERY_CONTENT_MISMATCH``). The ledger keeps the first acknowledged delivery; ``deliveries`` keeps every
-  attempt with its own content hash;
+  the acknowledged delivery) is not an identical redelivery: it is quarantined the same way
+  (``REDELIVERY_CONTENT_MISMATCH``). ``deliveries`` keeps every attempt with its own content hash;
+* one superset is allowed: a re-check backfill. When the acknowledged delivery's DQ report said
+  ``recheck_required`` and the new delivery matches every stored row, adds rows and has no conflict, the new rows are
+  inserted (``RECHECK_BACKFILLED``, clean) and the ledger moves to the new delivery's counts, content and report;
+* a quarantined delivery for a chunk with no ledger entry writes **no** ledger row (it is visible in
+  ``deliveries`` and ``conflicts``), so a later corrected delivery of that chunk is committed normally. A clean
+  redelivery after a quarantine resets the ledger status to the clean outcome;
 * the chunk ledger row is written in the same transaction, so "bars present" and "chunk acknowledged" cannot diverge.
 
 A failure anywhere inside the transaction rolls everything back, so a partial chunk can never be committed. The
@@ -155,11 +160,15 @@ def raw_envelope(chunk_id: str, result: BarsResult) -> Dict[str, Any]:
                         for s in sorted(result.bars_by_symbol) for b in result.bars_by_symbol[s]]}
 
 
+CLEAN_OUTCOMES = ("COMMITTED", "IDENTICAL_REDELIVERY", "RECHECK_BACKFILLED")
+QUARANTINE_OUTCOMES = ("CONFLICT_QUARANTINED", "REDELIVERY_CONTENT_MISMATCH")
+
+
 @dataclass(frozen=True)
 class Ack:
     chunk_id: str
-    outcome: str             # COMMITTED | IDENTICAL_REDELIVERY | CONFLICT_QUARANTINED | REDELIVERY_CONTENT_MISMATCH
-    #                          | REJECTED_DQ
+    outcome: str             # COMMITTED | IDENTICAL_REDELIVERY | RECHECK_BACKFILLED | CONFLICT_QUARANTINED
+    #                          | REDELIVERY_CONTENT_MISMATCH | REJECTED_DQ
     durable: bool            # True only after the transaction committed
     inserted: int
     identical: int
@@ -172,7 +181,7 @@ class Ack:
 
     @property
     def clean(self) -> bool:
-        return self.durable and self.outcome in ("COMMITTED", "IDENTICAL_REDELIVERY")
+        return self.durable and self.outcome in CLEAN_OUTCOMES
 
     def to_dict(self) -> Dict[str, Any]:
         return dict(self.__dict__)
@@ -274,7 +283,8 @@ class IngestionStore:
             con.execute("BEGIN IMMEDIATE")
             try:
                 inserted = identical = conflicts = withheld = 0
-                prev = con.execute("SELECT status, bar_count FROM chunks WHERE chunk_id=?", (chunk_id,)).fetchone()
+                prev = con.execute("SELECT status, bar_count, dq_report_sha256 FROM chunks WHERE chunk_id=?",
+                                   (chunk_id,)).fetchone()
                 if dq_status == "PASS":
                     fresh: List[Dict[str, Any]] = []
                     first_write = True
@@ -295,8 +305,12 @@ class IngestionStore:
                             if first_write:
                                 first_write = False
                                 self._hook("mid_write")
-                    # all rows match but the row set differs from the acknowledged first delivery
+                    # all rows match but the row set differs from the acknowledged delivery
                     mismatch = prev is not None and not conflicts and (bool(fresh) or identical != int(prev[1]))
+                    backfill = (mismatch and bool(fresh) and identical == int(prev[1]) and prev[0] in CLEAN_OUTCOMES
+                                and self._report_requires_recheck(con, prev[2]))
+                    if backfill:
+                        mismatch = False
                     if conflicts or mismatch:
                         withheld = len(fresh)
                         outcome = "CONFLICT_QUARANTINED" if conflicts else "REDELIVERY_CONTENT_MISMATCH"
@@ -309,7 +323,8 @@ class IngestionStore:
                             if first_write:
                                 first_write = False
                                 self._hook("mid_write")
-                        outcome = "IDENTICAL_REDELIVERY" if (identical and not inserted) else "COMMITTED"
+                        outcome = ("RECHECK_BACKFILLED" if backfill else
+                                   "IDENTICAL_REDELIVERY" if (identical and not inserted) else "COMMITTED")
                     if first_write and rows:
                         self._hook("mid_write")
                 else:
@@ -323,13 +338,23 @@ class IngestionStore:
                             (chunk_id, run_id, content, outcome, inserted, identical, conflicts, dq_status, dq_sha))
                 if outcome != "REJECTED_DQ":
                     if prev is None:
-                        con.execute("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                                    (chunk_id, json.dumps(result.request.to_dict(), sort_keys=True), run_id, outcome,
-                                     len(rows), inserted, identical, conflicts, content, dq_sha, raw_sha))
-                    elif outcome in ("CONFLICT_QUARANTINED", "REDELIVERY_CONTENT_MISMATCH"):
-                        # the ledger keeps the first delivery's counts; its status now says the chunk needs review
+                        if outcome in CLEAN_OUTCOMES:      # a quarantined first delivery is not an acknowledgement
+                            con.execute("INSERT INTO chunks VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                        (chunk_id, json.dumps(result.request.to_dict(), sort_keys=True), run_id,
+                                         outcome, len(rows), inserted, identical, conflicts, content, dq_sha, raw_sha))
+                    elif outcome in QUARANTINE_OUTCOMES:
+                        # the ledger keeps the acknowledged delivery's counts; its status says the chunk needs review
                         con.execute("UPDATE chunks SET status=?, conflicts=conflicts+? WHERE chunk_id=?",
                                     (outcome, conflicts, chunk_id))
+                    elif outcome == "RECHECK_BACKFILLED":
+                        # SET reads the old row: identical = rows of this chunk inserted by other chunks
+                        con.execute("UPDATE chunks SET status=?, bar_count=?, inserted=inserted+?, "
+                                    "identical=? - (inserted + ?), content_sha256=?, dq_report_sha256=?, raw_sha256=? "
+                                    "WHERE chunk_id=?",
+                                    (outcome, len(rows), inserted, len(rows), inserted, content, dq_sha, raw_sha,
+                                     chunk_id))
+                    elif prev[0] in QUARANTINE_OUTCOMES:
+                        con.execute("UPDATE chunks SET status=? WHERE chunk_id=?", (outcome, chunk_id))
                 self._hook("before_commit")
                 con.execute("COMMIT")
             except BaseException:
@@ -342,7 +367,22 @@ class IngestionStore:
                    identical=identical, conflicts=conflicts, content_sha256=content, dq_status=dq_status,
                    dq_report_sha256=dq_sha, raw_sha256=raw_sha, withheld=withheld)
 
+    @staticmethod
+    def _report_requires_recheck(con: sqlite3.Connection, report_sha: str) -> bool:
+        r = con.execute("SELECT report_json FROM quality_reports WHERE report_sha256=?", (report_sha,)).fetchone()
+        return bool(r is not None and json.loads(r[0]).get("recheck_required") is True)
+
     # ------------------------------------------------------------------ reads
+    def recheck_required_chunks(self) -> List[str]:
+        """Durable list (survives crashes and resumes): acknowledged chunks whose current DQ report needs a re-check."""
+        con = self._connect()
+        try:
+            rows = con.execute("SELECT c.chunk_id, q.report_json FROM chunks c JOIN quality_reports q "
+                               "ON q.report_sha256 = c.dq_report_sha256 ORDER BY c.chunk_id").fetchall()
+        finally:
+            con.close()
+        return [cid for cid, rj in rows if json.loads(rj).get("recheck_required") is True]
+
     def committed(self, chunk_id: str) -> Optional[Ack]:
         con = self._connect()
         try:

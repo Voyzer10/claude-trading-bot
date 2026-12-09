@@ -96,6 +96,10 @@ if hasattr(socket.socket, "sendmsg"):
     u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     attempt("sendmsg", lambda: u.sendmsg([b"x"], [], 0, ("192.0.2.2", 53)))
 attempt("gethostbyname_localhost", lambda: socket.gethostbyname("localhost"))
+attempt("getnameinfo_external", lambda: socket.getnameinfo(("203.0.113.6", 80), 0))
+attempt("getfqdn_own_host", lambda: socket.getfqdn())
+out["ipv4_mapped_loopback_local"] = netguard._is_local_host("::ffff:127.0.0.1")
+out["ipv4_mapped_external_local"] = netguard._is_local_host("::ffff:203.0.113.4")
 out["patch_layer_active"] = socket.socket.connect is not _socket.socket.connect
 out["violations"] = len(netguard.VIOLATIONS)
 print(json.dumps(out))
@@ -111,9 +115,11 @@ def test_guard_covers_c_level_and_resolver_paths(tmp_path, mode):
     assert r.returncode == 0, r.stderr
     out = json.loads(r.stdout.strip().splitlines()[-1])
     blocked = [k for k in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr", "raw_socket_connect",
-                           "raw_getaddrinfo", "sendmsg") if k in out]
+                           "raw_getaddrinfo", "sendmsg", "getnameinfo_external") if k in out]
     assert all(out[k] == "blocked" for k in blocked), out
     assert out["gethostbyname_localhost"] == "allowed"
+    assert out["getfqdn_own_host"] == "allowed"           # own host name is local (R2-06)
+    assert out["ipv4_mapped_loopback_local"] is True and out["ipv4_mapped_external_local"] is False
     assert out["patch_layer_active"] is True             # both layers, not the audit hook alone
     assert len(log.read_text(encoding="utf-8").splitlines()) == out["violations"] == len(blocked)
 

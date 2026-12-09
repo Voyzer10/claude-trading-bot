@@ -177,9 +177,10 @@ def test_8c_conflict_through_the_run_writes_a_conflict_checkpoint_and_stops(tmp_
     assert store.bars_digest() == digest and store.counts()["bars"] == bars and store.counts()["conflicts"] > 0
 
 
-def test_8d_mixed_chunk_is_quarantined_whole_and_partial_redelivery_is_not_identical(tmp_path):
-    """R1-07: a delivery with one conflicting row inserts none of its new rows; a redelivery of an acknowledged chunk
-    with a different row set (subset or superset, every row matching) is flagged, not counted as identical."""
+def test_8d_quarantine_backfill_and_partial_redelivery(tmp_path):
+    """R1-07 / R2-02: a delivery with one conflicting row inserts none of its new rows and leaves no ledger row, so a
+    corrected delivery of that chunk commits; a re-check superset of a recheck_required chunk is backfilled; a subset
+    redelivery is flagged, never counted as identical."""
     from datetime import datetime, timezone
 
     store, w = _writer(tmp_path)
@@ -189,19 +190,30 @@ def test_8d_mixed_chunk_is_quarantined_whole_and_partial_redelivery_is_not_ident
     mon = _fx.session_slots(datetime(2024, 3, 11, 13, 30, tzinfo=utc), 78)    # after the DST change
     full = [_fx.bar("AAPL", t, c="100.50") for t in fri]
     a1 = w.commit("c1", _fx.result(req1, {"AAPL": full[:76]}))               # 2 bars missing: under the threshold
-    assert a1.outcome == "COMMITTED" and a1.inserted == 76
+    assert a1.outcome == "COMMITTED" and a1.inserted == 76 and store.recheck_required_chunks() == ["c1"]
+    # re-check: the superset adds the 2 missing bars and matches every stored row -> backfilled, clean
+    sup = w.commit("c1", _fx.result(req1, {"AAPL": full}))
+    assert sup.outcome == "RECHECK_BACKFILLED" and sup.clean and sup.inserted == 2 and store.counts()["bars"] == 78
+    led = store.committed("c1")
+    assert led.outcome == "RECHECK_BACKFILLED" and led.inserted + led.identical == 78
+    assert store.recheck_required_chunks() == []
     digest = store.bars_digest()
-    sup = w.commit("c1", _fx.result(req1, {"AAPL": full}))                   # superset: 2 new rows
-    assert sup.outcome == "REDELIVERY_CONTENT_MISMATCH" and not sup.clean and sup.withheld == 2 and sup.inserted == 0
     sub = w.commit("c1", _fx.result(req1, {"AAPL": full[:75]}))              # subset: every row matches
     assert sub.outcome == "REDELIVERY_CONTENT_MISMATCH" and not sub.clean and sub.inserted == 0
     assert store.query("SELECT status FROM chunks WHERE chunk_id=?", ["c1"])[0][0] == "REDELIVERY_CONTENT_MISMATCH"
+    again = w.commit("c1", _fx.result(req1, {"AAPL": full}))                 # a clean redelivery resets the status
+    assert again.outcome == "IDENTICAL_REDELIVERY" and store.committed("c1").clean
+    # mixed delivery for a new chunk: 1 conflict + 78 new rows -> quarantined whole, no ledger row
     req2 = _fx.request(start=datetime(2024, 3, 8, tzinfo=utc), end=datetime(2024, 3, 12, tzinfo=utc))
-    mixed = list(full) + [_fx.bar("AAPL", t, c="100.50") for t in mon]
-    mixed[0] = _fx.bar("AAPL", fri[0], c="99.00")                              # one conflict, 80 new rows
+    good = list(full) + [_fx.bar("AAPL", t, c="100.50") for t in mon]
+    mixed = list(good)
+    mixed[0] = _fx.bar("AAPL", fri[0], c="99.00")
     a2 = w.commit("c2", _fx.result(req2, {"AAPL": mixed}))
-    assert a2.outcome == "CONFLICT_QUARANTINED" and a2.conflicts == 1 and a2.inserted == 0 and a2.withheld == 80
-    assert not a2.clean and store.bars_digest() == digest and store.counts()["bars"] == 76
+    assert a2.outcome == "CONFLICT_QUARANTINED" and a2.conflicts == 1 and a2.inserted == 0 and a2.withheld == 78
+    assert not a2.clean and store.bars_digest() == digest and store.committed("c2") is None
+    # the corrected delivery of the same chunk converges (R2-02a: no permanently stuck chunk)
+    a3 = w.commit("c2", _fx.result(req2, {"AAPL": good}))
+    assert a3.outcome == "COMMITTED" and a3.clean and a3.inserted == 78 and store.counts()["bars"] == 156
 
 
 def test_8b_conflicting_redelivery_stops_the_run_visibly(tmp_path):
@@ -325,5 +337,21 @@ def test_small_unknown_gap_is_committed_but_listed_for_recheck(tmp_path):
     _r, m, _p = _run(tmp_path, missing=[("AAPL", datetime(2024, 3, 7, 15, 0, tzinfo=timezone.utc))])
     assert m["status"] == "COMPLETE" and m["store"]["counts"]["bars"] == EXPECTED_BARS - 1
     assert len(m["dq_recheck_required"]) == 1
-    _r2, clean, _p2 = _run(tmp_path / "clean")
+    assert m["dq_evidence_sources"] == [] and m["dq_evidence_sources_is_default"] is True
+    assert m["storage"]["root_is_temporary"] is True
+    flagged = m["dq_recheck_required"]
+    # R2-04: the list is durable. A resumed run that commits nothing (all chunks skipped) still reports it.
+    _r2, resumed, prov2 = _run(tmp_path, run_id="resumed")
+    assert prov2.calls == 0 and resumed["dq_recheck_required"] == flagged
+    # R2-02b: an explicit re-check run re-fetches only the flagged chunk, backfills the missing bar, clears the flag
+    reg, clock = _fx.registry()
+    prov3 = _fx.provider(reg)
+    run = IngestionRun(str(tmp_path), run_id="recheck", provider=prov3, registry=reg, identities=_fx.identities(),
+                       calendar_id="XNYS", code_version="t", now_fn=lambda: _fx.NOW, sleeper=clock.sleep)
+    m3 = run.execute(_fx.request(), chunk=timedelta(days=1), recheck=True)
+    assert m3["status"] == "COMPLETE" and prov3.calls == 1 and m3["dq_recheck_required"] == []
+    assert m3["store"]["counts"]["bars"] == EXPECTED_BARS
+    store = IngestionStore(str(tmp_path))
+    assert store.committed(flagged[0]).outcome == "RECHECK_BACKFILLED" and store.verify_integrity()["ok"]
+    _r4, clean, _p4 = _run(tmp_path / "clean")
     assert clean["dq_recheck_required"] == []

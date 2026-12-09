@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Collection, Dict, List, Optional, Protocol
 
 from .contracts import (BarsRequest, BarsResult, HistoricalBarsProvider, PaginationIncompleteError, ProviderError,
                         ProviderPolicyError, canonical_sha256)
@@ -83,7 +83,8 @@ class ResumableBarsFetcher:
 
     def run(self, request: BarsRequest, *, chunk: timedelta, sink: Optional[Callable[[BarsResult], None]] = None,
             stop_on_error: bool = True, durable_sink: Optional[DurableSink] = None,
-            on_event: Optional[Callable[[str, str], None]] = None) -> List[ChunkReport]:
+            on_event: Optional[Callable[[str, str], None]] = None,
+            refetch: Collection[str] = ()) -> List[ChunkReport]:
         if (sink is None) == (durable_sink is None):
             raise ProviderPolicyError("give exactly one of sink / durable_sink")
         d = self.provider.descriptor
@@ -96,13 +97,15 @@ class ResumableBarsFetcher:
             key = {"fingerprint": fp}
             prev = self.checkpoints.load(key)
             ledger = durable_sink.committed(fp) if durable_sink is not None else None
-            if prev and prev["state"].get("status") == "COMPLETE":
+            if fp in refetch:
+                ev("refetch_requested", fp)          # explicit re-check: ignore checkpoint and ledger shortcuts
+            elif prev and prev["state"].get("status") == "COMPLETE":
                 st = prev["state"]
                 if durable_sink is None or ledger is not None:
                     out.append(ChunkReport(s.isoformat(), e.isoformat(), fp, "SKIPPED_ALREADY_COMPLETE", st["bars"], st["content_sha256"]))
                     continue
                 ev("checkpoint_without_ledger", fp)     # not trusted: fetch again (at-least-once)
-            elif ledger is not None and ledger.outcome in ("COMMITTED", "IDENTICAL_REDELIVERY"):
+            elif ledger is not None and ledger.clean and fp not in refetch:
                 # acknowledged before a crash, checkpoint lost: repair from the durable ledger without a request
                 n = ledger.inserted + ledger.identical
                 self.checkpoints.save(key, {"status": "COMPLETE", "bars": n, "content_sha256": ledger.content_sha256,

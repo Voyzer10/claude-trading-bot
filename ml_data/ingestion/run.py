@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import threading
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -33,7 +34,7 @@ from ._fsutil import read_text_with_retry, replace_with_retry
 from .checkpoints import FaultableCheckpointStore
 from .identity import StaticIdentityResolver
 from .quality import AUTHORITATIVE_GAP_SOURCES, DEFAULT_THRESHOLDS, DQ_VERSION, DQThresholds, GapEvidence
-from .store import STORE_SCHEMA_VERSION, IngestionStore
+from .store import STORE_SCHEMA_VERSION, IngestionStore, _is_under
 from .writer import IngestionWriter
 
 UTC = timezone.utc
@@ -136,13 +137,17 @@ class IngestionRun:
         self.fetcher = ResumableBarsFetcher(provider, self.checkpoints, now_fn=now_fn, sleeper=sleeper,
                                             limiter_registry=registry)
 
-    def execute(self, request: BarsRequest, *, chunk: timedelta) -> Dict[str, Any]:
+    def execute(self, request: BarsRequest, *, chunk: timedelta, recheck: bool = False) -> Dict[str, Any]:
+        """``recheck=True`` re-fetches the chunks the store lists as ``recheck_required``; a matching superset is
+        backfilled (``RECHECK_BACKFILLED``), anything else is quarantined as usual."""
         started = self.now_fn().astimezone(UTC).isoformat()
         d = self.provider.descriptor
         write_once_json(Path(self.dirs["source_metadata"]) / f"descriptor_{d.sha256}.json", d.to_dict())
         write_once_json(Path(self.dirs["source_metadata"]) / f"identity_{self.identities.version_sha256}.json",
                         {"identity_mapping_sha256": self.identities.version_sha256})
-        reports = self.fetcher.run(request, chunk=chunk, durable_sink=self.writer, on_event=self.fetch_event_hook)
+        refetch = set(self.store.recheck_required_chunks()) if recheck else set()
+        reports = self.fetcher.run(request, chunk=chunk, durable_sink=self.writer, on_event=self.fetch_event_hook,
+                                   refetch=refetch)
         for rep in self.writer.reports:
             write_once_json(Path(self.dirs["quality"]) / f"{rep['report_sha256']}.json", rep)
         statuses = [r.status for r in reports]
@@ -164,13 +169,16 @@ class IngestionRun:
             "request": request.to_dict(), "chunk_seconds": int(chunk.total_seconds()), "chunks_planned": n_planned,
             "calendar_id": self.calendar_id, "identity_mapping_sha256": self.identities.version_sha256,
             "dq_thresholds": self.thresholds.to_dict(),
+            "dq_evidence_sources": sorted(self.writer.evidence_sources),
+            "dq_evidence_sources_is_default": tuple(self.writer.evidence_sources) == tuple(AUTHORITATIVE_GAP_SOURCES),
             "rate_limits": self.registry.snapshot(),
             "chunks": [asdict(r) for r in reports],
             "quality_report_sha256s": sorted({r["report_sha256"] for r in self.writer.reports}),
-            "dq_recheck_required": sorted(set(self.writer.recheck_chunks)),
+            "dq_recheck_required": sorted(set(self.store.recheck_required_chunks())
+                                          & {r.fingerprint for r in reports}),   # durable, not per-process
             "store": {"counts": self.store.counts(), "bars_digest": self.store.bars_digest(),
                       "schema_version": STORE_SCHEMA_VERSION},
-            "storage": {"root_is_temporary": self.store.owner_authorization_ref is None,
+            "storage": {"root_is_temporary": _is_under(self.root, Path(tempfile.gettempdir())),   # from the path
                         "owner_authorization_ref": self.store.owner_authorization_ref, "layout": list(LAYOUT_DIRS)},
             "secrets": "none recorded (manifest is scanned before writing)",
         }

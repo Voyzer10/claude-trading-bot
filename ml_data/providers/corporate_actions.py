@@ -253,6 +253,8 @@ class AdjustmentTable:
     coverage: Tuple[Dict[str, Any], ...]
     algo_version: str = ADJUSTMENT_ALGO_VERSION
     table_sha256: str = ""
+    source_registry_sha256: str = ""      # which registry decided production status (R2-05)
+    registry_is_default: bool = True
 
     def cumulative_price_factor(self, trade_date: date) -> Decimal:
         f = Decimal(1)
@@ -336,10 +338,14 @@ def build_adjustment_table(events: Sequence[CorporateActionEvent], *, security_i
             pf, vf = pf * p, vf * v
         factors.append(AdjustmentFactor(d, pf, vf, tuple(sorted(i for _, _, i in by_day[d]))))
     events_sha = canonical_sha256([e.to_dict() for e in mine])
+    reg_sha = canonical_sha256([[r.source_id, r.production_status.value, r.coverage.value] for r in source_registry])
+    reg_default = tuple(source_registry) == tuple(CA_SOURCE_REGISTRY)
     cov = tuple(c.to_dict() for c in coverage)
     body = {"security_id": security_id, "mode": mode, "as_of": as_of.isoformat(), "start": start.isoformat(),
             "status": "VERIFIED_COVERAGE" if verified else "UNVERIFIED_COVERAGE", "algo": ADJUSTMENT_ALGO_VERSION,
             "contract": CA_CONTRACT_VERSION, "events_sha256": events_sha, "coverage": list(cov),
+            "source_registry_sha256": reg_sha, "registry_is_default": reg_default,
             "factors": [[f.ex_date.isoformat(), str(f.price_factor), str(f.volume_factor), list(f.event_ids)] for f in factors]}
     return AdjustmentTable(security_id=security_id, mode=mode, as_of=as_of, status=body["status"], factors=tuple(factors),
-                           events_sha256=events_sha, coverage=cov, table_sha256=canonical_sha256(body))
+                           events_sha256=events_sha, coverage=cov, table_sha256=canonical_sha256(body),
+                           source_registry_sha256=reg_sha, registry_is_default=reg_default)
