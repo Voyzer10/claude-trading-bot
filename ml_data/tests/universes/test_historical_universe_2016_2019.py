@@ -987,3 +987,13 @@ def test_baseline_spinoff_and_successor_flags():
     succ = classify_baseline(_bev(filings=(("2016-05-20", "8-K12B", "", "t"),)))
     assert "SUCCESSOR_ISSUER_IN_WINDOW" in succ["flags"]
     assert succ["presence"] == "IDENTITY_TRANSFORMED_OR_UNLINKED"
+
+
+def test_delisted_securities_are_reported_as_inactive_not_dropped():
+    """Mutation M98: a known, delisted security is listed in `inactive` with its status."""
+    a = sec("0000000083")
+    u = HU([a], [ev(a, ListingEventType.LISTED, ts(2010, 1, 4), "DEL8"),
+                 ev(a, ListingEventType.DELISTED, ts(2017, 1, 3), "DEL8")])
+    s = u.snapshot(ts(2018, 1, 3))
+    assert s["members"] == [] and [(r["security_id"], r["status"]) for r in s["inactive"]] == [(a.security_id,
+                                                                                                "DELISTED")]
