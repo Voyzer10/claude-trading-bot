@@ -8,9 +8,11 @@ Chunking rule (declared, deterministic)
   produces exactly one chunk per (symbol, window); DQ is evaluated per window (61 / 9 sessions for the pilot), not per
   month, so one missing session cannot by itself push a sub-month chunk over the 5 % threshold.
 * Order: windows by start, then symbols ascending. Chunk id = ``<window_id>:<symbol>``.
-* Expected bars per chunk = sum over calendar sessions of (session length / timeframe) from the verified exchange
-  calendar (early closes included). Expected pages = ceil(expected / page_limit). Page cap = expected pages + 1;
-  reaching the cap is ``PaginationIncompleteError`` (fail closed), never a silent truncation.
+* Expected regular bars per chunk = sum over calendar sessions of (regular session length / timeframe) from the
+  verified exchange calendar (early closes included). Alpaca also returns pre/post-market bars, so pages are sized
+  from the extended-hours upper bound (``extended_hours_bounds``: 04:00-20:00 ET, early-close aware): expected pages =
+  ceil(max_bars / page_limit); page cap = expected pages + 1; reaching the cap is ``PaginationIncompleteError``
+  (fail closed), never a silent truncation.
 * Worst case per chunk = page cap x (max_retries + 1) HTTP attempts. The plan is refused unless the sum of worst cases
   over all chunks fits the hard request budget (<= ``MAX_HTTP_REQUESTS`` = 150). The persistent budget still counts
   every real attempt; the plan proves the bound before the first request.
@@ -80,7 +82,8 @@ class PlannedChunk:
     symbol: str
     window: PilotWindow
     sessions: int
-    expected_bars: int
+    expected_bars: int          # regular-session slots (DQ denominator)
+    max_bars: int               # extended-hours upper bound (page sizing)
     expected_pages: int
     page_cap: int
     attempts_per_page: int
@@ -96,7 +99,8 @@ class PlannedChunk:
 
     def to_dict(self) -> Dict[str, Any]:
         return {"chunk_id": self.chunk_id, "symbol": self.symbol, "window": self.window.to_dict(),
-                "sessions": self.sessions, "expected_bars": self.expected_bars, "expected_pages": self.expected_pages,
+                "sessions": self.sessions, "expected_bars": self.expected_bars, "max_bars": self.max_bars,
+                "expected_pages": self.expected_pages,
                 "page_cap": self.page_cap, "attempts_per_page": self.attempts_per_page,
                 "worst_case_requests": self.worst_case_requests}
 
@@ -135,9 +139,10 @@ class PilotRequestPlan:
         return canonical_sha256(self.to_dict())
 
 
-def count_session_slots(calendar: Any, start_utc: datetime, end_utc: datetime, step: timedelta) -> Tuple[int, int]:
-    """(sessions, regular-session bar slots) inside [start, end) from a verified calendar (``session_bounds``)."""
-    sessions = slots = 0
+def count_session_slots(calendar: Any, start_utc: datetime, end_utc: datetime, step: timedelta) -> Tuple[int, int, int]:
+    """(sessions, regular-session bar slots, extended-hours bar slots) inside [start, end) from a verified calendar
+    (``session_bounds`` / ``extended_hours_bounds``)."""
+    sessions = slots = ext = 0
     d = (start_utc - timedelta(days=1)).date()
     last = (end_utc + timedelta(days=1)).date()
     while d <= last:
@@ -148,8 +153,13 @@ def count_session_slots(calendar: Any, start_utc: datetime, end_utc: datetime, s
             if hi > lo:
                 sessions += 1
                 slots += int((hi - lo) // step)
+            x = calendar.extended_hours_bounds(d, require_verified=True)
+            xo, xc = x[0].astimezone(UTC), x[3].astimezone(UTC)
+            xlo, xhi = max(xo, start_utc), min(xc, end_utc)
+            if xhi > xlo:
+                ext += int((xhi - xlo) // step)
         d += timedelta(days=1)
-    return sessions, slots
+    return sessions, slots, ext
 
 
 def build_pilot_plan(symbols: Sequence[str], windows: Sequence[PilotWindow], *, calendar: Any, calendar_id: str,
@@ -185,13 +195,14 @@ def build_pilot_plan(symbols: Sequence[str], windows: Sequence[PilotWindow], *, 
     step = CANONICAL_TIMEFRAMES[timeframe]
     chunks: List[PlannedChunk] = []
     for w in ws:
-        sessions, slots = count_session_slots(calendar, w.start_utc, w.end_utc, step)
+        sessions, slots, ext = count_session_slots(calendar, w.start_utc, w.end_utc, step)
         if sessions == 0:
             raise PlanError(f"{w.window_id}: no trading sessions in the window")
-        pages = max(1, math.ceil(slots / page_limit))
+        pages = max(1, math.ceil(max(slots, ext) / page_limit))
         for s in sorted(syms):
             chunks.append(PlannedChunk(chunk_id=f"{w.window_id}:{s}", symbol=s, window=w, sessions=sessions,
-                                       expected_bars=slots, expected_pages=pages, page_cap=pages + 1,
+                                       expected_bars=slots, max_bars=max(slots, ext), expected_pages=pages,
+                                       page_cap=pages + 1,
                                        attempts_per_page=max_retries + 1))
     plan = PilotRequestPlan(timeframe=timeframe, feed=feed, adjustment=adjustment, calendar_id=calendar_id,
                             max_retries=max_retries, budget=budget, chunks=tuple(chunks))

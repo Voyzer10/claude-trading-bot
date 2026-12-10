@@ -87,10 +87,14 @@ def test_pilot_plan_matches_the_independent_calendar_counts_and_fits_the_budget(
     w2 = [c for c in plan.chunks if c.window.window_id == "W2_2017NOV"]
     assert {(c.sessions, c.expected_bars) for c in w1} == {(61, 4758)}
     assert {(c.sessions, c.expected_bars) for c in w2} == {(9, 666)}
-    assert plan.expected_requests == 8 and plan.worst_case_requests == 48
+    # pages are sized from the extended-hours bound (04:00-20:00 ET): W1 <= 11,712 bars -> 2 pages, cap 3;
+    # W2 <= 1,692 bars (2017-11-24 post-market ends 17:00) -> 1 page, cap 2
+    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w1} == {(11712, 2, 3)}
+    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w2} == {(1692, 1, 2)}
+    assert plan.expected_requests == 12 and plan.worst_case_requests == 60
     full = build_pilot_plan(["AAPL", "ABBV", "FB", "BLK", "AAA", "BBB"], phase2_4_pilot_windows(), calendar=CAL,
                             calendar_id="XNYS")
-    assert full.worst_case_requests == 72 <= MAX_HTTP_REQUESTS
+    assert full.worst_case_requests == 90 <= MAX_HTTP_REQUESTS
     for c in plan.chunks:
         r = c.bars_request(timeframe="5m", feed="sip", adjustment="raw")
         assert r.require_asof and r.asof == c.window.asof and r.symbols == (c.symbol,)
