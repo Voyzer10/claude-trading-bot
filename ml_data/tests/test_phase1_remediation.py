@@ -354,7 +354,8 @@ def test_p2_utc_normalization_and_hardened_resampling(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------------------------ P2: CoinDCX Metadata & CME Underlying
-def test_p2_coindcx_metadata_and_cme_underlying() -> None:
+def test_p2_coindcx_metadata_and_cme_underlying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)   # Phase 2.4 (R1-12): discovery defaults to a cwd-relative data/ root
     class _MockCryptoClient:
         def get(self, url: str, params: Dict[str, Any] | None = None) -> CryptoHTTPResponse:
             if url.endswith("/active_instruments"):
