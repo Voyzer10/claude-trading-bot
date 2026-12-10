@@ -10,7 +10,7 @@ from ..instruments import InstrumentRegistry
 from ..storage.canonical_schema import CanonicalCandle, CanonicalQuote
 from .config import SimulationConfig
 from .costs import TransactionCostModel
-from .exceptions import CalendarVerificationError
+from .exceptions import CalendarVerificationError, UnverifiedTickSimulationError
 from .fills import FillModel
 from .models import (
     EquityPoint,
@@ -64,6 +64,19 @@ class ExecutionSimulator:
                 raise CalendarVerificationError(
                     f"Calendar {cal_id} is not verified for range {d0.isoformat()}..{d1.isoformat()}"
                 )
+
+        if self.config.data_provenance != "SYNTHETIC":
+            # OD-1 (R2-15): fills, stops and targets round to the tick, so a real-data run needs a verified tick
+            from .tick_policy import tick_source_verified
+
+            for iid in sorted({b.instrument_id for b in ordered_bars}):
+                first = next(b for b in ordered_bars if b.instrument_id == iid)
+                spec = self.spec_resolver.resolve(iid, first.timestamp_start_utc)
+                src = spec.tick_size_source if spec is not None else None
+                if not tick_source_verified(src):
+                    raise UnverifiedTickSimulationError(
+                        f"OD-1: instrument {iid} has no primary-source tick reference (tick_size_source={src!r}); "
+                        f"data_provenance={self.config.data_provenance} is not SYNTHETIC, so the run is refused")
 
         if self.config.execution_mode == "CANDLE_ONLY":
             warnings.append("CANDLE_ONLY_SIMULATION: intrabar price sequence is unknown; conservative fill rules applied.")

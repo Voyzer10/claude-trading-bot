@@ -18,5 +18,9 @@ class CalendarVerificationError(SimulatorError):
     """Raised when simulation requires a verified calendar for an unverified year."""
 
 
+class UnverifiedTickSimulationError(SimulatorError):
+    """OD-1: a non-synthetic simulation would use a tick size without a primary-source reference."""
+
+
 class SessionBoundaryError(SimulatorError):
     """Raised when an operation violates intraday session or expiry boundaries."""

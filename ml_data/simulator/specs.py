@@ -22,6 +22,7 @@ class EffectiveSpec:
     expiry_date: Optional[date]
     last_trade_date: Optional[date]
     is_inverse: bool
+    tick_size_source: Optional[str] = None     # OD-1: "PRIMARY_SOURCE_VERIFIED:<ref>" or None (legacy/unverified)
 
 
 class EffectiveSpecResolver:
@@ -71,6 +72,8 @@ class EffectiveSpecResolver:
             expiry_date=exp,
             last_trade_date=ltd,
             is_inverse=inst.is_inverse,
+            tick_size_source=(str(spec_dict["tick_size_source"]) if spec_dict and spec_dict.get("tick_size_source")
+                              else None),
         )
 
 

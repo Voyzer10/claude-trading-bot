@@ -901,6 +901,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s_sim = sub.add_parser("simulate")
     s_sim.add_argument("--workers", type=int, default=1)
     s_sim.add_argument("--symbols", nargs="*", default=None)
+    s_sim.add_argument("--legacy-unverified-tick-ref", default=None,
+                       help="OD-1: required to simulate with the legacy unverified $0.01 tick (exact archived reproduction)")
     s_fin = sub.add_parser("finalize")
     s_fin.add_argument("--tracking-uri", default="http://127.0.0.1:5001")
     s_fin.add_argument("--no-mlflow", action="store_true")
@@ -909,6 +911,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Run from {REPO}", file=sys.stderr)
         return 2
     if a.cmd == "simulate":
+        from ..simulator.tick_policy import UnverifiedTickError, require_legacy_tick_ref
+        try:
+            require_legacy_tick_ref(a.legacy_unverified_tick_ref, context="phase2.full_universe_run simulate")
+        except UnverifiedTickError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         r = run_simulation(symbols=a.symbols, workers=a.workers,
                            log=lambda m: print(f"[{datetime.now(UTC).strftime('%H:%M:%S')}] {m}", flush=True))
         print(json.dumps(r, indent=2))

@@ -825,10 +825,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("freeze")
     r = sub.add_parser("run")
     r.add_argument("--workers", type=int, default=3)
+    r.add_argument("--legacy-unverified-tick-ref", default=None,
+                   help="OD-1: required to simulate with the legacy unverified $0.01 tick (exact archived reproduction)")
     a = ap.parse_args(argv)
     if Path.cwd().resolve() != REPO.resolve():
         print(f"run from {REPO}", file=sys.stderr)
         return 2
+    if a.cmd == "run":
+        from ..simulator.tick_policy import UnverifiedTickError, require_legacy_tick_ref
+        try:
+            require_legacy_tick_ref(a.legacy_unverified_tick_ref, context="phase2.run run")
+        except UnverifiedTickError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if a.cmd == "freeze":
         doc = freeze_inputs(ExecutionSpec())
         print(json.dumps({"content_sha256": doc["content_sha256"], "totals": doc["content"]["totals"]}, indent=1))

@@ -236,7 +236,7 @@ def test_next_bar_execution_never_fills_on_same_bar_close() -> None:
         quantity=Decimal("10"),
         decision_ts_utc=bars[0].timestamp_end_utc,
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-1",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
@@ -265,7 +265,7 @@ def test_latency_bars_delays_execution() -> None:
         quantity=Decimal("5"),
         decision_ts_utc=bars[0].timestamp_end_utc,
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-lat",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
@@ -302,7 +302,7 @@ def test_spread_slippage_fees_and_net_pnl() -> None:
         OrderIntent("buy-1", inst.instrument_id, OrderSide.BUY, OrderType.MARKET, Decimal("10"), bars[0].timestamp_end_utc),
         OrderIntent("sell-1", inst.instrument_id, OrderSide.SELL, OrderType.MARKET, Decimal("10"), bars[1].timestamp_end_utc),
     ]
-    cfg = SimulationConfig(config_id="cfg-cost", initial_cash=Decimal("10000"), cost_profile=costs)
+    cfg = SimulationConfig(data_provenance="SYNTHETIC", config_id="cfg-cost", initial_cash=Decimal("10000"), cost_profile=costs)
     res = ExecutionSimulator(config=cfg, registry=reg, calendar=cal).run(bars, intents)
 
     assert len(res.fills) == 2
@@ -331,7 +331,7 @@ def test_partial_fills_and_participation_limits() -> None:
         quantity=Decimal("60"),
         decision_ts_utc=bars[0].timestamp_end_utc,
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-part",
         initial_cash=Decimal("50000"),
         cost_profile=_zero_cost(),
@@ -373,7 +373,7 @@ def test_limit_order_non_fill_and_ioc_expiry() -> None:
         decision_ts_utc=bars[0].timestamp_end_utc,
         time_in_force=TimeInForce.IOC,
     )
-    cfg = SimulationConfig(config_id="cfg-lim", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
+    cfg = SimulationConfig(data_provenance="SYNTHETIC", config_id="cfg-lim", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
     res = ExecutionSimulator(config=cfg, registry=reg, calendar=cal).run(bars, [day_limit, ioc_limit])
     assert len(res.fills) == 0
     statuses = {o.order_id: o.status for o in res.orders}
@@ -403,7 +403,7 @@ def test_stop_loss_gap_through_fills_at_open() -> None:
         stop_loss=Decimal("95"),
         take_profit=Decimal("110"),
     )
-    cfg = SimulationConfig(config_id="cfg-gap", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
+    cfg = SimulationConfig(data_provenance="SYNTHETIC", config_id="cfg-gap", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
     res = ExecutionSimulator(config=cfg, registry=reg, calendar=cal).run(bars, [intent])
     assert len(res.fills) == 2
     sl_fill = res.fills[1]
@@ -434,7 +434,7 @@ def test_ambiguous_intrabar_sl_and_tp_touch_takes_adverse_sl() -> None:
         stop_loss=Decimal("95"),
         take_profit=Decimal("105"),
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-amb",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
@@ -466,7 +466,7 @@ def test_intraday_session_close_auto_flattens_no_overnight() -> None:
         quantity=Decimal("10"),
         decision_ts_utc=b0.timestamp_end_utc,
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-eod",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
@@ -490,7 +490,7 @@ def test_unverified_calendar_raises_and_early_close_flattened() -> None:
 
     cal = build_verified_us_equity_calendar()
     intent = OrderIntent("buy-early", inst.instrument_id, OrderSide.BUY, OrderType.MARKET, Decimal("5"), b0.timestamp_end_utc)
-    cfg = SimulationConfig(config_id="cfg-early", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
+    cfg = SimulationConfig(data_provenance="SYNTHETIC", config_id="cfg-early", initial_cash=Decimal("10000"), cost_profile=_zero_cost())
     res = ExecutionSimulator(config=cfg, registry=reg, calendar=cal).run([b0, b1, b2], [intent])
     assert res.positions[inst.instrument_id].quantity == Decimal("0")
     assert any(e.event_type == "INTRADAY_FLATTEN" for e in res.event_log)
@@ -552,7 +552,7 @@ def test_contract_multiplier_lot_size_tick_rounding_and_expiry_spec() -> None:
         quantity=Decimal("30"),
         decision_ts_utc=bars[0].timestamp_end_utc,
     )
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-fut",
         initial_cash=Decimal("5000000"),
         cost_profile=_zero_cost(),
@@ -574,7 +574,7 @@ def test_crypto_24_7_intraday_cutoff_flattens_at_23_55_utc() -> None:
 
     cal = CryptoCalendarAdapter()
     intent = OrderIntent("btc-1", perp.instrument_id, OrderSide.BUY, OrderType.MARKET, Decimal("0.010"), b0.timestamp_end_utc)
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-crypto",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
@@ -603,7 +603,7 @@ def test_quote_mode_bbo_and_deterministic_replay() -> None:
         feed="iex",
     )
     intent = OrderIntent("q-buy", inst.instrument_id, OrderSide.BUY, OrderType.MARKET, Decimal("10"), bars[0].timestamp_end_utc)
-    cfg = SimulationConfig(
+    cfg = SimulationConfig(data_provenance="SYNTHETIC",
         config_id="cfg-q",
         initial_cash=Decimal("10000"),
         cost_profile=_zero_cost(),
