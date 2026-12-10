@@ -276,3 +276,26 @@ def test_page_cap_fails_closed_and_counts_each_page(tmp_path):
     assert len(n) == 2 and lim.request_budget.consumed == 2
     with pytest.raises(ProviderPolicyError):
         _adapter(tmp_path / "x", endless, max_pages_per_request=0)
+
+
+def test_completed_checkpoint_is_reused_without_http_or_budget(tmp_path):
+    """R1-08: a completed raw-page checkpoint is served without any HTTP attempt, so it costs no budget."""
+    lim, c = _limiter(tmp_path)
+    sent = []
+
+    def transport(method, url, headers, params, timeout):
+        sent.append(dict(params))
+        return AlpacaHTTPResponse(200, {"bars": {"AAPL": [BAR]}, "next_page_token": None}, {})
+    client = AlpacaDataClient(credential=TEST_CRED, transport=transport, sleeper=c.sleep, max_retries=0,
+                              rate_limiter=lim)
+    hist = AlpacaHistoricalStocks(client=client, calendar=CAL, checkpoint_dir=str(tmp_path / "ck"))
+    kw = dict(timeframe="5Min", start=datetime(2016, 3, 30, 13, 30, tzinfo=UTC),
+              end=datetime(2016, 3, 31, 20, 0, tzinfo=UTC), feed="sip", adjustment="raw", asof=date(2016, 3, 31))
+    first = hist.fetch_bars(["AAPL"], **kw)
+    assert len(sent) == 1 and lim.request_budget.consumed == 1 and first.pagination_complete
+    again = hist.fetch_bars(["AAPL"], **kw)
+    assert len(sent) == 1 and lim.request_budget.consumed == 1
+    assert [b.ts_utc for b in again.bars_by_symbol["AAPL"]] == [b.ts_utc for b in first.bars_by_symbol["AAPL"]]
+    other_asof = dict(kw, asof=date(2016, 3, 30))                 # asof is part of the checkpoint identity
+    hist.fetch_bars(["AAPL"], **other_asof)
+    assert len(sent) == 2 and sent[-1]["asof"] == "2016-03-30"
