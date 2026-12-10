@@ -158,7 +158,12 @@ class AlpacaBarsAdapter:
     """HistoricalBarsProvider over an injected AlpacaHistoricalStocks instance."""
 
     def __init__(self, historical: Any, *, descriptor: Optional[ProviderDescriptor] = None,
-                 now_fn: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
+                 now_fn: Callable[[], datetime] = lambda: datetime.now(UTC),
+                 require_asof: Optional[bool] = None, max_pages_per_request: Optional[int] = None) -> None:
+        """``require_asof`` (Phase 2.4, R1-02): None means True whenever the wrapped client would reach the network
+        (no injected transport), so a real historical request without an explicit ``asof`` date is refused. Offline
+        clients with an injected transport keep the opt-in behaviour unless ``require_asof=True`` is passed.
+        ``max_pages_per_request`` is the plan's page cap (fail closed at the cap; default: client default 500)."""
         from ..us.historical import AlpacaHistoricalStocks
 
         if not isinstance(historical, AlpacaHistoricalStocks):
@@ -168,6 +173,16 @@ class AlpacaBarsAdapter:
         if getattr(historical, "checkpoint_dir", None):
             require_persistent_storage(self._d, purpose="alpaca raw-page checkpoints")
         self.rate_limiter = _require_shared_alpaca_limiter(historical.client)
+        if require_asof is None:
+            require_asof = getattr(historical.client, "_transport", None) is None
+        if not isinstance(require_asof, bool):
+            raise ProviderPolicyError("require_asof must be a bool")
+        if max_pages_per_request is not None and (isinstance(max_pages_per_request, bool)
+                                                  or not isinstance(max_pages_per_request, int)
+                                                  or not (1 <= max_pages_per_request <= 500)):
+            raise ProviderPolicyError("max_pages_per_request must be an int in [1, 500]")
+        self.require_asof = require_asof
+        self.max_pages_per_request = max_pages_per_request
         self._h = historical
         self._now = now_fn
 
@@ -178,12 +193,18 @@ class AlpacaBarsAdapter:
     def fetch_bars(self, request: BarsRequest) -> BarsResult:
         from ..us.exceptions import AlpacaAdapterError
 
+        if self.require_asof and request.asof is None:
+            raise RequestValidationError("this adapter requires an explicit historical asof date (R1-02: no implicit "
+                                         "present-day symbol mapping on a network request)")
         authorize_bars_request(self._d, request, now_utc=self._now())
         provider_syms = [to_provider_symbol(s, class_separator=".") for s in request.symbols]
+        extra: Dict[str, Any] = {}
+        if self.max_pages_per_request is not None:
+            extra["max_pages"] = self.max_pages_per_request
         try:
             res = self._h.fetch_bars(provider_syms, timeframe=_TF_TO_ALPACA[request.timeframe], start=request.start_utc,
                                      end=request.end_utc, feed=request.feed, adjustment=_ADJ_TO_ALPACA[request.adjustment],
-                                     asof=request.asof)
+                                     asof=request.asof, **extra)
         except AlpacaAdapterError as exc:
             raise _map_alpaca_error(exc) from exc
         if not res.pagination_complete:

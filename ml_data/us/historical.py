@@ -235,7 +235,10 @@ class AlpacaHistoricalStocks:
         adjustment: str = "raw",
         asof: Optional[date] = None,
         limit: int = MAX_DATA_POINTS_PER_PAGE,
+        max_pages: int = 500,
     ) -> StockBarsResult:
+        if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages <= 0:
+            raise AlpacaInputError("max_pages must be a positive int")
         if timeframe not in SUPPORTED_TIMEFRAMES:
             raise AlpacaInputError(f"Unsupported stock timeframe: {timeframe!r}")
         if feed not in STOCK_FEEDS:
@@ -288,7 +291,7 @@ class AlpacaHistoricalStocks:
         if asof is not None:
             params["asof"] = asof.isoformat()
 
-        pag = self.client.get_paginated("data", "/v2/stocks/bars", params=params)
+        pag = self.client.get_paginated("data", "/v2/stocks/bars", params=params, max_pages=max_pages)
         if pag.pagination_complete:
             self._save_ckpt(ckpt_path, {"meta": ckpt_meta, "complete": True, "pages": pag.items})
         return self._parse_pages(

@@ -27,7 +27,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
-from ..providers.contracts import PROVIDER_CONTRACT_VERSION, BarsRequest, HistoricalBarsProvider, canonical_sha256
+from ..providers.contracts import (PROVIDER_CONTRACT_VERSION, BarsRequest, HistoricalBarsProvider, RequestValidationError,
+                                   canonical_sha256)
 from ..providers.rate_limit import RATE_LIMIT_MODULE_VERSION, RateLimiterRegistry
 from ..providers.resumable import ResumableBarsFetcher
 from ._fsutil import read_text_with_retry, replace_with_retry
@@ -142,6 +143,7 @@ class IngestionRun:
         backfilled (``RECHECK_BACKFILLED``), anything else is quarantined as usual."""
         started = self.now_fn().astimezone(UTC).isoformat()
         d = self.provider.descriptor
+        asof_binding = self._bind_asof_to_identity(request)
         write_once_json(Path(self.dirs["source_metadata"]) / f"descriptor_{d.sha256}.json", d.to_dict())
         write_once_json(Path(self.dirs["source_metadata"]) / f"identity_{self.identities.version_sha256}.json",
                         {"identity_mapping_sha256": self.identities.version_sha256})
@@ -168,6 +170,7 @@ class IngestionRun:
                          "storage_confirmation_ref": d.licence.owner_confirmation_ref},
             "request": request.to_dict(), "chunk_seconds": int(chunk.total_seconds()), "chunks_planned": n_planned,
             "calendar_id": self.calendar_id, "identity_mapping_sha256": self.identities.version_sha256,
+            "identity_asof_binding": asof_binding,
             "dq_thresholds": self.thresholds.to_dict(),
             "dq_evidence_sources": sorted(self.writer.evidence_sources),
             "dq_evidence_sources_is_default": tuple(self.writer.evidence_sources) == tuple(AUTHORITATIVE_GAP_SOURCES),
@@ -184,6 +187,31 @@ class IngestionRun:
         }
         write_once_json(Path(self.dirs["run_manifests"]) / f"{self.run_id}.json", manifest)
         return manifest
+
+
+    def _bind_asof_to_identity(self, request: BarsRequest) -> Dict[str, Any]:
+        """Phase 2.4 (R1-02, R1-03). A network provider's request must carry an explicit ``asof`` date, and for every
+        symbol whose identity resolves over the request range, the asof date must fall inside that identity's validity
+        interval: the provider maps the ticker as of ``asof``, so the ticker must name the same security on that date.
+        Unresolved symbols are left to the writer (CRITICAL DQ, never committed)."""
+        if request.asof is None:
+            if self.provider.descriptor.network_required:
+                raise RequestValidationError("network ingestion requires an explicit historical asof date (R1-02)")
+            return {"asof": None, "symbols": {}}
+        at = datetime(request.asof.year, request.asof.month, request.asof.day, tzinfo=UTC)
+        out: Dict[str, Any] = {}
+        for sym in request.symbols:
+            ident = self.identities.resolve(sym, request.start_utc, request.end_utc)
+            if ident is None:
+                out[sym] = "UNRESOLVED"
+                continue
+            if not (ident.valid_from_utc <= at and (ident.valid_to_utc is None or at < ident.valid_to_utc)):
+                raise RequestValidationError(
+                    f"asof {request.asof.isoformat()} is outside the identity validity of {sym} -> {ident.security_id} "
+                    f"[{ident.valid_from_utc.isoformat()}, {ident.valid_to_utc.isoformat() if ident.valid_to_utc else 'open'})"
+                    " (R1-03: the ticker may name a different security on the asof date)")
+            out[sym] = ident.security_id
+        return {"asof": request.asof.isoformat(), "symbols": out}
 
 
 def _plan(request: BarsRequest, chunk: timedelta):

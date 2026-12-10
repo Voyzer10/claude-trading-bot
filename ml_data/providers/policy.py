@@ -50,6 +50,9 @@ def authorize_bars_request(descriptor: ProviderDescriptor, request: BarsRequest,
             f"{descriptor.provider_id} BARS does not support historical asof symbol mapping "
             f"(asof_support={cap.asof_support.value})")
     now = require_utc(now_utc, "now_utc")
+    if request.asof is not None and request.asof >= DEVELOPMENT_CUTOFF_UTC.date():
+        # R1-07 / R2-17: an asof date inside the sealed 2026+ partition is holdout access, whatever the wall clock says
+        raise HoldoutAccessError(f"asof {request.asof.isoformat()} is inside the sealed 2026+ partition")
     if request.asof is not None and request.asof > now.date():
         raise RequestValidationError(
             f"asof {request.asof.isoformat()} cannot be in the future relative to {now.date().isoformat()}")
