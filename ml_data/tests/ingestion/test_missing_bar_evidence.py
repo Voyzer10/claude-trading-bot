@@ -58,6 +58,9 @@ def test_phase1_reclassification_matches_the_reviewer_table():
     assert all(r["confidence"] != "CONFIRMED" for r in PHASE1_RECLASSIFICATION if r["cause"] == PDG)
     confirmed = sorted(r["bars"] for r in PHASE1_RECLASSIFICATION if r["confidence"] == "CONFIRMED")
     assert confirmed == [763, 2642, 10295]
+    zp = by["2022-03-08 C1 + C2 zero-print"]          # R2-02 / R6-18: UNRESOLVED, as classify_gap gives
+    assert zp["confidence"] == "UNRESOLVED" and classify_gap(
+        PDG, {"rules_validation_passed", "zero_eligible_prints"}, per_interval=True).confidence == "UNRESOLVED"
     resid = by["F55 PDG FULL_WINDOW 145; F55 UNRESOLVED 56"]
     assert resid["bars"] == 145 + 56 and "NOT INDEPENDENTLY VERIFIABLE" in resid["note"]
 
