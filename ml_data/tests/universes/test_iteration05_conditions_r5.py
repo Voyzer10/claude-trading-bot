@@ -34,10 +34,8 @@ def test_r5_01_same_instant_identical_class_changes_are_not_contradictory():
     listed = ev(a, ListingEventType.LISTED, ts(2015, 3, 2), "SAM9")
     p1 = _chg(a, ts(2017, 1, 3), hu.SecurityClass.PREFERRED, "c1")
     p2 = _chg(a, ts(2017, 1, 3), hu.SecurityClass.PREFERRED, "c2")
-    try:
-        HU([a], [listed, p1, p2])
-    except RequestValidationError as exc:
-        assert "contradictory CLASS_CHANGEs" not in str(exc)
+    u = HU([a], [listed, p1, p2])                  # R5D-12: identical same-instant changes load (not contradictory)
+    assert not u.snapshot(ts(2017, 6, 1))["members"]  # and the PREFERRED class applies after the change
 
 
 def test_r5_04_holdout_is_reported_before_class_checks():

@@ -74,9 +74,18 @@ def open_plan_budget(plan: PilotRequestPlan, ledger_dir: Path, **budget_kw: Any)
     return PersistentRequestBudget(path, run_id=plan_run_id(plan), max_requests=plan.budget, mode=mode, **budget_kw)
 
 
-def verify_pilot_stack(plan: PilotRequestPlan, adapter: Any, ledger_dir: Path) -> Dict[str, Any]:
-    """Fail closed unless the adapter/client/limiter/budget stack enforces this plan. Returns the manifest record."""
+def verify_pilot_stack(plan: PilotRequestPlan, adapter: Any, ledger_dir: Path, *, identities: Any) -> Dict[str, Any]:
+    """Fail closed unless the adapter/client/limiter/budget stack enforces this plan and the identity resolver is the
+    frozen pilot roster (positives resolvable in every chunk; negative controls absent). Returns the manifest record."""
     sha = _sha(plan)
+    from .pilot_roster import ROSTER_ROLES, assert_negative_controls_absent, roster_record
+    assert_negative_controls_absent(identities)
+    if sorted({c.symbol for c in plan.chunks}) != sorted(ROSTER_ROLES):
+        raise ProviderPolicyError("plan symbols differ from the frozen pilot roster")
+    for c in plan.chunks:
+        if ROSTER_ROLES[c.symbol] != "negative_control" and \
+                identities.resolve(c.symbol, c.window.start_utc, c.window.end_utc) is None:
+            raise ProviderPolicyError(f"{c.chunk_id}: no single identity covers the chunk")
     from .alpaca_adapter import AlpacaBarsAdapter
     if not isinstance(adapter, AlpacaBarsAdapter):
         raise ProviderPolicyError("an AlpacaBarsAdapter is required")
@@ -107,7 +116,7 @@ def verify_pilot_stack(plan: PilotRequestPlan, adapter: Any, ledger_dir: Path) -
             "budget_run_id": budget.run_id, "budget_cap": budget.max_requests, "budget_consumed_at_start": budget.consumed,
             "client_max_retries": client.max_retries, "gate_scope": gate.config.scope,
             "gate_state_file": gate.state_path.name, "chunks": len(plan.chunks),
-            "worst_case_requests": plan.worst_case_requests}
+            "worst_case_requests": plan.worst_case_requests, "roster": roster_record(identities)}
 
 
 def chunk_request(plan: PilotRequestPlan, chunk_id: str, adapter: Any):

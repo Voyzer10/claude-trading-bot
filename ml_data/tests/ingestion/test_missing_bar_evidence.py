@@ -29,12 +29,19 @@ def test_zero_prints_never_confirm_a_provider_gap():
     c = classify_gap(PDG, ev, per_interval=True)
     assert c.confidence == "PROBABLE" and "zero prints" in c.notes[0]
     assert classify_gap(PDG, {"zero_eligible_prints"}, per_interval=True).confidence == "UNRESOLVED"
+    # R5D-03: two required kinds missing is never PROBABLE, even with rule validation
+    assert classify_gap(PDG, {"rules_validation_passed", "zero_eligible_prints"}, per_interval=True).confidence \
+        == "UNRESOLVED"
 
 
 def test_other_causes_and_input_validation():
     assert classify_gap("HALTED_OR_SUSPENDED", {"authoritative_halt_record", "zero_eligible_prints"},
                         per_interval=True).confidence == "CONFIRMED"
-    assert classify_gap("HALTED_OR_SUSPENDED", {"zero_eligible_prints"}, per_interval=True).confidence == "PROBABLE"
+    # zero prints alone never make a cause PROBABLE (R5D-02)
+    for cause in ("HALTED_OR_SUSPENDED", "NO_TRADE_POSSIBLE", "LISTING_BOUNDARY"):
+        assert classify_gap(cause, {"zero_eligible_prints"}, per_interval=True).confidence == "UNRESOLVED"
+        assert classify_gap(cause, {"zero_eligible_prints"}, per_interval=False).confidence == "UNRESOLVED"
+    assert classify_gap("HALTED_OR_SUSPENDED", {"authoritative_halt_record"}, per_interval=True).confidence == "PROBABLE"
     assert classify_gap(None, (), per_interval=True).confidence == "UNRESOLVED"
     with pytest.raises(EvidenceError):
         classify_gap(PDG, {"eligible_prints_inside_interval", "zero_eligible_prints"}, per_interval=True)

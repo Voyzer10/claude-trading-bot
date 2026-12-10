@@ -148,3 +148,12 @@ def test_od1_refuses_when_a_later_spec_version_is_unverified():
     sim.spec_resolver.resolve = resolver
     with pytest.raises(UnverifiedTickSimulationError, match="OD-1"):
         sim.run(bars, [intent])
+
+
+def test_binding_day_end_is_the_next_ny_midnight_not_utc_midnight(tmp_path):
+    # R5D-08: identity ends 02:00Z on 03-13 = 22:00 EDT on 03-12, inside the NY asof day; a UTC-midnight day end
+    # (03-13T00:00Z) would wrongly accept it
+    ids = _ident(datetime(2016, 1, 1, tzinfo=UTC), datetime(2024, 3, 13, 2, tzinfo=UTC))
+    with pytest.raises(RequestValidationError, match="R1-03"):
+        _bind(tmp_path, ids, datetime(2024, 3, 12, 4, tzinfo=UTC), datetime(2024, 3, 13, 2, tzinfo=UTC),
+              date(2024, 3, 12))

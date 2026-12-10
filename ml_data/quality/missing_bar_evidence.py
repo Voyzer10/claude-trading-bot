@@ -9,7 +9,9 @@ Confidence levels
 * CONFIRMED: the cause is established by evidence of the required kinds (``REQUIRED_EVIDENCE``), each present for the
   specific interval (not a date-level aggregate).
 * PROBABLE: consistent with the cause, but one required evidence kind is missing (typically an authoritative
-  provider/exchange acknowledgement, or per-interval rule validation).
+  provider/exchange acknowledgement, or per-interval rule validation). Zero prints alone never make a cause PROBABLE:
+  at least one cause-specific evidence kind other than ``zero_eligible_prints`` must be held (R5D-02). A zero-print
+  provider gap is PROBABLE only with rule validation AND an authoritative acknowledgement (R5D-03).
 * UNRESOLVED: anything else.
 
 Required evidence for CONFIRMED (all of them):
@@ -21,15 +23,16 @@ Required evidence for CONFIRMED (all of them):
 * NO_TRADE_POSSIBLE: per-interval ``rules_validation_passed`` AND zero eligible prints AND pagination complete.
 * LISTING_BOUNDARY: an authoritative listing/delisting date outside the interval AND zero prints AND pagination complete.
 
-Session quarantine (R2 section 4.5, stricter than the 5 % chunk ratio): any regular session with an UNRESOLVED gap of
-``SESSION_QUARANTINE_BARS`` (12) or more bars is quarantined and recheck-required, whatever the chunk ratio.
+Session quarantine (R2 section 4.5, stricter than the 5 % chunk ratio): any regular session with ``SESSION_QUARANTINE_BARS``
+(12) or more missing bars whose cause is NOT CONFIRMED (UNRESOLVED or PROBABLE; R5D-01) is quarantined and
+recheck-required, whatever the chunk ratio.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
-MISSING_BAR_EVIDENCE_VERSION = "missing-bar-evidence-1.0.0"
+MISSING_BAR_EVIDENCE_VERSION = "missing-bar-evidence-1.1.0"
 SESSION_QUARANTINE_BARS = 12
 
 CAUSES = ("PROVIDER_DATA_GAP", "HALTED_OR_SUSPENDED", "NO_TRADE_POSSIBLE", "LISTING_BOUNDARY")
@@ -75,20 +78,25 @@ def classify_gap(candidate_cause: Optional[str], evidence: Iterable[str], *, per
         raise EvidenceError(f"unknown cause {candidate_cause!r}")
     req = REQUIRED_EVIDENCE[candidate_cause]
     missing = tuple(sorted(req - ev))
+    specific = (req & ev) - {"zero_eligible_prints"}      # zero prints alone never support a cause (R5D-02)
     if not per_interval:
-        return GapClassification(candidate_cause, "PROBABLE" if len(missing) <= 1 else "UNRESOLVED", missing,
+        ok = len(missing) <= 1 and bool(specific)
+        return GapClassification(candidate_cause, "PROBABLE" if ok else "UNRESOLVED", missing,
                                  ("aggregate (date-level) evidence never confirms a cause",))
     if candidate_cause == "PROVIDER_DATA_GAP" and "zero_eligible_prints" in ev:
-        return GapClassification(candidate_cause, "PROBABLE" if "rules_validation_passed" in ev else "UNRESOLVED",
+        ok = {"rules_validation_passed", "authoritative_provider_or_exchange_ack"} <= ev      # R5D-03
+        return GapClassification(candidate_cause, "PROBABLE" if ok else "UNRESOLVED",
                                  missing, ("zero prints cannot distinguish a provider gap from no trading",))
     if not missing:
         return GapClassification(candidate_cause, "CONFIRMED")
-    return GapClassification(candidate_cause, "PROBABLE" if len(missing) == 1 else "UNRESOLVED", missing)
+    return GapClassification(candidate_cause, "PROBABLE" if len(missing) == 1 and specific else "UNRESOLVED", missing)
 
 
-def sessions_to_quarantine(unresolved_missing_by_session: Mapping[str, int], *,
+def sessions_to_quarantine(unconfirmed_missing_by_session: Mapping[str, int], *,
                            threshold: int = SESSION_QUARANTINE_BARS) -> List[str]:
-    """Sessions whose UNRESOLVED-cause gap reaches ``threshold`` bars (quarantine + recheck), sorted."""
+    """Sessions whose missing bars with a cause that is NOT CONFIRMED (UNRESOLVED + PROBABLE; R5D-01) reach
+    ``threshold`` (>= 12 by default) bars: quarantine + recheck, sorted."""
+    unresolved_missing_by_session = unconfirmed_missing_by_session
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold <= 0:
         raise EvidenceError("threshold must be a positive int")
     for k, v in unresolved_missing_by_session.items():
