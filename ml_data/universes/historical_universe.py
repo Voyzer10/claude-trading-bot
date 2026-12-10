@@ -1102,7 +1102,9 @@ class HistoricalPilotSpec:
 
     def bars_requests(self, *, months_per_chunk: int = 1) -> List[BarsRequest]:
         """Planned requests for stages D/E only, after authorisation. Stages A/B/C never produce bar requests.
-        Every request is clipped to the 2016-2019 window."""
+        Every request is clipped to the 2016-2019 window and carries an explicit in-chunk asof (require_asof=True).
+        Phase 2.4: this spec remains the full-universe (Stage E) gate and stays blocked while PIT membership is
+        UNKNOWN; the bounded pilot's authoritative request plan is ``providers.request_plan.build_pilot_plan``."""
         if self.stage not in BAR_STAGES:
             raise PilotNotAuthorizedError(f"{self.stage.value} is metadata/permission work: it never produces bar requests")
         self.assert_authorized()
@@ -1113,8 +1115,10 @@ class HistoricalPilotSpec:
             ny_, nm = y + (m - 1 + months_per_chunk) // 12, (m - 1 + months_per_chunk) % 12 + 1
             e = min(date(ny_, nm, 1), self.end_date + timedelta(days=1))
             su, eu = require_target_window(ny_midnight_utc(s), ny_midnight_utc(e))
+            # Phase 2.4 (R1-02): every planned historical request carries an explicit asof = last date of its chunk
             out.append(BarsRequest(symbols=self.symbols, timeframe=self.timeframe, start_utc=su, end_utc=eu,
-                                   feed=self.feed, adjustment=self.adjustment))
+                                   feed=self.feed, adjustment=self.adjustment, asof=e - timedelta(days=1),
+                                   require_asof=True))
             if e > self.end_date:
                 break
             y, m = ny_, nm

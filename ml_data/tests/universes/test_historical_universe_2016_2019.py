@@ -512,6 +512,7 @@ def test_pilot_requests_fit_the_window_and_downloader_policy(monkeypatch):
     assert reqs[-1].end_utc == hu.TARGET_END_EXCLUSIVE_UTC
     assert all(r.symbols == ("AAA", "BBB") and r.feed == "sip" and r.adjustment == "raw" for r in reqs)
     assert all(reqs[i].end_utc == reqs[i + 1].start_utc for i in range(47))
+    assert all(r.require_asof and r.start_utc.date() <= r.asof < r.end_utc.date() for r in reqs)   # Phase 2.4 R1-02
     desc = alpaca_basic_descriptor()
     for r in (reqs[0], reqs[-1]):
         authorize_bars_request(desc, r, now_utc=datetime(2026, 12, 9, tzinfo=UTC))
