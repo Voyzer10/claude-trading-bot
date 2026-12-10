@@ -656,8 +656,9 @@ class HistoricalUniverse:
 
     # -- integrity
     def _check_ambiguous_symbols(self) -> None:
-        """One ticker, one security at a time, across BOTH venues, checked on exactly the intervals the downloader
-        export is built from (retrospective member runs; iteration 05, R4-01): the consolidated tape and the
+        """One ticker, one security at a time, across BOTH venues, checked on the retrospective member runs of EVERY
+        loaded security (a superset of the exported intervals: securities the export later drops are included, which
+        fails closed; iteration 05, R4-01; Phase 2.4, R5-05 wording): the consolidated tape and the
         downloader's ``SymbolIdentity`` are keyed by symbol only. Point-in-time views may transiently show two
         securities with one ticker (e.g. a late-published delisting before reuse); snapshot rows carry the
         security id, so that is not ambiguous there."""
