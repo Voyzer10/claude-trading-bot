@@ -69,14 +69,20 @@ class ExecutionSimulator:
             # OD-1 (R2-15): fills, stops and targets round to the tick, so a real-data run needs a verified tick
             from .tick_policy import tick_source_verified
 
-            for iid in sorted({b.instrument_id for b in ordered_bars}):
-                first = next(b for b in ordered_bars if b.instrument_id == iid)
-                spec = self.spec_resolver.resolve(iid, first.timestamp_start_utc)
-                src = spec.tick_size_source if spec is not None else None
+            checked = set()
+            for b in ordered_bars:          # every bar: a spec version may change mid-run (R4)
+                spec = self.spec_resolver.resolve(b.instrument_id, b.timestamp_start_utc)
+                key = (b.instrument_id, spec.spec_version_id if spec is not None else None,
+                       spec.tick_size_source if spec is not None else None)
+                if key in checked:
+                    continue
+                src = key[2]
                 if not tick_source_verified(src):
                     raise UnverifiedTickSimulationError(
-                        f"OD-1: instrument {iid} has no primary-source tick reference (tick_size_source={src!r}); "
-                        f"data_provenance={self.config.data_provenance} is not SYNTHETIC, so the run is refused")
+                        f"OD-1: instrument {b.instrument_id} has no primary-source tick reference at "
+                        f"{b.timestamp_start_utc.isoformat()} (tick_size_source={src!r}); data_provenance="
+                        f"{self.config.data_provenance} is not SYNTHETIC, so the run is refused")
+                checked.add(key)
 
         if self.config.execution_mode == "CANDLE_ONLY":
             warnings.append("CANDLE_ONLY_SIMULATION: intrabar price sequence is unknown; conservative fill rules applied.")

@@ -16,7 +16,7 @@ Chunking rule (declared, deterministic)
 * Worst case per chunk = page cap x (max_retries + 1) HTTP attempts. The plan is refused unless the sum of worst cases
   over all chunks fits the hard request budget (<= ``MAX_HTTP_REQUESTS`` = 150). The persistent budget still counts
   every real attempt; the plan proves the bound before the first request.
-* Every window carries an explicit ``asof`` date with ``start.date() <= asof <= end.date() < 2026-01-01``; requests are
+* Every window carries an explicit ``asof`` New York date inside the half-open window (< 2026-01-01); requests are
   built with ``require_asof=True``. No wall-clock default exists anywhere in the plan.
 * Symbols: 1..6, unique, normalized; a placeholder (``UNFILLED``/``OPEN``/``TBD``) is refused.
 
@@ -28,6 +28,7 @@ import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Sequence, Tuple
+from zoneinfo import ZoneInfo
 
 from .contracts import CANONICAL_TIMEFRAMES, BarsRequest, RequestValidationError, canonical_sha256, require_utc
 from .policy import DEVELOPMENT_CUTOFF_UTC
@@ -35,6 +36,7 @@ from .request_budget import MAX_HTTP_REQUESTS
 from .symbols import normalize_symbol
 
 UTC = timezone.utc
+_NY = ZoneInfo("America/New_York")
 REQUEST_PLAN_VERSION = "alpaca-pilot-request-plan-1.0.0"
 PILOT_MAX_SYMBOLS = 6
 ALPACA_PAGE_LIMIT = 10_000
@@ -66,8 +68,11 @@ class PilotWindow:
             raise PlanError(f"{self.window_id}: window reaches the sealed 2026+ partition")
         if isinstance(self.asof, datetime) or not isinstance(self.asof, date):
             raise PlanError(f"{self.window_id}: asof must be an explicit datetime.date")
-        if not (s.date() <= self.asof <= e.date()):
-            raise PlanError(f"{self.window_id}: asof {self.asof} must lie inside the window dates [{s.date()}, {e.date()}]")
+        first_ny = s.astimezone(_NY).date()
+        last_ny = (e - timedelta(microseconds=1)).astimezone(_NY).date()     # half-open end (R4)
+        if not (first_ny <= self.asof <= last_ny):
+            raise PlanError(f"{self.window_id}: asof {self.asof} must be a New York date inside the window "
+                            f"[{first_ny}, {last_ny}]")
         if self.asof >= DEVELOPMENT_CUTOFF_UTC.date():
             raise PlanError(f"{self.window_id}: asof {self.asof} is in the sealed 2026+ partition")
 

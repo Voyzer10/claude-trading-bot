@@ -26,6 +26,7 @@ from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from zoneinfo import ZoneInfo
 
 from ..providers.contracts import (PROVIDER_CONTRACT_VERSION, BarsRequest, HistoricalBarsProvider, RequestValidationError,
                                    canonical_sha256)
@@ -198,14 +199,18 @@ class IngestionRun:
             if self.provider.descriptor.network_required:
                 raise RequestValidationError("network ingestion requires an explicit historical asof date (R1-02)")
             return {"asof": None, "symbols": {}}
-        at = datetime(request.asof.year, request.asof.month, request.asof.day, tzinfo=UTC)
+        # asof names a New York date: the identity must cover that whole NY day (R4: not UTC midnight)
+        ny = ZoneInfo("America/New_York")
+        day_start = datetime(request.asof.year, request.asof.month, request.asof.day, tzinfo=ny).astimezone(UTC)
+        nxt = request.asof + timedelta(days=1)
+        day_end = datetime(nxt.year, nxt.month, nxt.day, tzinfo=ny).astimezone(UTC)
         out: Dict[str, Any] = {}
         for sym in request.symbols:
             ident = self.identities.resolve(sym, request.start_utc, request.end_utc)
             if ident is None:
                 out[sym] = "UNRESOLVED"
                 continue
-            if not (ident.valid_from_utc <= at and (ident.valid_to_utc is None or at < ident.valid_to_utc)):
+            if not (ident.valid_from_utc <= day_start and (ident.valid_to_utc is None or day_end <= ident.valid_to_utc)):
                 raise RequestValidationError(
                     f"asof {request.asof.isoformat()} is outside the identity validity of {sym} -> {ident.security_id} "
                     f"[{ident.valid_from_utc.isoformat()}, {ident.valid_to_utc.isoformat() if ident.valid_to_utc else 'open'})"

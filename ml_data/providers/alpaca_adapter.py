@@ -173,10 +173,15 @@ class AlpacaBarsAdapter:
         if getattr(historical, "checkpoint_dir", None):
             require_persistent_storage(self._d, purpose="alpaca raw-page checkpoints")
         self.rate_limiter = _require_shared_alpaca_limiter(historical.client)
+        network = getattr(historical.client, "_transport", None) is None
         if require_asof is None:
-            require_asof = getattr(historical.client, "_transport", None) is None
+            require_asof = network
         if not isinstance(require_asof, bool):
             raise ProviderPolicyError("require_asof must be a bool")
+        if network and not require_asof:
+            raise ProviderPolicyError("a network Alpaca client cannot disable require_asof (R1-02)")
+        if network and max_pages_per_request is None:
+            raise ProviderPolicyError("a network Alpaca client needs an explicit max_pages_per_request (plan page cap)")
         if max_pages_per_request is not None and (isinstance(max_pages_per_request, bool)
                                                   or not isinstance(max_pages_per_request, int)
                                                   or not (1 <= max_pages_per_request <= 500)):

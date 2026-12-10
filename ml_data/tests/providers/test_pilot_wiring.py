@@ -1,0 +1,106 @@
+"""Phase 2.4 (R4-01, R4-02): the pilot plan is bound to the budget ledger and the enforcing stack (offline only)."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from ml_data.providers.account_rate_limit import AccountLimitConfig, AlpacaAccountRateGate
+from ml_data.providers.alpaca_adapter import AlpacaBarsAdapter
+from ml_data.providers.alpaca_rate_limit import SharedAlpacaRateLimiter, alpaca_basic_budget
+from ml_data.providers.contracts import ProviderPolicyError
+from ml_data.providers.pilot_wiring import (
+    chunk_request,
+    open_plan_budget,
+    plan_budget_path,
+    plan_run_id,
+    verify_pilot_stack,
+)
+from ml_data.providers.rate_limit import RateLimiterRegistry
+from ml_data.providers.request_budget import PersistentRequestBudget, RequestBudgetError
+from ml_data.providers.request_plan import build_pilot_plan, phase2_4_pilot_windows
+from ml_data.tests.providers.test_request_budget_and_plan import CAL, Clock
+from ml_data.tests.us.fixtures import TEST_CRED
+from ml_data.us import AlpacaDataClient, AlpacaHistoricalStocks
+
+UTC = timezone.utc
+ROSTER = ["AAPL", "ABBV", "FB", "LIN"]
+
+
+def _plan(symbols=ROSTER):
+    return build_pilot_plan(symbols, phase2_4_pilot_windows(), calendar=CAL, calendar_id="XNYS")
+
+
+def _stack(tmp_path, plan, *, budget=None, max_retries=None, page_cap=None, network=True):
+    c = Clock()
+    reg = RateLimiterRegistry(clock=c, sleeper=c.sleep)
+    gate = AlpacaAccountRateGate(AccountLimitConfig(), tmp_path / "gate", wall_clock=lambda: 1.8e9 + c.t,
+                                 sleeper=c.sleep)
+    bud = budget if budget is not None else open_plan_budget(plan, tmp_path / "ledger")
+    lim = SharedAlpacaRateLimiter(reg.limiter(alpaca_basic_budget(jitter_max_s=0.0)), wall_clock=lambda: 1.8e9 + c.t,
+                                  account_gate=gate, request_budget=bud)
+    client = AlpacaDataClient(credential=TEST_CRED, transport=None if network else (lambda *a: None),
+                              sleeper=c.sleep, rate_limiter=lim,
+                              max_retries=plan.max_retries if max_retries is None else max_retries)
+    hist = AlpacaHistoricalStocks(client=client, calendar=CAL)
+    return AlpacaBarsAdapter(hist, max_pages_per_request=page_cap or max(ch.page_cap for ch in plan.chunks),
+                             now_fn=lambda: datetime(2026, 12, 10, tzinfo=UTC))
+
+
+def test_correct_stack_is_verified_and_the_record_names_the_plan(tmp_path):
+    plan = _plan()
+    rec = verify_pilot_stack(plan, _stack(tmp_path, plan), tmp_path / "ledger")
+    assert rec["plan_sha256"] == plan.sha256 and rec["budget_ledger"] == plan_budget_path(plan, tmp_path).name
+    assert rec["budget_run_id"] == plan_run_id(plan) and rec["budget_consumed_at_start"] == 0
+    assert rec["client_max_retries"] == plan.max_retries and rec["worst_case_requests"] <= rec["budget_cap"] <= 150
+
+
+def test_reopening_resumes_and_never_resets(tmp_path):
+    plan = _plan()
+    b = open_plan_budget(plan, tmp_path)
+    b.consume("bars", "x")
+    assert open_plan_budget(plan, tmp_path).consumed == 1
+
+
+def test_a_second_plan_in_the_same_ledger_directory_is_refused(tmp_path):
+    open_plan_budget(_plan(), tmp_path)
+    with pytest.raises(ProviderPolicyError, match="R4-02"):
+        open_plan_budget(_plan(["AAPL", "ABBV"]), tmp_path)
+
+
+def test_tampered_plan_pin_is_refused(tmp_path):
+    plan = _plan()
+    open_plan_budget(plan, tmp_path)
+    pin = next(tmp_path.glob("pilot_*.plan.json"))
+    pin.write_text(pin.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(ProviderPolicyError):
+        open_plan_budget(plan, tmp_path)
+
+
+def test_stack_mismatches_fail_closed(tmp_path):
+    plan = _plan()
+    with pytest.raises(ProviderPolicyError, match="max_retries"):
+        verify_pilot_stack(plan, _stack(tmp_path / "a", plan, max_retries=3), tmp_path / "a" / "ledger")
+    stray = PersistentRequestBudget(tmp_path / "b" / "other.json", run_id="x", mode="create")
+    with pytest.raises(ProviderPolicyError, match="plan-bound"):
+        verify_pilot_stack(plan, _stack(tmp_path / "b", plan, budget=stray), tmp_path / "b" / "ledger")
+    with pytest.raises(ProviderPolicyError, match="page cap"):
+        verify_pilot_stack(plan, _stack(tmp_path / "c", plan, page_cap=500), tmp_path / "c" / "ledger")
+    with pytest.raises(ProviderPolicyError):
+        verify_pilot_stack(plan, object(), tmp_path / "d")
+
+
+def test_chunk_request_sets_the_chunk_page_cap_and_asof(tmp_path):
+    plan = _plan()
+    a = _stack(tmp_path, plan)
+    ch = plan.chunks[-1]
+    req = chunk_request(plan, ch.chunk_id, a)
+    assert a.max_pages_per_request == ch.page_cap and req.asof == ch.window.asof and req.require_asof
+    assert req.symbols == (ch.symbol,)
+    with pytest.raises(ProviderPolicyError):
+        chunk_request(plan, "nope", a)
+
+
+def test_budget_cap_cannot_exceed_150():
+    with pytest.raises(RequestBudgetError):
+        PersistentRequestBudget("unused.json", run_id="x", max_requests=151, mode="create")

@@ -90,6 +90,7 @@ class AccountLimitConfig:
     max_backoff_s: float = 60.0
     clock_tolerance_s: float = 5.0
     lock_timeout_s: float = 10.0
+    max_server_block_s: float = 3600.0      # a Reset / Retry-After further ahead is treated as malformed (R4)
     plan_source: str = ALPACA_PLAN_SOURCE
     owner_ref: str = "owner decision 2026-12-09: E: drive, 100 RPM"
 
@@ -108,7 +109,7 @@ class AccountLimitConfig:
             raise AccountRateLimitConfigError("remaining_reserve must be an int >= 0")
         if self.window_s != 60.0:
             raise AccountRateLimitConfigError("window_s is fixed at 60 s (ceilings are per minute)")
-        for name in ("max_wait_s", "trip_cooldown_s", "max_backoff_s", "lock_timeout_s"):
+        for name in ("max_wait_s", "trip_cooldown_s", "max_backoff_s", "lock_timeout_s", "max_server_block_s"):
             if not (getattr(self, name) > 0):
                 raise AccountRateLimitConfigError(f"{name} must be > 0")
         if not (0 <= self.clock_tolerance_s <= 60):
@@ -193,6 +194,15 @@ class AlpacaAccountRateGate:
         sl = st.get("server_limit")
         if sl is not None and (isinstance(sl, bool) or not isinstance(sl, int) or sl <= 0):
             raise AccountRateLimitStateError(f"state file {self.state_path.name}: server_limit malformed")
+        for k in ("consecutive_429", "total_granted", "total_429", "malformed_headers"):
+            v = st.get(k, 0)
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise AccountRateLimitStateError(f"state file {self.state_path.name}: {k} malformed")
+        lg = st.get("last_grant")
+        if lg is not None and (isinstance(lg, bool) or not isinstance(lg, (int, float))):
+            raise AccountRateLimitStateError(f"state file {self.state_path.name}: last_grant malformed")
+        if not isinstance(st.get("events", []), list):
+            raise AccountRateLimitStateError(f"state file {self.state_path.name}: events malformed")
         return st
 
     def _save(self, st: Dict[str, Any]) -> None:
@@ -289,12 +299,19 @@ class AlpacaAccountRateGate:
                                 reset_at = None
                         except ValueError:
                             st["malformed_headers"] = int(st.get("malformed_headers", 0)) + 1
+                    if reset_at is not None and reset_at > now + self.config.max_server_block_s:
+                        # e.g. a millisecond epoch: honouring it would lock every entry point for years (R4)
+                        st["malformed_headers"] = int(st.get("malformed_headers", 0)) + 1
+                        reset_at = None
                     if reset_at is None or reset_at <= now:
                         reset_at = now + self.config.window_s      # no usable reset: one full window
                     block_until = max(block_until, reset_at)
                     ev["blocked_by"] = "remaining"
                 ra_raw = low.get("retry-after")
                 ra = _parse_retry_after(ra_raw, now) if ra_raw is not None else None
+                if ra is not None and ra > self.config.max_server_block_s:
+                    ra = None
+                    block_until = max(block_until, now + self.config.window_s)
                 if ra_raw is not None and ra is None:
                     st["malformed_headers"] = int(st.get("malformed_headers", 0)) + 1
                 if ra is not None and ra > 0:
@@ -327,6 +344,21 @@ class AlpacaAccountRateGate:
             st["tripped_until"], st["consecutive_429"] = 0.0, 0
             st.setdefault("events", []).append({"t": round(float(self._wall()), 3), "reset_by": operator_ref.strip()})
             st["trip_reason"] = None
+            self._save(st)
+
+    def operator_reset(self, operator_ref: str) -> None:
+        """Recovery after a fail-closed state (clock regression, wrong block): clears grants, blocks, breaker and the
+        clock baseline, then blocks the account for one full window so no burst can exceed the ceiling. Requires an
+        operator reference; recorded in the state's event log. An unreadable state file is not repaired here: the
+        operator removes it after review."""
+        if not isinstance(operator_ref, str) or not operator_ref.strip():
+            raise AccountRateLimitConfigError("an operator reference is required for operator_reset")
+        with self._lock():
+            st = self._load()
+            now = float(self._wall())
+            st.update(grants=[], blocked_until=now + self.config.window_s, tripped_until=0.0, trip_reason=None,
+                      consecutive_429=0, last_grant=None)
+            st.setdefault("events", []).append({"t": round(now, 3), "operator_reset_by": operator_ref.strip()})
             self._save(st)
 
     def snapshot(self) -> Dict[str, Any]:

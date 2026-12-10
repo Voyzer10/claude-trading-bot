@@ -247,7 +247,7 @@ def test_adapter_requires_asof_on_the_network_path_by_default(tmp_path):
     from ml_data.providers.alpaca_adapter import AlpacaBarsAdapter
     lim, c = _limiter(tmp_path)
     net_client = AlpacaDataClient(credential=TEST_CRED, transport=None, sleeper=c.sleep, rate_limiter=lim)
-    a = AlpacaBarsAdapter(AlpacaHistoricalStocks(client=net_client, calendar=CAL))
+    a = AlpacaBarsAdapter(AlpacaHistoricalStocks(client=net_client, calendar=CAL), max_pages_per_request=3)
     assert a.require_asof is True
     with pytest.raises(RequestValidationError):
         a.fetch_bars(_req())
