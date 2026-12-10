@@ -19,10 +19,12 @@ The Alpaca budget below comes from Alpaca's public plan documentation (Basic: 20
 """
 from __future__ import annotations
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from ..us.config import AlpacaRateLimiter
-from .contracts import ProviderPolicyError
+from .account_rate_limit import AccountRateLimitError, AlpacaAccountRateGate
+from .contracts import ProviderPolicyError, RateLimitedError
+from .request_budget import PersistentRequestBudget
 from .rate_limit import LimitSource, RateLimitBudget, SharedRateLimiter
 
 ALPACA_BASIC_DOCS = "https://docs.alpaca.markets/docs/about-market-data-api"
@@ -42,7 +44,12 @@ def alpaca_basic_budget(*, account_scope: str = "default", jitter_max_s: float =
 class SharedAlpacaRateLimiter(AlpacaRateLimiter):
     """``AlpacaRateLimiter`` interface, shared-scope budget."""
 
-    def __init__(self, shared: SharedRateLimiter, *, wall_clock) -> None:
+    def __init__(self, shared: SharedRateLimiter, *, wall_clock, account_gate: Any = None,
+                 request_budget: Any = None) -> None:
+        if account_gate is not None and not isinstance(account_gate, AlpacaAccountRateGate):
+            raise ProviderPolicyError("account_gate must be an AlpacaAccountRateGate")
+        if request_budget is not None and not isinstance(request_budget, PersistentRequestBudget):
+            raise ProviderPolicyError("request_budget must be a PersistentRequestBudget")
         if not isinstance(shared, SharedRateLimiter):
             raise ProviderPolicyError("SharedAlpacaRateLimiter needs a SharedRateLimiter from a RateLimiterRegistry")
         if not shared.scope.startswith("alpaca:"):
@@ -50,10 +57,31 @@ class SharedAlpacaRateLimiter(AlpacaRateLimiter):
         super().__init__(requests_per_minute=shared.budget.requests_per_window, clock=shared.clock,
                          wall_clock=wall_clock, sleeper=shared.sleeper)
         self.shared = shared
+        self.account_gate = account_gate
+        self.request_budget = request_budget
         self.over_cap_waits: list = []
 
     def acquire(self) -> float:      # type: ignore[override]
-        return self.shared.acquire()
+        """Per HTTP attempt: the cross-process account gate first (a refusal sends nothing and costs no budget), then
+        the persistent budget (counted before the send, so a crash after the send still counts), then the in-process
+        shared scope. Any refusal raises before a request exists."""
+        waited = 0.0
+        if self.account_gate is not None:
+            try:
+                waited += self.account_gate.acquire(label=self.shared.scope)
+            except AccountRateLimitError as exc:
+                raise RateLimitedError(f"account gate refused: {exc}") from exc
+        if self.request_budget is not None:
+            self.request_budget.consume("alpaca_http_attempt", self.shared.scope)
+        return waited + self.shared.acquire()
+
+    def observe_status(self, status_code: int, headers: Optional[Dict[str, str]] = None) -> None:
+        """Feeds status-aware adaptation (429 backoff, breaker) to the account gate."""
+        if self.account_gate is not None:
+            try:
+                self.account_gate.observe_response(status_code, headers or {})
+            except AccountRateLimitError as exc:
+                raise RateLimitedError(f"account gate state error: {exc}") from exc
 
     def update_from_headers(self, headers: Dict[str, str]) -> None:
         super().update_from_headers(headers)

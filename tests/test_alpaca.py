@@ -16,6 +16,8 @@ from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+# Phase 2.4: alpaca._get draws from the cross-process account gate; keep its state in a throwaway directory
+os.environ["ALPACA_ACCOUNT_LIMITER_DIR"] = tempfile.mkdtemp(prefix="alpaca_gate_test_")
 
 FAILS = []
 
@@ -144,6 +146,43 @@ if __name__ == "__main__":
         src = open(os.path.join(ROOT, "alpaca.py"), encoding="utf-8").read()
         check("   the code holds no trading URL (orders, positions, account)",
               "/v2/orders" not in src and "https://paper-api" not in src and "https://api.alpaca" not in src)
+
+        # 6. Phase 2.4 (R1-01): every request passes the cross-process account gate; a refusal sends nothing
+        from ml_data.providers.account_rate_limit import AccountLimitConfig, AlpacaAccountRateGate
+        gdir = tempfile.mkdtemp(prefix="alpaca_gate_case_")
+        A._GATE = AlpacaAccountRateGate(AccountLimitConfig(owner_ceiling=1, max_wait_s=0.01), gdir)
+        n0 = len(fake.sent)
+        A.price("MSFT")
+        first = len(fake.sent) - n0
+        refused = False
+        try:
+            A._get("/v2/stocks/trades/latest", {"symbols": "MSFT", "feed": "iex"})
+        except A.AlpacaError as e:
+            refused = "account rate gate refused" in str(e)
+        check("6. the account gate grants one request at ceiling 1/min, then refuses without sending",
+              first == 1 and refused and len(fake.sent) == n0 + 1, (first, refused))
+
+        def http429(req, timeout=None):
+            import email.message
+            h = email.message.Message()
+            h["Retry-After"] = "30"
+            raise A.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", h, io.BytesIO(b"{}"))
+        A._GATE = AlpacaAccountRateGate(AccountLimitConfig(max_wait_s=0.01), tempfile.mkdtemp(prefix="alpaca_gate_429_"))
+        A.urllib.request.urlopen = http429
+        try:
+            A._get("/v2/stocks/trades/latest", {"symbols": "MSFT", "feed": "iex"})
+        except A.AlpacaError:
+            pass
+        snap = A._GATE.snapshot()
+        blocked = False
+        try:
+            A._get("/v2/stocks/trades/latest", {"symbols": "MSFT", "feed": "iex"})
+        except A.AlpacaError as e:
+            blocked = "account rate gate refused" in str(e)
+        check("   an HTTP 429 with Retry-After blocks the whole account (next request refused, not sent)",
+              snap["total_429"] == 1 and blocked, snap)
+        A._GATE = None
+        A.urllib.request.urlopen = fake
     finally:
         os.chdir(old)
         shutil.rmtree(tmp, ignore_errors=True)

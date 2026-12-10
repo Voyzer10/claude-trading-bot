@@ -194,6 +194,13 @@ class AlpacaDataClient:
             raise AlpacaSharedBudgetRequiredError(
                 "network request refused: AlpacaDataClient needs rate_limiter=SharedAlpacaRateLimiter from the run's "
                 "RateLimiterRegistry (no private or default limiter may reach the network)")
+        # Phase 2.4 (R1-01, R2-06): a real request must also pass the cross-process account gate and draw from a
+        # persistent hard request budget; a process-local limiter alone is not account-wide.
+        if getattr(self.rate_limiter, "account_gate", None) is None or \
+                getattr(self.rate_limiter, "request_budget", None) is None:
+            raise AlpacaSharedBudgetRequiredError(
+                "network request refused: SharedAlpacaRateLimiter needs an account_gate (AlpacaAccountRateGate) and a "
+                "request_budget (PersistentRequestBudget) before any socket is opened")
 
     def request(
         self,
@@ -233,6 +240,9 @@ class AlpacaDataClient:
                 continue
 
             self.rate_limiter.update_from_headers(resp.headers)
+            observe = getattr(self.rate_limiter, "observe_status", None)
+            if observe is not None:
+                observe(resp.status_code, resp.headers)
             req_id = resp.headers.get("X-Request-ID") or resp.headers.get("APCA-Request-ID") or ""
             msg = ""
             if isinstance(resp.body, dict):
