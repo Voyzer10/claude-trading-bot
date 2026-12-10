@@ -43,6 +43,7 @@ from .contracts import (
     StorageRights,
     Support,
     TransientProviderError,
+    normalize_asof_date,
 )
 from .policy import DEVELOPMENT_CUTOFF_UTC, authorize_bars_request, authorize_date_range, require_persistent_storage, storage_permitted
 from .symbols import normalize_symbol, to_provider_symbol
@@ -54,6 +55,6 @@ __all__ = [
     "LatencyMode", "LicenceError", "LicenceTerms", "ListingEvent", "ListingHistoryProvider", "MalformedResponseError", "PROVIDER_CONTRACT_VERSION", "PaginationIncompleteError",
     "PermanentProviderError", "ProviderBar", "ProviderDescriptor", "ProviderError", "ProviderPolicyError", "RateLimitedError",
     "RateLimitPolicy", "ReferenceDataProvider", "ReferenceDataset", "RequestValidationError", "SecurityMetadataProvider",
-    "SecurityRecord", "StorageRights", "Support", "TransientProviderError", "authorize_bars_request", "authorize_date_range", "normalize_symbol",
+    "SecurityRecord", "StorageRights", "Support", "TransientProviderError", "authorize_bars_request", "authorize_date_range", "normalize_asof_date", "normalize_symbol",
     "require_persistent_storage", "storage_permitted", "to_provider_symbol",
 ]

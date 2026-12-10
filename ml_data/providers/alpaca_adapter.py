@@ -48,7 +48,7 @@ from .symbols import normalize_symbol, to_provider_symbol
 
 UTC = timezone.utc
 ALPACA_PROVIDER_ID = "alpaca"
-ALPACA_ADAPTER_VERSION = "alpaca-adapter-1.0.0"
+ALPACA_ADAPTER_VERSION = "alpaca-adapter-1.1.0"
 ALPACA_DOCS = "https://docs.alpaca.markets/docs/about-market-data-api"
 _TF_TO_ALPACA = {"1m": "1Min", "5m": "5Min", "15m": "15Min", "1h": "1Hour"}
 _ADJ_TO_ALPACA = {"raw": "raw", "split": "split", "dividend": "dividend", "all": "all"}
@@ -62,7 +62,8 @@ IMPLEMENTED_ADJUSTMENTS = ("raw", "split", "dividend", "all")
 def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
                             feeds: Sequence[str] = IMPLEMENTED_FEEDS,
                             timeframes: Sequence[str] = IMPLEMENTED_TIMEFRAMES,
-                            entitlement_confirmation_ref: Optional[str] = None) -> ProviderDescriptor:
+                            entitlement_confirmation_ref: Optional[str] = None,
+                            asof_support: Support = Support.SUPPORTED) -> ProviderDescriptor:
     """Descriptor for Alpaca's free Basic plan.
 
     * feeds/timeframes are configurable but only as subsets of what the wrapped client implements;
@@ -89,7 +90,7 @@ def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
                 adjustments=IMPLEMENTED_ADJUSTMENTS, exchanges=("US_CONSOLIDATED",),
                 latency_mode=LatencyMode.HISTORICAL_ONLY,
                 pagination="next_page_token; max 10000 points/page; repeated token or page cap -> incomplete (fail closed)",
-                point_in_time=Support.UNKNOWN, delisted_coverage=Support.UNKNOWN,
+                point_in_time=Support.UNKNOWN, delisted_coverage=Support.UNKNOWN, asof_support=asof_support,
                 known_limitations=(
                     "Basic plan history 'Since 2016' (public docs, not account-verified)",
                     "latest 15 minutes restricted on Basic",
@@ -181,7 +182,8 @@ class AlpacaBarsAdapter:
         provider_syms = [to_provider_symbol(s, class_separator=".") for s in request.symbols]
         try:
             res = self._h.fetch_bars(provider_syms, timeframe=_TF_TO_ALPACA[request.timeframe], start=request.start_utc,
-                                     end=request.end_utc, feed=request.feed, adjustment=_ADJ_TO_ALPACA[request.adjustment])
+                                     end=request.end_utc, feed=request.feed, adjustment=_ADJ_TO_ALPACA[request.adjustment],
+                                     asof=request.asof)
         except AlpacaAdapterError as exc:
             raise _map_alpaca_error(exc) from exc
         if not res.pagination_complete:
@@ -189,25 +191,33 @@ class AlpacaBarsAdapter:
         step = CANONICAL_TIMEFRAMES[request.timeframe]
         out: Dict[str, Tuple[ProviderBar, ...]] = {}
         oor = res.out_of_range_dropped
+        expected_asof = request.asof.isoformat() if request.asof is not None else None
         for sym in request.symbols:
             rows: List[ProviderBar] = []
             for b in res.bars_by_symbol.get(to_provider_symbol(sym, class_separator="."), []):
                 if not (request.start_utc <= b.ts_utc < request.end_utc):
                     oor += 1
                     continue
+                if expected_asof is not None and b.asof is not None and b.asof != expected_asof:
+                    raise MalformedResponseError(f"bar asof mismatch for {sym}: expected {expected_asof}, got {b.asof!r}")
                 rows.append(ProviderBar(
                     symbol=sym, timeframe=request.timeframe, start_utc=b.ts_utc, end_utc=b.ts_utc + step,
                     open=b.open, high=b.high, low=b.low, close=b.close, volume=Decimal(int(b.volume)),
                     provider_id=ALPACA_PROVIDER_ID, feed=b.feed, adjustment=request.adjustment,
                     source_record_id=f"alpaca:{b.feed}:{b.adjustment}:{sym}:{b.ts_utc.isoformat()}",
-                    trade_count=b.trade_count, vwap=b.vwap))
+                    trade_count=b.trade_count, vwap=b.vwap, asof=request.asof))
             out[sym] = tuple(rows)
         unexpected = sorted(set(res.bars_by_symbol) - {to_provider_symbol(s, class_separator=".") for s in request.symbols})
-        notes = (f"unexpected symbols in response ignored: {unexpected}",) if unexpected else ()
+        notes_list: List[str] = []
+        if request.asof is not None:
+            notes_list.append(f"asof={request.asof.isoformat()}")
+        if unexpected:
+            notes_list.append(f"unexpected symbols in response ignored: {unexpected}")
         return BarsResult(provider_id=ALPACA_PROVIDER_ID, request=request, bars_by_symbol=out,
                           pages_fetched=res.pages_fetched, pagination_complete=True,
-                          duplicates_dropped=res.duplicates_dropped, out_of_range_dropped=oor, notes=notes,
-                          descriptor_sha256=self._d.sha256, adapter_version=self._d.adapter_version)
+                          duplicates_dropped=res.duplicates_dropped, out_of_range_dropped=oor, notes=tuple(notes_list),
+                          descriptor_sha256=self._d.sha256, adapter_version=self._d.adapter_version,
+                          asof=request.asof)
 
 
 class AlpacaSecurityMetadataAdapter:

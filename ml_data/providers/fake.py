@@ -28,6 +28,7 @@ from .contracts import (
     ProviderDescriptor,
     ProviderError,
     RateLimitPolicy,
+    RequestValidationError,
     SecurityRecord,
     StorageRights,
     Support,
@@ -44,10 +45,12 @@ def fake_descriptor(*, provider_id: str = "fake", coverage_start: Optional[date]
                     storage: StorageRights = StorageRights.NOT_CONFIRMED, is_paid: bool = False,
                     entitlement: EntitlementStatus = EntitlementStatus.CONFIRMED,
                     owner_confirmation_ref: Optional[str] = None,
-                    timeframes: Tuple[str, ...] = FAKE_TIMEFRAMES, feeds: Tuple[str, ...] = ("synthetic",)) -> ProviderDescriptor:
+                    timeframes: Tuple[str, ...] = FAKE_TIMEFRAMES, feeds: Tuple[str, ...] = ("synthetic",),
+                    asof_support: Support = Support.SUPPORTED) -> ProviderDescriptor:
     common = dict(coverage_start=coverage_start, entitlement=entitlement, source="synthetic",
                   latency_mode=LatencyMode.HISTORICAL_ONLY, pagination="synthetic page tokens",
                   point_in_time=Support.SUPPORTED, delisted_coverage=Support.SUPPORTED,
+                  asof_support=asof_support,
                   known_limitations=("synthetic data; no market meaning",))
     return ProviderDescriptor(
         provider_id=provider_id, adapter_version=FAKE_ADAPTER_VERSION, plan="TEST", is_paid=is_paid, network_required=False,
@@ -90,7 +93,8 @@ class FakeBarsProvider:
                  now_utc: datetime = datetime(2026, 12, 8, tzinfo=UTC), faults: Sequence[ProviderError] = (),
                  missing: Iterable[Tuple[str, datetime]] = (), no_trade: Iterable[Tuple[str, datetime]] = (),
                  incomplete: bool = False, page_size: Optional[int] = None, max_pages: int = 10_000,
-                 rate_limiter: Any = None) -> None:
+                 rate_limiter: Any = None,
+                 symbol_mappings: Sequence[Tuple[str, Optional[date], Optional[date], str]] = ()) -> None:
         self._d = descriptor or fake_descriptor()
         # Optional rate_limit.SharedRateLimiter: when set, every call and every page consumes the shared budget,
         # exactly as a network adapter must (synthetic requests count like real ones, including failed attempts).
@@ -101,8 +105,20 @@ class FakeBarsProvider:
         self._no_trade: Set[Tuple[str, datetime]] = set(no_trade)
         self._incomplete = incomplete
         self.page_size, self.max_pages = page_size, max_pages
+        self._symbol_mappings = tuple(symbol_mappings)
         self.calls = 0
         self.page_requests = 0
+
+    def _resolve_series_key(self, symbol: str, asof: Optional[date]) -> Optional[str]:
+        if not self._symbol_mappings:
+            return symbol
+        if asof is None:
+            raise RequestValidationError("explicit asof date is required when historical symbol_mappings are configured")
+        matches = [entity for sym, s, e, entity in self._symbol_mappings
+                   if sym == symbol and (s is None or s <= asof) and (e is None or asof < e)]
+        if len(matches) > 1:
+            raise RequestValidationError(f"ambiguous historical mapping for {symbol!r} at asof={asof.isoformat()}")
+        return matches[0] if matches else None
 
     @property
     def descriptor(self) -> ProviderDescriptor:
@@ -112,6 +128,9 @@ class FakeBarsProvider:
         step = CANONICAL_TIMEFRAMES[request.timeframe]
         rows: List[ProviderBar] = []
         for sym in request.symbols:
+            series_key = self._resolve_series_key(sym, request.asof)
+            if series_key is None:
+                continue
             prev_close: Optional[Decimal] = None
             d = request.start_utc.date() - timedelta(days=1)
             while d <= request.end_utc.date():
@@ -122,12 +141,14 @@ class FakeBarsProvider:
                         o = h = lo = c = prev_close
                         vol = Decimal(0)
                     else:
-                        o, c = _px(self.seed, sym, t), _px(self.seed, sym, t + step)
+                        o, c = _px(self.seed, series_key, t), _px(self.seed, series_key, t + step)
                         h, lo, vol = max(o, c) + Decimal("0.05"), min(o, c) - Decimal("0.05"), Decimal(1000)
+                    rec_sym = f"{sym}:{series_key}" if series_key != sym else sym
                     rows.append(ProviderBar(symbol=sym, timeframe=request.timeframe, start_utc=t, end_utc=t + step,
                                             open=o, high=h, low=lo, close=c, volume=vol, provider_id=self._d.provider_id,
                                             feed=request.feed, adjustment=request.adjustment,
-                                            source_record_id=f"fake:{sym}:{request.timeframe}:{t.isoformat()}"))
+                                            source_record_id=f"fake:{rec_sym}:{request.timeframe}:{t.isoformat()}",
+                                            asof=request.asof))
                     prev_close = c
                 d += timedelta(days=1)
         return rows
@@ -161,10 +182,11 @@ class FakeBarsProvider:
         by_sym: Dict[str, List[ProviderBar]] = {s: [] for s in request.symbols}
         for b in rows:
             by_sym[b.symbol].append(b)
+        notes = (f"asof={request.asof.isoformat()}",) if request.asof is not None else ()
         return BarsResult(provider_id=self._d.provider_id, request=request,
                           bars_by_symbol={s: tuple(v) for s, v in by_sym.items()}, pages_fetched=pages_fetched,
                           pagination_complete=not self._incomplete, descriptor_sha256=self._d.sha256,
-                          adapter_version=self._d.adapter_version)
+                          adapter_version=self._d.adapter_version, notes=notes, asof=request.asof)
 
 
 class FakeSecurityMetadataProvider:

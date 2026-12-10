@@ -1,8 +1,9 @@
 """Offline tests for the Alpaca adapter: in-memory transports and a fake credential only (no network, no secrets)."""
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,9 +21,11 @@ from ml_data.providers import (
     PaginationIncompleteError,
     ProviderPolicyError,
     RateLimitedError,
+    RequestValidationError,
     SecurityMetadataProvider,
     StorageRights,
     Support,
+    normalize_asof_date,
 )
 from ml_data.providers.alpaca_adapter import (
     ALPACA_ADAPTER_VERSION,
@@ -219,3 +222,142 @@ def test_every_alpaca_page_draws_from_the_shared_budget():
     a.fetch_bars(_req())
     assert lim.shared.granted == 2          # two pages -> two grants from the shared scope
     assert a.rate_limiter is lim.shared
+
+
+class AsofMappingTransport:
+    """Offline Alpaca mock resolving symbol+asof independently of wall-clock today()."""
+
+    def __init__(self, *, tampered_asof: str | None = None) -> None:
+        self.calls = []
+        self.tampered_asof = tampered_asof
+
+    def __call__(self, method, url, headers, params, timeout_s):
+        p = dict(params or {})
+        self.calls.append((method, url, p))
+        syms = [s.strip() for s in str(p.get("symbols") or "").split(",") if s.strip()]
+        asof_str = p.get("asof")
+        bars_map = {}
+        for s in syms:
+            if s == "FB" and asof_str == "2019-12-31":
+                bars_map[s] = [
+                    {"t": "2019-12-31T14:30:00Z", "o": 204.0, "h": 205.0, "l": 203.5, "c": 204.5, "v": 500, "n": 5, "vw": 204.2}
+                ]
+            elif s == "META" and asof_str == "2023-06-15":
+                bars_map[s] = [
+                    {"t": "2019-12-31T14:30:00Z", "o": 204.0, "h": 205.0, "l": 203.5, "c": 204.5, "v": 500, "n": 5, "vw": 204.2}
+                ]
+            elif s == "DOW" and asof_str == "2016-06-01":
+                bars_map[s] = [
+                    {"t": "2016-06-01T14:30:00Z", "o": 51.0, "h": 51.5, "l": 50.8, "c": 51.2, "v": 300, "n": 3, "vw": 51.1}
+                ]
+            elif s == "DOW" and asof_str == "2020-06-01":
+                bars_map[s] = [
+                    {"t": "2020-06-01T14:30:00Z", "o": 38.0, "h": 38.5, "l": 37.8, "c": 38.2, "v": 400, "n": 4, "vw": 38.1}
+                ]
+            else:
+                bars_map[s] = []
+        return AlpacaHTTPResponse(200, {"bars": bars_map, "next_page_token": None}, HDR)
+
+
+def test_asof_forwarded_unchanged_and_retained_in_provenance():
+    tr = AsofMappingTransport()
+    a = AlpacaBarsAdapter(_hist(tr), now_fn=lambda: NOW)
+    r_old = _req(symbols=("FB",), start_utc=datetime(2019, 12, 31, 14, 30, tzinfo=UTC),
+                 end_utc=datetime(2019, 12, 31, 15, 0, tzinfo=UTC), feed="sip",
+                 asof=date(2019, 12, 31), require_asof=True)
+    res_old = a.fetch_bars(r_old)
+    assert tr.calls[0][2]["asof"] == "2019-12-31"
+    assert res_old.asof == date(2019, 12, 31) and "asof=2019-12-31" in res_old.notes
+    bar_old = res_old.bars_by_symbol["FB"][0]
+    assert bar_old.asof == date(2019, 12, 31) and bar_old.start_utc == datetime(2019, 12, 31, 14, 30, tzinfo=UTC)
+    assert bar_old.asof != bar_old.start_utc  # mapping date kept distinct from bar timestamp
+
+    r_new = _req(symbols=("META",), start_utc=datetime(2019, 12, 31, 14, 30, tzinfo=UTC),
+                 end_utc=datetime(2019, 12, 31, 15, 0, tzinfo=UTC), feed="sip",
+                 asof=date(2023, 6, 15), require_asof=True)
+    res_new = a.fetch_bars(r_new)
+    assert tr.calls[1][2]["asof"] == "2023-06-15"
+    bar_new = res_new.bars_by_symbol["META"][0]
+    assert bar_new.open == bar_old.open and bar_new.close == bar_old.close and bar_new.asof == date(2023, 6, 15)
+
+
+def test_asof_missing_or_invalid_fails_closed_and_never_uses_today():
+    with pytest.raises(RequestValidationError):
+        _req(require_asof=True, asof=None)
+    for bad in (datetime(2024, 3, 5, tzinfo=UTC), "2024-03-05", True, 20240305, date(1850, 1, 1)):
+        with pytest.raises(RequestValidationError):
+            _req(asof=bad)  # type: ignore[arg-type]
+
+    tr = AsofMappingTransport()
+    a = AlpacaBarsAdapter(_hist(tr), now_fn=lambda: datetime(2024, 3, 6, 12, 0, tzinfo=UTC))
+    with pytest.raises(RequestValidationError):
+        a.fetch_bars(_req(asof=date(2024, 3, 7)))  # future relative to now_fn
+    # Ordinary non-historical request stays compatible without injecting wall-clock asof
+    a.fetch_bars(_req(asof=None, require_asof=False))
+    assert "asof" not in tr.calls[0][2]
+
+
+def test_asof_timezone_date_normalization():
+    ny = ZoneInfo("America/New_York")
+    # 2020-01-01T01:30Z is 2019-12-31 20:30 in New York -> date(2019, 12, 31)
+    d_ny = normalize_asof_date(datetime(2020, 1, 1, 1, 30, tzinfo=UTC), tz=ny)
+    assert d_ny == date(2019, 12, 31)
+    assert normalize_asof_date(date(2018, 10, 31)) == date(2018, 10, 31)
+    for bad in (datetime(2020, 1, 1, 1, 30), True, "2020-01-01", 123):
+        with pytest.raises(RequestValidationError):
+            normalize_asof_date(bad)
+
+
+def test_asof_fingerprint_separation_and_fake_symbol_lifecycle():
+    from ml_data.providers.fake import FakeBarsProvider, fake_descriptor
+    from ml_data.providers.resumable import request_fingerprint
+
+    d = alpaca_basic_descriptor()
+    base = _req(symbols=("DOW",), start_utc=datetime(2016, 6, 1, 14, 30, tzinfo=UTC),
+                end_utc=datetime(2016, 6, 1, 15, 0, tzinfo=UTC), feed="sip", asof=date(2016, 6, 1))
+    diff_asof = _req(symbols=("DOW",), start_utc=datetime(2016, 6, 1, 14, 30, tzinfo=UTC),
+                     end_utc=datetime(2016, 6, 1, 15, 0, tzinfo=UTC), feed="sip", asof=date(2020, 6, 1))
+    assert request_fingerprint(d.provider_id, d.adapter_version, base) != request_fingerprint(
+        d.provider_id, d.adapter_version, diff_asof)
+    assert "asof" in base.to_dict() and base.to_dict()["asof"] == "2016-06-01"
+
+    # Synthetic same-security symbol change (FB -> META) and recycled ticker (DOW old vs new)
+    mappings = (
+        ("FB", date(2012, 5, 18), date(2022, 6, 9), "ENTITY_META"),
+        ("META", date(2022, 6, 9), None, "ENTITY_META"),
+        ("DOW", date(2016, 1, 1), date(2017, 9, 1), "ENTITY_DOW_CHEM_OLD"),
+        ("DOW", date(2019, 4, 2), None, "ENTITY_DOW_INC_NEW"),
+    )
+    fp = FakeBarsProvider(symbol_mappings=mappings, now_utc=NOW)
+    r_fb = fp.fetch_bars(_req(symbols=("FB",), feed="synthetic", start_utc=datetime(2018, 3, 5, 14, 30, tzinfo=UTC),
+                              end_utc=datetime(2018, 3, 5, 15, 0, tzinfo=UTC), asof=date(2019, 12, 31), require_asof=True))
+    r_meta = fp.fetch_bars(_req(symbols=("META",), feed="synthetic", start_utc=datetime(2018, 3, 5, 14, 30, tzinfo=UTC),
+                                end_utc=datetime(2018, 3, 5, 15, 0, tzinfo=UTC), asof=date(2023, 6, 15), require_asof=True))
+    assert r_fb.bars_by_symbol["FB"][0].open == r_meta.bars_by_symbol["META"][0].open
+    # Asking for FB after its rename does NOT leak ENTITY_META through present-day mapping
+    r_fb_late = fp.fetch_bars(_req(symbols=("FB",), feed="synthetic", start_utc=datetime(2018, 3, 5, 14, 30, tzinfo=UTC),
+                                   end_utc=datetime(2018, 3, 5, 15, 0, tzinfo=UTC), asof=date(2023, 6, 15), require_asof=True))
+    assert r_fb_late.bars_by_symbol["FB"] == ()
+    # Reused ticker DOW at 2016 vs 2020 yields two distinct entity price series
+    d_old = fp.fetch_bars(_req(symbols=("DOW",), feed="synthetic", start_utc=datetime(2016, 6, 1, 14, 30, tzinfo=UTC),
+                               end_utc=datetime(2016, 6, 1, 15, 0, tzinfo=UTC), asof=date(2016, 6, 1), require_asof=True))
+    d_new = fp.fetch_bars(_req(symbols=("DOW",), feed="synthetic", start_utc=datetime(2016, 6, 1, 14, 30, tzinfo=UTC),
+                               end_utc=datetime(2016, 6, 1, 15, 0, tzinfo=UTC), asof=date(2020, 6, 1), require_asof=True))
+    assert d_old.bars_by_symbol["DOW"][0].open != d_new.bars_by_symbol["DOW"][0].open
+    # Unsupported asof_support fails closed before any call in ResumableBarsFetcher and on direct fetch_bars
+    from ml_data.providers.resumable import InMemoryCheckpointBackend, ResumableBarsFetcher
+
+    no_asof_prov = FakeBarsProvider(descriptor=fake_descriptor(asof_support=Support.NOT_SUPPORTED), now_utc=NOW)
+    fetcher = ResumableBarsFetcher(no_asof_prov, InMemoryCheckpointBackend(), now_fn=lambda: NOW, sleeper=lambda s: None)
+    with pytest.raises(CapabilityUnavailableError):
+        fetcher.run(_req(feed="synthetic", asof=date(2019, 12, 31)), chunk=timedelta(days=1), sink=lambda r: None)
+    assert no_asof_prov.calls == 0 and no_asof_prov.page_requests == 0
+    with pytest.raises(CapabilityUnavailableError):
+        no_asof_prov.fetch_bars(_req(feed="synthetic", asof=date(2019, 12, 31)))
+    assert no_asof_prov.page_requests == 0
+
+    no_asof_alpaca = AlpacaBarsAdapter(_hist(AsofMappingTransport()),
+                                       descriptor=alpaca_basic_descriptor(asof_support=Support.UNKNOWN), now_fn=lambda: NOW)
+    assert no_asof_alpaca.descriptor.capability(DataKind.BARS).asof_support is Support.UNKNOWN
+    with pytest.raises(CapabilityUnavailableError):
+        no_asof_alpaca.fetch_bars(_req(asof=date(2019, 12, 31)))

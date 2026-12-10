@@ -12,12 +12,14 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Dict, Mapping, Optional, Protocol, Tuple, runtime_checkable
+from zoneinfo import ZoneInfo
 
 UTC = timezone.utc
+NY_TZ = ZoneInfo("America/New_York")
 PROVIDER_CONTRACT_VERSION = "provider-contract-1.1.0"
 
 # Canonical provider-independent timeframes (adapters map these to their own spellings).
@@ -134,6 +136,29 @@ def require_utc(dt: Any, name: str) -> datetime:
     return dt.astimezone(UTC)
 
 
+def normalize_asof_date(value: Any, *, tz: tzinfo = NY_TZ) -> date:
+    """Normalize an explicit date or timezone-aware datetime into a calendar date without wall-clock fallback."""
+    if isinstance(value, bool):
+        raise RequestValidationError("asof cannot be a bool")
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise RequestValidationError("asof datetime must be timezone-aware for deterministic date normalization")
+        return value.astimezone(tz).date()
+    if isinstance(value, date):
+        return value
+    raise RequestValidationError(f"asof must be a date or timezone-aware datetime (got {type(value).__name__})")
+
+
+def _validate_asof_date(value: Any) -> Optional[date]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or isinstance(value, datetime) or not isinstance(value, date):
+        raise RequestValidationError("asof must be an explicit datetime.date (never datetime or wall-clock default)")
+    if value < date(1900, 1, 1):
+        raise RequestValidationError(f"asof date out of range: {value.isoformat()}")
+    return value
+
+
 def require_decimal(v: Any, name: str, *, allow_none: bool = False, non_negative: bool = False) -> Optional[Decimal]:
     if v is None and allow_none:
         return None
@@ -211,11 +236,14 @@ class CapabilityDeclaration:
     pagination: str = "UNKNOWN"
     point_in_time: Support = Support.UNKNOWN
     delisted_coverage: Support = Support.UNKNOWN
+    asof_support: Support = Support.UNKNOWN
     known_limitations: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, DataKind) or not isinstance(self.entitlement, EntitlementStatus):
             raise ProviderPolicyError("capability kind/entitlement must be enum members")
+        if not isinstance(self.asof_support, Support):
+            raise ProviderPolicyError("asof_support must be a Support enum member")
         for n in ("coverage_start", "coverage_end"):
             v = getattr(self, n)
             if v is not None and (not isinstance(v, date) or isinstance(v, datetime)):
@@ -249,6 +277,7 @@ class CapabilityDeclaration:
                 "adjustments": list(self.adjustments), "exchanges": list(self.exchanges),
                 "latency_mode": self.latency_mode.value, "pagination": self.pagination,
                 "point_in_time": self.point_in_time.value, "delisted_coverage": self.delisted_coverage.value,
+                "asof_support": self.asof_support.value,
                 "known_limitations": list(self.known_limitations), "notes": self.notes}
 
 
@@ -313,6 +342,8 @@ class BarsRequest:
     end_utc: datetime
     feed: str
     adjustment: str = "raw"
+    asof: Optional[date] = None
+    require_asof: bool = False
 
     def __post_init__(self) -> None:
         from .symbols import normalize_symbol
@@ -329,6 +360,12 @@ class BarsRequest:
             raise RequestValidationError(f"unknown adjustment {self.adjustment!r}")
         if not isinstance(self.feed, str) or not self.feed.strip():
             raise RequestValidationError("feed is required (no implicit default feed)")
+        if not isinstance(self.require_asof, bool):
+            raise RequestValidationError("require_asof must be a bool")
+        asof_val = _validate_asof_date(self.asof)
+        if self.require_asof and asof_val is None:
+            raise RequestValidationError("asof date is required when require_asof=True (no wall-clock fallback)")
+        object.__setattr__(self, "asof", asof_val)
         s, e = require_utc(self.start_utc, "start_utc"), require_utc(self.end_utc, "end_utc")
         if e <= s:
             raise RequestValidationError("end_utc must be after start_utc")
@@ -336,8 +373,19 @@ class BarsRequest:
         object.__setattr__(self, "end_utc", e)
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"symbols": list(self.symbols), "timeframe": self.timeframe, "start_utc": self.start_utc.isoformat(),
-                "end_utc": self.end_utc.isoformat(), "feed": self.feed, "adjustment": self.adjustment}
+        d: Dict[str, Any] = {
+            "symbols": list(self.symbols),
+            "timeframe": self.timeframe,
+            "start_utc": self.start_utc.isoformat(),
+            "end_utc": self.end_utc.isoformat(),
+            "feed": self.feed,
+            "adjustment": self.adjustment,
+        }
+        if self.asof is not None:
+            d["asof"] = self.asof.isoformat()
+        if self.require_asof:
+            d["require_asof"] = True
+        return d
 
 
 @dataclass(frozen=True)
@@ -357,11 +405,13 @@ class ProviderBar:
     source_record_id: str
     trade_count: Optional[int] = None
     vwap: Optional[Decimal] = None
+    asof: Optional[date] = None
 
     def __post_init__(self) -> None:
         s, e = require_utc(self.start_utc, "start_utc"), require_utc(self.end_utc, "end_utc")
         object.__setattr__(self, "start_utc", s)
         object.__setattr__(self, "end_utc", e)
+        object.__setattr__(self, "asof", _validate_asof_date(self.asof))
         if self.timeframe not in CANONICAL_TIMEFRAMES or e - s != CANONICAL_TIMEFRAMES[self.timeframe]:
             raise MalformedResponseError(f"bar duration {e - s} does not match timeframe {self.timeframe!r}")
         o, h, l, c = (strict_decimal(getattr(self, k), k) for k in ("open", "high", "low", "close"))
@@ -388,6 +438,7 @@ class BarsResult:
     notes: Tuple[str, ...] = field(default_factory=tuple)
     descriptor_sha256: str = ""          # provenance: which declared capabilities/licence produced this result
     adapter_version: str = ""
+    asof: Optional[date] = None
 
     def content_sha256(self) -> str:
         rows = [[b.symbol, b.start_utc.isoformat(), str(b.open), str(b.high), str(b.low), str(b.close), str(b.volume)]

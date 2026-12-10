@@ -17,6 +17,7 @@ from .contracts import (
     ProviderPolicyError,
     RequestValidationError,
     StorageRights,
+    Support,
     require_utc,
 )
 
@@ -44,7 +45,15 @@ def authorize_bars_request(descriptor: ProviderDescriptor, request: BarsRequest,
         raise CapabilityUnavailableError(f"feed {request.feed!r} not declared (declared {cap.feeds})")
     if request.adjustment not in cap.adjustments:
         raise CapabilityUnavailableError(f"adjustment {request.adjustment!r} not declared (declared {cap.adjustments})")
-    _check_range(descriptor, cap, request.start_utc, request.end_utc, now_utc)
+    if (request.asof is not None or request.require_asof) and cap.asof_support is not Support.SUPPORTED:
+        raise CapabilityUnavailableError(
+            f"{descriptor.provider_id} BARS does not support historical asof symbol mapping "
+            f"(asof_support={cap.asof_support.value})")
+    now = require_utc(now_utc, "now_utc")
+    if request.asof is not None and request.asof > now.date():
+        raise RequestValidationError(
+            f"asof {request.asof.isoformat()} cannot be in the future relative to {now.date().isoformat()}")
+    _check_range(descriptor, cap, request.start_utc, request.end_utc, now)
     return cap
 
 
