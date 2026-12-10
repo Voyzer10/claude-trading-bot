@@ -599,8 +599,17 @@ class HistoricalUniverse:
                         f"{anchors[key]} and {s.security_id}")
                 anchors[key] = s.security_id
         changes: Dict[str, List[Tuple[datetime, SecurityClass]]] = {}
+        same_instant: Dict[Tuple[str, datetime], Tuple[SecurityClass, str]] = {}
         for e in events:
             if e.event_type is ListingEventType.CLASS_CHANGE:
+                prior = same_instant.get((e.security_id, e.effective_utc))
+                if prior is not None and prior[0] is not e.security_class:
+                    # Phase 2.4 (R5-01): two CLASS_CHANGEs for one security at one instant that disagree have no
+                    # defined order; refuse instead of letting input order decide the class in force
+                    raise RequestValidationError(
+                        f"events {prior[1]} and {e.event_id}: contradictory CLASS_CHANGEs for {e.security_id} at "
+                        f"{e.effective_utc.isoformat()} ({prior[0].value} vs {e.security_class.value})")
+                same_instant.setdefault((e.security_id, e.effective_utc), (e.security_class, e.event_id))
                 changes.setdefault(e.security_id, []).append((e.effective_utc, e.security_class))
 
         def class_in_force(sid: str, at: datetime, strictly_before: bool = False) -> SecurityClass:
@@ -615,6 +624,10 @@ class HistoricalUniverse:
             if e.security_id not in by_id:
                 raise RequestValidationError(f"event {e.event_id} references unknown security {e.security_id}")
             require_historical_source(e.source_id, allow_test=self.allow_test_sources)
+            # Phase 2.4 (R5-04): holdout first, so a sealed-partition event is reported as holdout access before
+            # any class check reads it
+            if e.effective_utc >= DEVELOPMENT_CUTOFF_UTC or e.published_utc >= DEVELOPMENT_CUTOFF_UTC:
+                raise HoldoutAccessError(f"event {e.event_id} is dated inside the sealed 2026+ partition")
             if e.event_type is ListingEventType.CLASS_CHANGE:
                 if e.security_class is class_in_force(e.security_id, e.effective_utc, strictly_before=True):
                     raise RequestValidationError(
@@ -626,8 +639,6 @@ class HistoricalUniverse:
                     raise RequestValidationError(
                         f"event {e.event_id} class {e.security_class.value} contradicts the class in force at its "
                         f"effective time ({in_force.value})")
-            if e.effective_utc >= DEVELOPMENT_CUTOFF_UTC or e.published_utc >= DEVELOPMENT_CUTOFF_UTC:
-                raise HoldoutAccessError(f"event {e.event_id} is dated inside the sealed 2026+ partition")
         for c in coverage:
             require_coverage_source(c, allow_test=self.allow_test_sources)
             if c.start > c.end:
@@ -764,7 +775,9 @@ class HistoricalUniverse:
         cov = sorted([c.source_id, list(c.exchanges), c.start.isoformat(), c.end.isoformat(), c.status.value,
                       c.evidence, list(c.limitations)] for c in self.coverage)
         return canonical_sha256({"securities": secs, "events": evs, "coverage": cov,
-                                 "test_sources_allowed": self.allow_test_sources})
+                                 "test_sources_allowed": self.allow_test_sources,
+                                 # Phase 2.4 (R5-03): the registry decides which coverage counts as verified
+                                 "source_registry_sha256": self.book.source_registry_sha256})
 
     # -- snapshots
     def snapshot(self, as_of_utc: datetime) -> Dict[str, Any]:
