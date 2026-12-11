@@ -51,7 +51,7 @@ class IngestionWriter:
 
     def commit(self, chunk_id: str, result: BarsResult) -> Ack:
         req = result.request
-        if self.descriptor.provider_id == "alpaca":
+        if self.descriptor.provider_id.strip().lower() == "alpaca":
             authorize_bars_request(
                 self.descriptor,
                 req,

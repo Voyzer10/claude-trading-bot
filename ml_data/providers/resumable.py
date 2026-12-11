@@ -98,6 +98,7 @@ class ResumableBarsFetcher:
             now_utc=self.now_fn(),
             require_storage_rights=(durable_sink is not None),
             storage_root=store_root,
+            storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope") if durable_sink is not None else (),
         )  # whole range first: fail before any chunk
         ev = on_event or (lambda name, fp: None)
         out: List[ChunkReport] = []

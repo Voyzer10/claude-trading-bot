@@ -29,6 +29,10 @@ DEVELOPMENT_CUTOFF_UTC = datetime(2026, 1, 1, tzinfo=UTC)
 _USABLE_ENTITLEMENTS = frozenset({EntitlementStatus.CONFIRMED, EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS})
 
 
+def _is_alpaca_provider(descriptor: ProviderDescriptor) -> bool:
+    return descriptor.provider_id.strip().lower() == "alpaca"
+
+
 def require_free_provider(descriptor: ProviderDescriptor) -> None:
     if descriptor.is_paid:
         raise ProviderPolicyError(f"{descriptor.provider_id}: paid providers are not allowed under the free-first policy")
@@ -73,7 +77,7 @@ def authorize_bars_request(
             f"asof {request.asof.isoformat()} cannot be in the future relative to {now.date().isoformat()}")
     _check_range(descriptor, cap, request.start_utc, request.end_utc, now)
     if require_storage_rights or (
-        descriptor.provider_id == "alpaca" and descriptor.licence.authorization_record_path is not None
+        _is_alpaca_provider(descriptor) and descriptor.licence.authorization_record_path is not None
     ):
         require_persistent_storage(
             descriptor,
@@ -138,7 +142,7 @@ def require_persistent_storage(
     """
     lic = descriptor.licence
     now = require_utc(now_utc, "now_utc") if now_utc is not None else datetime.now(UTC)
-    if descriptor.provider_id == "alpaca":
+    if _is_alpaca_provider(descriptor):
         if lic.storage_rights is not StorageRights.APPROVED:
             raise LicenceError(
                 f"{descriptor.provider_id}: persistent storage for {purpose!r} refused "
@@ -155,7 +159,7 @@ def require_persistent_storage(
             lic.authorization_record_path,  # type: ignore[arg-type]
             now_utc=now,
             expected_authorization_id=lic.owner_confirmation_ref,
-            expected_provider=descriptor.provider_id,
+            expected_provider="alpaca",
             base_dir=evidence_base_dir or lic.evidence_base_dir,
             requested_feeds=(request.feed,) if request is not None else (),
             requested_intervals=(request.timeframe,) if request is not None else (),

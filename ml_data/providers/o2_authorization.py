@@ -696,6 +696,16 @@ def verify_o2_authorization(
         max_end = min(cutoff, _ny_midnight_utc(d_end + timedelta(days=1)))
         if request_start_utc is not None:
             rs = require_utc(request_start_utc, "request_start_utc")
+            if rs >= cutoff:
+                _fail(
+                    f"request start {rs.isoformat()} enters sealed 2026+ holdout partition",
+                    now_utc=now,
+                    record_path=str(json_path),
+                    authorization_id=auth_id,
+                    canonical_json_sha256=actual_jcanon,
+                    audit_sink=audit_sink,
+                    exc_cls=HoldoutAccessError,
+                )
             if rs < min_start:
                 _fail(
                     f"request start {rs.isoformat()} precedes O-2 authorized date_start {d_start.isoformat()}",
@@ -727,7 +737,28 @@ def verify_o2_authorization(
                     audit_sink=audit_sink,
                 )
 
-    # Criterion 14: destination / storage root check
+    # Criterion 14: destination / storage root validation (block unsafe allowed_roots & check containment)
+    for r in allowed_roots:
+        if r == "TEMP":
+            continue
+        try:
+            root_res = _resolve_contained_path(r, base_dir=None, label="allowed_storage_roots entry")
+        except LicenceError as exc:
+            _fail(str(exc), now_utc=now, record_path=str(json_path), authorization_id=auth_id, canonical_json_sha256=actual_jcanon, audit_sink=audit_sink)
+        in_git_repo = (
+            not _is_under_safe(root_res, Path(tempfile.gettempdir()))
+            and any((anc / ".git").exists() for anc in (root_res, *root_res.parents))
+        )
+        if in_git_repo or any(tok in str(root_res).lower() for tok in ("holdout", "sealed_2026")):
+            _fail(
+                f"O-2 allowed_storage_roots entry points inside a git repository or holdout location: {root_res}",
+                now_utc=now,
+                record_path=str(json_path),
+                authorization_id=auth_id,
+                canonical_json_sha256=actual_jcanon,
+                audit_sink=audit_sink,
+            )
+
     if requested_storage_root is not None:
         try:
             dest_res = _resolve_contained_path(requested_storage_root, base_dir=None, label="requested_storage_root")

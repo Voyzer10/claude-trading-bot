@@ -124,11 +124,12 @@ def verify_pilot_stack(
     if cap is None or cap > max(c.page_cap for c in plan.chunks):
         raise ProviderPolicyError(f"adapter page cap {cap} is not bounded by the plan")
     check_now = now_utc if now_utc is not None else getattr(adapter, "_now", lambda: datetime.now(timezone.utc))()
+    eff_storage_root = storage_root if storage_root is not None else getattr(adapter._h, "checkpoint_dir", None)
     o2 = require_persistent_storage(
         adapter.descriptor,
         purpose="bounded pilot storage",
         now_utc=check_now,
-        storage_root=storage_root,
+        storage_root=eff_storage_root,
         storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
         evidence_base_dir=evidence_base_dir,
     )
@@ -138,7 +139,7 @@ def verify_pilot_stack(
             c.bars_request(timeframe=plan.timeframe, feed=plan.feed, adjustment=plan.adjustment),
             now_utc=check_now,
             require_storage_rights=True,
-            storage_root=storage_root,
+            storage_root=eff_storage_root,
             storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
             evidence_base_dir=evidence_base_dir,
         )

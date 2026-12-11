@@ -211,6 +211,10 @@ class AlpacaBarsAdapter:
             raise ProviderPolicyError("an injected AlpacaHistoricalStocks instance is required (no implicit client/credentials)")
         self._d = descriptor or alpaca_basic_descriptor()
         require_free_provider(self._d)
+        if self._d.provider_id.strip().lower() != ALPACA_PROVIDER_ID:
+            raise ProviderPolicyError(
+                f"AlpacaBarsAdapter requires provider_id={ALPACA_PROVIDER_ID!r} (got {self._d.provider_id!r})"
+            )
         self._now = now_fn
         if self._d.licence.storage_rights in (StorageRights.REVOKED, StorageRights.EXPIRED, StorageRights.PROHIBITED):
             raise LicenceError(f"alpaca adapter refused: storage_rights={self._d.licence.storage_rights.value}")
@@ -313,6 +317,10 @@ class AlpacaSecurityMetadataAdapter:
             raise ProviderPolicyError("an injected AlpacaDataClient instance is required (no implicit client/credentials)")
         self._d = descriptor or alpaca_basic_descriptor()
         require_free_provider(self._d)
+        if self._d.provider_id.strip().lower() != ALPACA_PROVIDER_ID:
+            raise ProviderPolicyError(
+                f"AlpacaSecurityMetadataAdapter requires provider_id={ALPACA_PROVIDER_ID!r} (got {self._d.provider_id!r})"
+            )
         self.rate_limiter = _require_shared_alpaca_limiter(client)
         self._c, self._now = client, now_fn
 

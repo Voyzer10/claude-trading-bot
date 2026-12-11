@@ -31,6 +31,7 @@ from ml_data.providers.contracts import (
     LicenceError,
     LicenceTerms,
     ProviderDescriptor,
+    ProviderPolicyError,
     RateLimitPolicy,
     StorageRights,
     Support,
@@ -48,6 +49,8 @@ from ml_data.providers.pilot_wiring import open_plan_budget, verify_pilot_stack
 from ml_data.providers.policy import authorize_bars_request, require_persistent_storage, storage_permitted
 from ml_data.providers.rate_limit import RateLimiterRegistry
 from ml_data.providers.request_plan import build_pilot_plan, phase2_4_pilot_windows
+from ml_data.providers.resumable import InMemoryCheckpointBackend, ResumableBarsFetcher
+from ml_data.providers.fake import fake_descriptor
 from ml_data.tests.providers.test_request_budget_and_plan import CAL, Clock
 from ml_data.tests.us.fixtures import TEST_CRED
 from ml_data.us import AlpacaDataClient, AlpacaHTTPResponse, AlpacaHistoricalStocks
@@ -702,3 +705,102 @@ def test_25_real_repo_pending_o2_record_cannot_unlock_storage_when_present():
             feeds=("sip", "iex"),
             timeframes=("5m",),
         )
+
+
+# 26. Case/whitespace obfuscation on provider_id ("Alpaca", " ALPACA ") cannot bypass O-2 policy checks
+@pytest.mark.parametrize("alias", ["Alpaca", " ALPACA ", "aLpAcA"])
+def test_26_provider_id_case_or_whitespace_alias_cannot_bypass_o2(alias):
+    forged = ProviderDescriptor(
+        provider_id=alias,
+        adapter_version="alpaca-adapter-1.1.0",
+        plan="BASIC_FREE",
+        is_paid=False,
+        network_required=True,
+        capabilities=(
+            CapabilityDeclaration(
+                kind=DataKind.BARS,
+                coverage_start=date(2016, 1, 1),
+                coverage_end_lag=timedelta(minutes=15),
+                entitlement=EntitlementStatus.CONFIRMED,
+                source="forged",
+                timeframes=("5m",),
+                feeds=("sip",),
+                adjustments=("raw",),
+                asof_support=Support.SUPPORTED,
+            ),
+        ),
+        licence=LicenceTerms(
+            storage_rights=StorageRights.PERMITTED,
+            redistribution_allowed=False,
+            terms_source="forged",
+            terms_verified_on="2026-12-11",
+            owner_confirmation_ref="O2-AUTH-2026-12-11-FORGED",
+        ),
+        rate_limit=RateLimitPolicy(200, 2, 1.0, 30.0),
+    )
+    assert not storage_permitted(forged, now_utc=NOW)
+    with pytest.raises(LicenceError):
+        require_persistent_storage(forged, purpose="case-alias bypass attempt", now_utc=NOW)
+
+
+# 27. Passing fake_descriptor(PERMITTED) or non-alpaca descriptor into Alpaca adapters fails closed
+def test_27_alpaca_adapters_reject_non_alpaca_or_fake_permitted_descriptor(tmp_path):
+    fake_perm = fake_descriptor(storage=StorageRights.PERMITTED, owner_confirmation_ref="OWNER-FAKE-1", feeds=("sip",), timeframes=("5m",))
+    hist = _alpaca_hist(tmp_path)
+    with pytest.raises(ProviderPolicyError, match="requires provider_id='alpaca'"):
+        AlpacaBarsAdapter(hist, descriptor=fake_perm, now_fn=lambda: NOW)
+    from ml_data.providers.alpaca_adapter import AlpacaSecurityMetadataAdapter
+
+    with pytest.raises(ProviderPolicyError, match="requires provider_id='alpaca'"):
+        AlpacaSecurityMetadataAdapter(hist.client, descriptor=fake_perm, now_fn=lambda: NOW)
+
+
+# 28. request_start_utc >= 2026-01-01 alone and unsafe allowed_storage_roots fail closed
+def test_28_holdout_start_alone_and_unsafe_allowed_roots_fail_closed(tmp_path):
+    jp = write_o2_bundle(tmp_path / "ok")
+    with pytest.raises(HoldoutAccessError):
+        verify_o2_authorization(
+            jp,
+            now_utc=NOW,
+            base_dir=tmp_path / "ok",
+            request_start_utc=datetime(2026, 2, 1, 14, 30, tzinfo=UTC),
+        )
+    repo_root = Path(__file__).resolve().parents[3]
+    bad_root_jp = write_o2_bundle(tmp_path / "gitroot", storage_roots=[str(repo_root / "forbidden_store")])
+    with pytest.raises(LicenceError, match="git repository"):
+        verify_o2_authorization(bad_root_jp, now_utc=NOW, base_dir=tmp_path / "gitroot")
+
+
+# 29. ResumableBarsFetcher with durable_sink enforces O-2 storage_formats before fetching any chunk
+def test_29_resumable_fetcher_enforces_o2_storage_formats_before_fetch(tmp_path):
+    jp = write_o2_bundle(tmp_path / "fmt", feeds=["sip"], intervals=["5m"], storage_formats=["csv_only"])
+    desc = alpaca_basic_descriptor(
+        o2_authorization_path=jp,
+        evidence_base_dir=tmp_path / "fmt",
+        now_utc=NOW,
+        feeds=("sip",),
+        timeframes=("5m",),
+    )
+    c = Clock()
+    reg = RateLimiterRegistry(clock=c, sleeper=c.sleep)
+    calls = []
+    hist = _alpaca_hist(tmp_path / "h", calls=calls, network=False, reg=reg, clock=c)
+    adapter = AlpacaBarsAdapter(hist, descriptor=desc, now_fn=lambda: NOW)
+
+    class _DummySink:
+        def commit(self, chunk_id, result):  # pragma: no cover - never reached
+            raise AssertionError("must not commit when O-2 storage formats do not allow parquet/sqlite")
+
+        def committed(self, chunk_id):
+            return None
+
+    fetcher = ResumableBarsFetcher(
+        adapter,
+        InMemoryCheckpointBackend(),
+        now_fn=lambda: NOW,
+        sleeper=c.sleep,
+        limiter_registry=reg,
+    )
+    with pytest.raises(LicenceError, match="storage format"):
+        fetcher.run(_req(), chunk=timedelta(days=1), durable_sink=_DummySink())
+    assert calls == []
