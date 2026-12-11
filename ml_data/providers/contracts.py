@@ -47,8 +47,11 @@ class DataKind(str, Enum):
 class StorageRights(str, Enum):
     """Whether retrieved data may be written to persistent storage."""
 
-    PERMITTED = "PERMITTED"            # requires an owner confirmation reference
+    PERMITTED = "PERMITTED"            # non-Alpaca synthetic test fixtures only (Alpaca requires APPROVED + O-2 verification)
+    APPROVED = "APPROVED"              # verified archived O-2 owner authorization record
     NOT_CONFIRMED = "NOT_CONFIRMED"    # default: in-memory use only
+    REVOKED = "REVOKED"                # archived authorization explicitly revoked
+    EXPIRED = "EXPIRED"                # archived authorization past expires_utc
     PROHIBITED = "PROHIBITED"          # e.g. Tiingo Starter ToS s.1.6(a)
 
 
@@ -189,17 +192,29 @@ class LicenceTerms:
     terms_verified_on: Optional[str]
     owner_confirmation_ref: Optional[str] = None
     notes: str = ""
+    authorization_record_path: Optional[str] = None
+    authorization_manifest_sha256: Optional[str] = None
+    evidence_base_dir: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.storage_rights, StorageRights):
             raise ProviderPolicyError("storage_rights must be a StorageRights value")
-        if self.storage_rights is StorageRights.PERMITTED and not (self.owner_confirmation_ref or "").strip():
-            raise ProviderPolicyError("PERMITTED storage requires an owner_confirmation_ref")
+        if self.storage_rights in (StorageRights.PERMITTED, StorageRights.APPROVED) and not (
+            self.owner_confirmation_ref or ""
+        ).strip():
+            raise ProviderPolicyError(f"{self.storage_rights.value} storage requires an owner_confirmation_ref")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"storage_rights": self.storage_rights.value, "redistribution_allowed": self.redistribution_allowed,
-                "terms_source": self.terms_source, "terms_verified_on": self.terms_verified_on,
-                "owner_confirmation_ref": self.owner_confirmation_ref, "notes": self.notes}
+        out = {"storage_rights": self.storage_rights.value, "redistribution_allowed": self.redistribution_allowed,
+               "terms_source": self.terms_source, "terms_verified_on": self.terms_verified_on,
+               "owner_confirmation_ref": self.owner_confirmation_ref, "notes": self.notes}
+        if self.authorization_record_path is not None:
+            out["authorization_record_path"] = self.authorization_record_path
+        if self.authorization_manifest_sha256 is not None:
+            out["authorization_manifest_sha256"] = self.authorization_manifest_sha256
+        if self.evidence_base_dir is not None:
+            out["evidence_base_dir"] = self.evidence_base_dir
+        return out
 
 
 class Support(str, Enum):

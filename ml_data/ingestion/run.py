@@ -30,6 +30,7 @@ from zoneinfo import ZoneInfo
 
 from ..providers.contracts import (PROVIDER_CONTRACT_VERSION, BarsRequest, HistoricalBarsProvider, RequestValidationError,
                                    canonical_sha256)
+from ..providers.policy import authorize_bars_request, require_persistent_storage
 from ..providers.rate_limit import RATE_LIMIT_MODULE_VERSION, RateLimiterRegistry
 from ..providers.resumable import ResumableBarsFetcher
 from ._fsutil import read_text_with_retry, replace_with_retry
@@ -120,12 +121,22 @@ class IngestionRun:
                  thresholds: DQThresholds = DEFAULT_THRESHOLDS, evidence: Sequence[GapEvidence] = (),
                  evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES,
                  owner_authorization_ref: Optional[str] = None,
+                 evidence_base_dir: Optional[str] = None,
                  store_fault_hook: Optional[Callable[[str], None]] = None,
                  checkpoint_fault_hook: Optional[Callable[[str], None]] = None,
                  fetch_event_hook: Optional[Callable[[str, str], None]] = None) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", run_id):
             raise ValueError("run_id must be [A-Za-z0-9_.-]{1,80}")
         self.root = Path(root)
+        self._evidence_base_dir = evidence_base_dir
+        self._o2_verification = require_persistent_storage(
+            provider.descriptor,
+            purpose="ingestion run initialization",
+            now_utc=now_fn(),
+            storage_root=self.root,
+            storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+            evidence_base_dir=evidence_base_dir,
+        )
         self.store = IngestionStore(root, owner_authorization_ref=owner_authorization_ref, fault_hook=store_fault_hook)
         self.dirs = ensure_layout(self.root)
         self.run_id, self.provider, self.registry = run_id, provider, registry
@@ -134,7 +145,8 @@ class IngestionRun:
         self.fetch_event_hook = fetch_event_hook
         self.writer = IngestionWriter(self.store, descriptor=provider.descriptor, run_id=run_id, calendar_id=calendar_id,
                                       identities=identities, thresholds=thresholds, evidence=evidence,
-                                      evidence_sources=evidence_sources)
+                                      evidence_sources=evidence_sources, now_utc=now_fn(),
+                                      evidence_base_dir=evidence_base_dir)
         self.checkpoints = FaultableCheckpointStore(self.dirs["checkpoints"], fault_hook=checkpoint_fault_hook)
         self.fetcher = ResumableBarsFetcher(provider, self.checkpoints, now_fn=now_fn, sleeper=sleeper,
                                             limiter_registry=registry)
@@ -144,6 +156,15 @@ class IngestionRun:
         backfilled (``RECHECK_BACKFILLED``), anything else is quarantined as usual."""
         started = self.now_fn().astimezone(UTC).isoformat()
         d = self.provider.descriptor
+        authorize_bars_request(
+            d,
+            request,
+            now_utc=self.now_fn(),
+            require_storage_rights=True,
+            storage_root=self.root,
+            storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+            evidence_base_dir=self._evidence_base_dir,
+        )
         asof_binding = self._bind_asof_to_identity(request)
         write_once_json(Path(self.dirs["source_metadata"]) / f"descriptor_{d.sha256}.json", d.to_dict())
         write_once_json(Path(self.dirs["source_metadata"]) / f"identity_{self.identities.version_sha256}.json",
@@ -168,7 +189,14 @@ class IngestionRun:
             "provider": {"provider_id": d.provider_id, "adapter_version": d.adapter_version, "plan": d.plan,
                          "is_paid": d.is_paid, "network_required": d.network_required, "descriptor_sha256": d.sha256,
                          "storage_rights": d.licence.storage_rights.value,
-                         "storage_confirmation_ref": d.licence.owner_confirmation_ref},
+                         "storage_confirmation_ref": d.licence.owner_confirmation_ref,
+                         "o2_authorization": (
+                             {
+                                 "authorization_id": self._o2_verification.authorization_id,
+                                 "canonical_json_sha256": self._o2_verification.canonical_json_sha256,
+                                 "retention_policy": self._o2_verification.retention_policy,
+                             } if self._o2_verification is not None else None
+                         )},
             "request": request.to_dict(), "chunk_seconds": int(chunk.total_seconds()), "chunks_planned": n_planned,
             "calendar_id": self.calendar_id, "identity_mapping_sha256": self.identities.version_sha256,
             "identity_asof_binding": asof_binding,

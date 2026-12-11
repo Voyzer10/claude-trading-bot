@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 from .contracts import (
     BarsRequest,
@@ -33,9 +34,23 @@ def require_free_provider(descriptor: ProviderDescriptor) -> None:
         raise ProviderPolicyError(f"{descriptor.provider_id}: paid providers are not allowed under the free-first policy")
 
 
-def authorize_bars_request(descriptor: ProviderDescriptor, request: BarsRequest, *, now_utc: datetime) -> CapabilityDeclaration:
+def authorize_bars_request(
+    descriptor: ProviderDescriptor,
+    request: BarsRequest,
+    *,
+    now_utc: datetime,
+    require_storage_rights: bool = False,
+    storage_root: Optional[Union[str, Path]] = None,
+    storage_formats: Sequence[str] = (),
+    evidence_base_dir: Optional[Union[str, Path]] = None,
+    audit_sink: Optional[List[Dict[str, Any]]] = None,
+) -> CapabilityDeclaration:
     """Return the matching capability or raise. Never truncates or widens a request silently."""
     require_free_provider(descriptor)
+    if descriptor.licence.storage_rights in (StorageRights.REVOKED, StorageRights.EXPIRED, StorageRights.PROHIBITED):
+        raise LicenceError(
+            f"{descriptor.provider_id}: request refused because storage_rights={descriptor.licence.storage_rights.value}"
+        )
     cap = descriptor.capability(DataKind.BARS)
     if cap.entitlement not in _USABLE_ENTITLEMENTS:
         raise EntitlementError(f"{descriptor.provider_id} BARS entitlement is {cap.entitlement.value}")
@@ -57,6 +72,19 @@ def authorize_bars_request(descriptor: ProviderDescriptor, request: BarsRequest,
         raise RequestValidationError(
             f"asof {request.asof.isoformat()} cannot be in the future relative to {now.date().isoformat()}")
     _check_range(descriptor, cap, request.start_utc, request.end_utc, now)
+    if require_storage_rights or (
+        descriptor.provider_id == "alpaca" and descriptor.licence.authorization_record_path is not None
+    ):
+        require_persistent_storage(
+            descriptor,
+            purpose=f"bars_request:{request.feed}:{request.timeframe}",
+            now_utc=now,
+            request=request,
+            storage_root=storage_root,
+            storage_formats=storage_formats,
+            evidence_base_dir=evidence_base_dir,
+            audit_sink=audit_sink,
+        )
     return cap
 
 
@@ -92,17 +120,89 @@ def authorize_date_range(descriptor: ProviderDescriptor, kind: DataKind, start: 
     return cap
 
 
-def require_persistent_storage(descriptor: ProviderDescriptor, *, purpose: str) -> None:
-    """Persistent writes of provider data (raw pages, checkpoints with payloads, canonical files) need PERMITTED rights."""
+def require_persistent_storage(
+    descriptor: ProviderDescriptor,
+    *,
+    purpose: str,
+    now_utc: Optional[datetime] = None,
+    request: Optional[BarsRequest] = None,
+    storage_root: Optional[Union[str, Path]] = None,
+    storage_formats: Sequence[str] = (),
+    evidence_base_dir: Optional[Union[str, Path]] = None,
+    audit_sink: Optional[List[Dict[str, Any]]] = None,
+) -> Optional[Any]:
+    """Persistent writes of provider data require verified storage rights.
+
+    For Alpaca, ``StorageRights.APPROVED`` paired with a disk-verified archived O-2 authorization bundle is
+    strictly required; ``PERMITTED`` or unbacked confirmation strings fail closed (R6-10).
+    """
     lic = descriptor.licence
-    if lic.storage_rights is not StorageRights.PERMITTED:
+    now = require_utc(now_utc, "now_utc") if now_utc is not None else datetime.now(UTC)
+    if descriptor.provider_id == "alpaca":
+        if lic.storage_rights is not StorageRights.APPROVED:
+            raise LicenceError(
+                f"{descriptor.provider_id}: persistent storage for {purpose!r} refused "
+                f"(storage_rights={lic.storage_rights.value}; verified archived O-2 authorization required)"
+            )
+        if not (lic.authorization_record_path or "").strip() or not (lic.authorization_manifest_sha256 or "").strip():
+            raise LicenceError(
+                f"{descriptor.provider_id}: persistent storage for {purpose!r} refused "
+                "(missing archived O-2 authorization_record_path or manifest SHA-256 proof)"
+            )
+        from .o2_authorization import verify_o2_authorization
+
+        res = verify_o2_authorization(
+            lic.authorization_record_path,  # type: ignore[arg-type]
+            now_utc=now,
+            expected_authorization_id=lic.owner_confirmation_ref,
+            expected_provider=descriptor.provider_id,
+            base_dir=evidence_base_dir or lic.evidence_base_dir,
+            requested_feeds=(request.feed,) if request is not None else (),
+            requested_intervals=(request.timeframe,) if request is not None else (),
+            requested_adjustments=(request.adjustment,) if request is not None else (),
+            request_start_utc=request.start_utc if request is not None else None,
+            request_end_utc=request.end_utc if request is not None else None,
+            requested_storage_formats=storage_formats,
+            requested_storage_root=storage_root,
+            audit_sink=audit_sink,
+        )
+        if res.canonical_json_sha256 != lic.authorization_manifest_sha256:
+            raise LicenceError(
+                "O-2 descriptor authorization_manifest_sha256 does not match verified archived record"
+            )
+        return res
+
+    if lic.storage_rights not in (StorageRights.PERMITTED, StorageRights.APPROVED):
         raise LicenceError(
             f"{descriptor.provider_id}: persistent storage for {purpose!r} refused "
             f"(storage_rights={lic.storage_rights.value}; owner confirmation required)")
+    if lic.authorization_record_path:
+        from .o2_authorization import verify_o2_authorization
+
+        return verify_o2_authorization(
+            lic.authorization_record_path,
+            now_utc=now,
+            expected_authorization_id=lic.owner_confirmation_ref,
+            expected_provider=descriptor.provider_id,
+            base_dir=evidence_base_dir or lic.evidence_base_dir,
+            requested_feeds=(request.feed,) if request is not None else (),
+            requested_intervals=(request.timeframe,) if request is not None else (),
+            requested_adjustments=(request.adjustment,) if request is not None else (),
+            request_start_utc=request.start_utc if request is not None else None,
+            request_end_utc=request.end_utc if request is not None else None,
+            requested_storage_formats=storage_formats,
+            requested_storage_root=storage_root,
+            audit_sink=audit_sink,
+        )
+    return None
 
 
-def storage_permitted(descriptor: ProviderDescriptor) -> bool:
-    return descriptor.licence.storage_rights is StorageRights.PERMITTED
+def storage_permitted(descriptor: ProviderDescriptor, *, now_utc: Optional[datetime] = None) -> bool:
+    try:
+        require_persistent_storage(descriptor, purpose="storage_permitted", now_utc=now_utc)
+        return True
+    except (LicenceError, ProviderPolicyError, RequestValidationError):
+        return False
 
 
 def describe_refusal(exc: Exception) -> Optional[str]:

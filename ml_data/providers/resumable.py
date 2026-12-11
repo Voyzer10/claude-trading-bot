@@ -91,7 +91,14 @@ class ResumableBarsFetcher:
         if (sink is None) == (durable_sink is None):
             raise ProviderPolicyError("give exactly one of sink / durable_sink")
         d = self.provider.descriptor
-        authorize_bars_request(d, request, now_utc=self.now_fn())  # whole range first: fail before any chunk
+        store_root = getattr(getattr(durable_sink, "store", None), "root", None)
+        authorize_bars_request(
+            d,
+            request,
+            now_utc=self.now_fn(),
+            require_storage_rights=(durable_sink is not None),
+            storage_root=store_root,
+        )  # whole range first: fail before any chunk
         ev = on_event or (lambda name, fp: None)
         out: List[ChunkReport] = []
         for s, e in plan_time_chunks(request.start_utc, request.end_utc, chunk):

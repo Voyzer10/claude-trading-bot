@@ -17,7 +17,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .contracts import (
     CANONICAL_TIMEFRAMES,
@@ -28,6 +29,7 @@ from .contracts import (
     EntitlementError,
     EntitlementStatus,
     LatencyMode,
+    LicenceError,
     LicenceTerms,
     MalformedResponseError,
     PaginationIncompleteError,
@@ -60,14 +62,20 @@ IMPLEMENTED_ADJUSTMENTS = ("raw", "split", "dividend", "all")
 
 
 def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
+                            o2_authorization_path: Optional[Union[str, Path]] = None,
+                            evidence_base_dir: Optional[Union[str, Path]] = None,
+                            now_utc: Optional[datetime] = None,
+                            storage_root: Optional[Union[str, Path]] = None,
                             feeds: Sequence[str] = IMPLEMENTED_FEEDS,
                             timeframes: Sequence[str] = IMPLEMENTED_TIMEFRAMES,
                             entitlement_confirmation_ref: Optional[str] = None,
                             asof_support: Support = Support.SUPPORTED) -> ProviderDescriptor:
     """Descriptor for Alpaca's free Basic plan.
 
-    * feeds/timeframes are configurable but only as subsets of what the wrapped client implements;
-    * storage is PERMITTED only with an explicit owner confirmation ref (O-2), otherwise NOT_CONFIRMED;
+    * feeds/timeframes are configurable subsets of what the wrapped client implements;
+    * storage is ``NOT_CONFIRMED`` by default and ``APPROVED`` **only** after full cryptographic and scope
+      verification of an archived O-2 authorization bundle via ``o2_authorization_path``; passing a bare
+      ``storage_confirmation_ref`` without a verified archived bundle raises ``LicenceError`` (R6-10);
     * entitlement is CONFIRMED only with a ref to an authorised account probe (A1), otherwise ASSUMED_FROM_PUBLIC_DOCS;
     * point-in-time and delisted coverage stay UNKNOWN until measured.
     """
@@ -75,7 +83,40 @@ def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
     bad_t = [t for t in timeframes if t not in IMPLEMENTED_TIMEFRAMES]
     if bad_f or bad_t or not feeds or not timeframes:
         raise ProviderPolicyError(f"unsupported Alpaca feeds {bad_f} / timeframes {bad_t} (or empty selection)")
-    storage = StorageRights.PERMITTED if storage_confirmation_ref else StorageRights.NOT_CONFIRMED
+    if storage_confirmation_ref is not None and o2_authorization_path is None:
+        raise LicenceError(
+            "bare storage_confirmation_ref cannot grant Alpaca storage without a verified archived o2_authorization_path"
+        )
+    if o2_authorization_path is not None:
+        from .o2_authorization import verify_o2_authorization
+
+        o2_res = verify_o2_authorization(
+            o2_authorization_path,
+            now_utc=now_utc if now_utc is not None else datetime.now(UTC),
+            expected_authorization_id=storage_confirmation_ref,
+            expected_provider=ALPACA_PROVIDER_ID,
+            base_dir=evidence_base_dir,
+            requested_feeds=feeds,
+            requested_intervals=timeframes,
+            requested_storage_root=storage_root,
+        )
+        storage = o2_res.storage_rights
+        ref: Optional[str] = o2_res.authorization_id
+        rec_path: Optional[str] = o2_res.record_path
+        rec_sha: Optional[str] = o2_res.canonical_json_sha256
+        ev_base = str(evidence_base_dir) if evidence_base_dir is not None else None
+        terms_source = f"O-2 verified authorization {o2_res.authorization_id}"
+        terms_verified_on: Optional[str] = o2_res.effective_utc.date().isoformat()
+        licence_notes = f"Verified O-2 authorization ({o2_res.retention_policy}); expires {o2_res.expires_utc.isoformat()}."
+    else:
+        storage = StorageRights.NOT_CONFIRMED
+        ref = None
+        rec_path = None
+        rec_sha = None
+        ev_base = None
+        terms_source = "Owner's Alpaca account agreement (not verified / OD-AGREEMENT open)"
+        terms_verified_on = None
+        licence_notes = "Owner decision O-2 (local storage & retention authorization) pending verified archived record."
     ent = EntitlementStatus.CONFIRMED if entitlement_confirmation_ref else EntitlementStatus.ASSUMED_FROM_PUBLIC_DOCS
     return ProviderDescriptor(
         provider_id=ALPACA_PROVIDER_ID,
@@ -108,9 +149,9 @@ def alpaca_basic_descriptor(*, storage_confirmation_ref: Optional[str] = None,
                 notes="active + inactive asset lists, held in memory"),
         ),
         licence=LicenceTerms(
-            storage_rights=storage, redistribution_allowed=False, terms_source="Owner's Alpaca account agreement (not readable here)",
-            terms_verified_on=None, owner_confirmation_ref=storage_confirmation_ref,
-            notes="Owner decision O-2 (local storage for personal research) pending unless a confirmation ref is set."),
+            storage_rights=storage, redistribution_allowed=False, terms_source=terms_source,
+            terms_verified_on=terms_verified_on, owner_confirmation_ref=ref, notes=licence_notes,
+            authorization_record_path=rec_path, authorization_manifest_sha256=rec_sha, evidence_base_dir=ev_base),
         rate_limit=RateLimitPolicy(requests_per_minute=200, max_retries=2, base_backoff_s=1.0, max_backoff_s=30.0),
     )
 
@@ -170,8 +211,16 @@ class AlpacaBarsAdapter:
             raise ProviderPolicyError("an injected AlpacaHistoricalStocks instance is required (no implicit client/credentials)")
         self._d = descriptor or alpaca_basic_descriptor()
         require_free_provider(self._d)
+        self._now = now_fn
+        if self._d.licence.storage_rights in (StorageRights.REVOKED, StorageRights.EXPIRED, StorageRights.PROHIBITED):
+            raise LicenceError(f"alpaca adapter refused: storage_rights={self._d.licence.storage_rights.value}")
         if getattr(historical, "checkpoint_dir", None):
-            require_persistent_storage(self._d, purpose="alpaca raw-page checkpoints")
+            require_persistent_storage(
+                self._d,
+                purpose="alpaca raw-page checkpoints",
+                now_utc=self._now(),
+                storage_root=getattr(historical, "checkpoint_dir", None),
+            )
         self.rate_limiter = _require_shared_alpaca_limiter(historical.client)
         network = getattr(historical.client, "_transport", None) is None
         if require_asof is None:
@@ -189,7 +238,6 @@ class AlpacaBarsAdapter:
         self.require_asof = require_asof
         self.max_pages_per_request = max_pages_per_request
         self._h = historical
-        self._now = now_fn
 
     @property
     def descriptor(self) -> ProviderDescriptor:
@@ -201,7 +249,15 @@ class AlpacaBarsAdapter:
         if self.require_asof and request.asof is None:
             raise RequestValidationError("this adapter requires an explicit historical asof date (R1-02: no implicit "
                                          "present-day symbol mapping on a network request)")
-        authorize_bars_request(self._d, request, now_utc=self._now())
+        ck_dir = getattr(self._h, "checkpoint_dir", None)
+        need_storage = (getattr(self._h.client, "_transport", None) is None) or bool(ck_dir)
+        authorize_bars_request(
+            self._d,
+            request,
+            now_utc=self._now(),
+            require_storage_rights=need_storage,
+            storage_root=ck_dir,
+        )
         provider_syms = [to_provider_symbol(s, class_separator=".") for s in request.symbols]
         extra: Dict[str, Any] = {}
         if self.max_pages_per_request is not None:

@@ -102,7 +102,8 @@ def test_descriptor_declares_only_implemented_capabilities():
     for k in (DataKind.TRADES, DataKind.QUOTES, DataKind.CORPORATE_ACTIONS, DataKind.LISTING_HISTORY):
         with pytest.raises(CapabilityUnavailableError):
             d.capability(k)
-    assert alpaca_basic_descriptor(storage_confirmation_ref="OWNER-O2-TEST").licence.storage_rights is StorageRights.PERMITTED
+    with pytest.raises(LicenceError):
+        alpaca_basic_descriptor(storage_confirmation_ref="OWNER-O2-TEST")
     assert bars.point_in_time is Support.UNKNOWN and bars.delisted_coverage is Support.UNKNOWN
     assert bars.latency_mode is LatencyMode.HISTORICAL_ONLY and bars.known_limitations
     assert d.capability(DataKind.SECURITY_METADATA).point_in_time is Support.NOT_SUPPORTED
@@ -129,11 +130,24 @@ def test_adapter_requires_injected_instances():
 
 
 def test_adapter_refuses_raw_page_checkpoints_without_storage_rights(tmp_path):
+    from ml_data.tests.providers.test_o2_storage_authorization import NOW as O2_NOW, write_o2_bundle
+
     with pytest.raises(LicenceError):
         AlpacaBarsAdapter(_hist(BarsTransport(), checkpoint_dir=str(tmp_path / "ck")))
     assert not (tmp_path / "ck").exists()
-    AlpacaBarsAdapter(_hist(BarsTransport(), checkpoint_dir=str(tmp_path / "ck")),
-                      descriptor=alpaca_basic_descriptor(storage_confirmation_ref="OWNER-O2-TEST"), now_fn=lambda: NOW)
+    with pytest.raises(LicenceError):
+        alpaca_basic_descriptor(storage_confirmation_ref="OWNER-O2-TEST")
+    jp = write_o2_bundle(tmp_path / "o2", feeds=["iex"], intervals=["5m"], storage_roots=["TEMP", str(tmp_path / "ck")])
+    desc = alpaca_basic_descriptor(
+        o2_authorization_path=jp,
+        evidence_base_dir=tmp_path / "o2",
+        now_utc=O2_NOW,
+        storage_root=tmp_path / "ck",
+        feeds=("iex",),
+        timeframes=("5m",),
+    )
+    assert desc.licence.storage_rights is StorageRights.APPROVED
+    AlpacaBarsAdapter(_hist(BarsTransport(), checkpoint_dir=str(tmp_path / "ck")), descriptor=desc, now_fn=lambda: O2_NOW)
 
 
 def test_fetch_bars_maps_to_contract_half_open():

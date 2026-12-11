@@ -13,11 +13,11 @@ descriptor (owner decision O-2 for Alpaca is still open, so an Alpaca descriptor
 """
 from __future__ import annotations
 
-from datetime import timezone
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from ..providers.contracts import BarsResult, ProviderDescriptor
-from ..providers.policy import require_persistent_storage
+from ..providers.policy import authorize_bars_request, require_persistent_storage
 from .identity import StaticIdentityResolver
 from .quality import AUTHORITATIVE_GAP_SOURCES, DEFAULT_THRESHOLDS, DQThresholds, GapEvidence, assess_batch
 from .store import Ack, IngestionStore, bar_row
@@ -29,17 +29,38 @@ class IngestionWriter:
     def __init__(self, store: IngestionStore, *, descriptor: ProviderDescriptor, run_id: str, calendar_id: str,
                  identities: StaticIdentityResolver, thresholds: DQThresholds = DEFAULT_THRESHOLDS,
                  evidence: Sequence[GapEvidence] = (),
-                 evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES) -> None:
-        require_persistent_storage(descriptor, purpose="ingestion raw + normalized layers")
+                 evidence_sources: Sequence[str] = AUTHORITATIVE_GAP_SOURCES,
+                 now_utc: Optional[datetime] = None,
+                 evidence_base_dir: Optional[str] = None) -> None:
+        self.o2_verification = require_persistent_storage(
+            descriptor,
+            purpose="ingestion raw + normalized layers",
+            now_utc=now_utc,
+            storage_root=getattr(store, "root", None),
+            storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+            evidence_base_dir=evidence_base_dir,
+        )
         self.store, self.descriptor, self.run_id = store, descriptor, run_id
         self.calendar_id, self.identities, self.thresholds = calendar_id, identities, thresholds
         self.evidence = tuple(evidence)
         self.evidence_sources = tuple(evidence_sources)
+        self._now_utc = now_utc
+        self._evidence_base_dir = evidence_base_dir
         self.recheck_chunks: List[str] = []
         self.reports: List[Dict[str, Any]] = []
 
     def commit(self, chunk_id: str, result: BarsResult) -> Ack:
         req = result.request
+        if self.descriptor.provider_id == "alpaca":
+            authorize_bars_request(
+                self.descriptor,
+                req,
+                now_utc=self._now_utc if self._now_utc is not None else datetime.now(UTC),
+                require_storage_rights=True,
+                storage_root=getattr(self.store, "root", None),
+                storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+                evidence_base_dir=self._evidence_base_dir,
+            )
         idents, unresolved = self.identities.resolve_all(req.symbols, req.start_utc, req.end_utc)
         report = assess_batch(result, calendar_id=self.calendar_id, thresholds=self.thresholds,
                               evidence=self.evidence, unresolved_symbols=unresolved,

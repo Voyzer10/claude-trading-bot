@@ -6,9 +6,9 @@ from datetime import datetime, timezone
 import pytest
 
 from ml_data.providers.account_rate_limit import AccountLimitConfig, AlpacaAccountRateGate
-from ml_data.providers.alpaca_adapter import AlpacaBarsAdapter
+from ml_data.providers.alpaca_adapter import AlpacaBarsAdapter, alpaca_basic_descriptor
 from ml_data.providers.alpaca_rate_limit import SharedAlpacaRateLimiter, alpaca_basic_budget
-from ml_data.providers.contracts import ProviderPolicyError
+from ml_data.providers.contracts import LicenceError, ProviderPolicyError
 from ml_data.providers.pilot_wiring import (
     chunk_request,
     open_plan_budget,
@@ -32,7 +32,9 @@ def _plan(symbols=ROSTER):
     return build_pilot_plan(symbols, phase2_4_pilot_windows(), calendar=CAL, calendar_id="XNYS")
 
 
-def _stack(tmp_path, plan, *, budget=None, max_retries=None, page_cap=None, network=True):
+def _stack(tmp_path, plan, *, budget=None, max_retries=None, page_cap=None, network=True, verified_o2=True):
+    from ml_data.tests.providers.test_o2_storage_authorization import NOW as O2_NOW, write_o2_bundle
+
     c = Clock()
     reg = RateLimiterRegistry(clock=c, sleeper=c.sleep)
     gate = AlpacaAccountRateGate(AccountLimitConfig(), tmp_path / "gate", wall_clock=lambda: 1.8e9 + c.t,
@@ -44,16 +46,31 @@ def _stack(tmp_path, plan, *, budget=None, max_retries=None, page_cap=None, netw
                               sleeper=c.sleep, rate_limiter=lim,
                               max_retries=plan.max_retries if max_retries is None else max_retries)
     hist = AlpacaHistoricalStocks(client=client, calendar=CAL)
-    return AlpacaBarsAdapter(hist, max_pages_per_request=page_cap or max(ch.page_cap for ch in plan.chunks),
-                             now_fn=lambda: datetime(2026, 12, 10, tzinfo=UTC))
+    desc = None
+    if verified_o2:
+        jp = write_o2_bundle(tmp_path / "o2", feeds=["sip", "iex"], intervals=["5m"], date_start="2016-01-01", date_end="2019-12-31")
+        desc = alpaca_basic_descriptor(
+            o2_authorization_path=jp,
+            evidence_base_dir=tmp_path / "o2",
+            now_utc=O2_NOW,
+            feeds=("sip", "iex"),
+            timeframes=("5m",),
+        )
+    return AlpacaBarsAdapter(hist, descriptor=desc, max_pages_per_request=page_cap or max(ch.page_cap for ch in plan.chunks),
+                             now_fn=lambda: O2_NOW)
 
 
 def test_correct_stack_is_verified_and_the_record_names_the_plan(tmp_path):
     plan = _plan()
-    rec = verify_pilot_stack(plan, _stack(tmp_path, plan), tmp_path / "ledger", identities=pilot_resolver())
+    rec = verify_pilot_stack(plan, _stack(tmp_path, plan), tmp_path / "ledger", identities=pilot_resolver(),
+                             evidence_base_dir=tmp_path / "o2")
     assert rec["plan_sha256"] == plan.sha256 and rec["budget_ledger"] == plan_budget_path(plan, tmp_path).name
     assert rec["budget_run_id"] == plan_run_id(plan) and rec["budget_consumed_at_start"] == 0
     assert rec["client_max_retries"] == plan.max_retries and rec["worst_case_requests"] <= rec["budget_cap"] <= 150
+    assert rec["o2_authorization"]["storage_rights"] == "APPROVED"
+    with pytest.raises(LicenceError):
+        verify_pilot_stack(plan, _stack(tmp_path / "no_o2", plan, verified_o2=False), tmp_path / "no_o2" / "ledger",
+                           identities=pilot_resolver())
 
 
 def test_reopening_resumes_and_never_resets(tmp_path):

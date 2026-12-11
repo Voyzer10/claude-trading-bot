@@ -22,11 +22,13 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Union
 
 from .account_rate_limit import AlpacaAccountRateGate
 from .contracts import ProviderPolicyError
+from .policy import authorize_bars_request, require_persistent_storage
 from .request_budget import PersistentRequestBudget
 from .request_plan import PilotRequestPlan
 
@@ -74,7 +76,16 @@ def open_plan_budget(plan: PilotRequestPlan, ledger_dir: Path, **budget_kw: Any)
     return PersistentRequestBudget(path, run_id=plan_run_id(plan), max_requests=plan.budget, mode=mode, **budget_kw)
 
 
-def verify_pilot_stack(plan: PilotRequestPlan, adapter: Any, ledger_dir: Path, *, identities: Any) -> Dict[str, Any]:
+def verify_pilot_stack(
+    plan: PilotRequestPlan,
+    adapter: Any,
+    ledger_dir: Path,
+    *,
+    identities: Any,
+    storage_root: Optional[Union[str, Path]] = None,
+    now_utc: Optional[datetime] = None,
+    evidence_base_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
     """Fail closed unless the adapter/client/limiter/budget stack enforces this plan and the identity resolver is the
     frozen pilot roster (positives resolvable in every chunk; negative controls absent). Returns the manifest record."""
     sha = _sha(plan)
@@ -112,11 +123,38 @@ def verify_pilot_stack(plan: PilotRequestPlan, adapter: Any, ledger_dir: Path, *
     cap = adapter.max_pages_per_request
     if cap is None or cap > max(c.page_cap for c in plan.chunks):
         raise ProviderPolicyError(f"adapter page cap {cap} is not bounded by the plan")
-    return {"version": PILOT_WIRING_VERSION, "plan_sha256": sha, "budget_ledger": want.name,
-            "budget_run_id": budget.run_id, "budget_cap": budget.max_requests, "budget_consumed_at_start": budget.consumed,
-            "client_max_retries": client.max_retries, "gate_scope": gate.config.scope,
-            "gate_state_file": gate.state_path.name, "chunks": len(plan.chunks),
-            "worst_case_requests": plan.worst_case_requests, "roster": roster_record(identities)}
+    check_now = now_utc if now_utc is not None else getattr(adapter, "_now", lambda: datetime.now(timezone.utc))()
+    o2 = require_persistent_storage(
+        adapter.descriptor,
+        purpose="bounded pilot storage",
+        now_utc=check_now,
+        storage_root=storage_root,
+        storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+        evidence_base_dir=evidence_base_dir,
+    )
+    for c in plan.chunks:
+        authorize_bars_request(
+            adapter.descriptor,
+            c.bars_request(timeframe=plan.timeframe, feed=plan.feed, adjustment=plan.adjustment),
+            now_utc=check_now,
+            require_storage_rights=True,
+            storage_root=storage_root,
+            storage_formats=("parquet", "sqlite_normalized", "json_raw_envelope"),
+            evidence_base_dir=evidence_base_dir,
+        )
+    out = {"version": PILOT_WIRING_VERSION, "plan_sha256": sha, "budget_ledger": want.name,
+           "budget_run_id": budget.run_id, "budget_cap": budget.max_requests, "budget_consumed_at_start": budget.consumed,
+           "client_max_retries": client.max_retries, "gate_scope": gate.config.scope,
+           "gate_state_file": gate.state_path.name, "chunks": len(plan.chunks),
+           "worst_case_requests": plan.worst_case_requests, "roster": roster_record(identities)}
+    if o2 is not None:
+        out["o2_authorization"] = {
+            "authorization_id": o2.authorization_id,
+            "canonical_json_sha256": o2.canonical_json_sha256,
+            "retention_policy": o2.retention_policy,
+            "storage_rights": o2.storage_rights.value,
+        }
+    return out
 
 
 def chunk_request(plan: PilotRequestPlan, chunk_id: str, adapter: Any):
