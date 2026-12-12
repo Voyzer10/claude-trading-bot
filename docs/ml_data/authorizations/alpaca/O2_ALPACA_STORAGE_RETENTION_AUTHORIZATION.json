@@ -1,0 +1,109 @@
+{
+  "agreement": {
+    "agreement_version_or_date": "MSA Last Updated Oct 19, 2026 (archived); Customer Agreement & Basic Product T&Cs NOT IN REPO",
+    "applicable_agreement_name": "UNRESOLVED (OD-AGREEMENT: Alpaca Master Market Data Services User Agreement vs Alpaca Brokerage Customer Agreement)",
+    "g8_ml_permission_status": "OWNER-CONFIRMED \u2014 NOT A CURRENT BLOCKER",
+    "g8_ml_source_reference_status": "OWNER-CONFIRMED \u2014 SOURCE REFERENCE TO BE ATTACHED",
+    "provider_permission_ref": null,
+    "provider_permission_required": true,
+    "relevant_clauses": [
+      "MSA \u00a71 (Definitions: Customer Output vs Market Data, Non-Display Use)",
+      "MSA \u00a72(b) (Relationship to Alpaca Brokerage Agreements)",
+      "MSA \u00a73(c) / \u00a73(d) (Order of Precedence: Order Form -> Product T&Cs -> Master Agreement; Most Restrictive Term Applies)",
+      "MSA \u00a74 (Updates)",
+      "MSA \u00a76(b)(i),(iii),(c) (Subscription-Term License; No Redistribution; Customer Output)",
+      "MSA \u00a77 (Third-Party Agreements & Direct Licenses)",
+      "MSA \u00a79(a),(c),(h),(i) (Use Restrictions; \u00a79(i) AI/ML Owner-Confirmed NOT A CURRENT BLOCKER)",
+      "MSA \u00a710(c) (Compliance Records >= 3 years)",
+      "MSA \u00a720(d) (Deletion within 5 business days of termination incl. stored and historical copies; Customer Output & legal retention exempt)",
+      "Alpaca Terms & Conditions (Data Plans; Personal & Non-Commercial Usage; Termination; Undue Strain)",
+      "NASDAQ OMX Global Subscriber Agreement Summary v2013.1 (\u00a71, \u00a72, \u00a710)",
+      "NYSE Market Data Display Services Agreement Exhibit B (2013-03-04; \u00a71, \u00a75, \u00a77)"
+    ]
+  },
+  "authorization_id": "O2-AUTH-2026-12-11-ALPACA-BASIC-V1",
+  "created_utc": "2026-12-11T06:00:00+00:00",
+  "effective_utc": "2026-12-11T06:00:00+00:00",
+  "evidence_references": [
+    {
+      "id": "MSA-2026-10-19",
+      "path": "local_market_data/phase2_3_independent_review_v1/external_sources_text/alpaca_master_market_data_services_user_agreement_2026-10-19.txt",
+      "sha256": "a3f8381363c1838f49f4fb9fca1b96159079b5fb3729c871f0d424a798fe728b"
+    },
+    {
+      "id": "ALPACA-TC",
+      "path": "local_market_data/phase2_3_independent_review_v1/external_sources_text/alpaca_terms_and_conditions.txt",
+      "sha256": "b9d84bb62a869accde273cb68cbf7d0fac225d08296c9425a23728d45c18e173"
+    },
+    {
+      "id": "ALPACA-SLP",
+      "path": "local_market_data/phase2_3_independent_review_v1/external_sources_text/alpaca_market_data_service_level_policy.txt",
+      "sha256": "f30ae6c77943764eec01af66ea462e51c1f445a38bcbfdd22134b5a1bad1cabf"
+    },
+    {
+      "id": "NASDAQ-GSA",
+      "path": "local_market_data/phase2_3_independent_review_v1/external_sources_text/nasdaq_omx_global_subscriber_agreement.txt",
+      "sha256": "ac55bc23065e4f2d4e77c96d661db13e060b0e51dc6479260573559b57d8123f"
+    },
+    {
+      "id": "NYSE-EX-B",
+      "path": "local_market_data/phase2_3_independent_review_v1/external_sources_text/nyse_market_data_display_services_agreement_exhibit_b.txt",
+      "sha256": "6e6021c67bd6c0f1ecadfc8b64ad677a1a2a4e28bfdd703370915019e9b287cc"
+    },
+    {
+      "id": "P24-SOURCE-REG",
+      "path": "local_market_data/phase2_4_download_readiness_v1/SOURCE_REGISTER.md",
+      "sha256": "1dc4ab9cc6503a551e5d3ada1c2e7b8060a375cbf394b2c4027bef61ea9c2560"
+    },
+    {
+      "id": "O2-ORIGINAL-Q7",
+      "path": "local_market_data/downloader_readiness_v2/O2_ALPACA_STORAGE_PERMISSION.md",
+      "sha256": "4beb56702d983dac99c28ed35ad7a6039a2302cda04f8d26f06afbb79b8b0c26"
+    }
+  ],
+  "expires_utc": "2027-12-11T06:00:00+00:00",
+  "markdown_record": "O2_ALPACA_STORAGE_RETENTION_AUTHORIZATION.md",
+  "markdown_sha256": "d0881a9537ffce8dccadfd5b08af29748a18b8b9b3f140b950120e8ccb6b6a31",
+  "owner_approval_attestation": null,
+  "owner_approval_status": "PENDING",
+  "owner_approved_by": null,
+  "owner_decision_date": null,
+  "revoked": false,
+  "revoked_reason": null,
+  "revoked_utc": null,
+  "schema_version": "o2-storage-authorization-1.0.0",
+  "scope": {
+    "ai_ml_internal_training_permitted_by_owner": true,
+    "allowed_adjustments": [
+      "raw"
+    ],
+    "allowed_feeds": [
+      "sip",
+      "iex"
+    ],
+    "allowed_intervals": [
+      "5m"
+    ],
+    "allowed_storage_formats": [
+      "parquet",
+      "sqlite_normalized",
+      "json_raw_envelope"
+    ],
+    "allowed_storage_roots": [
+      "TEMP",
+      "E:/trading-bot/pilot_storage_o2_pending"
+    ],
+    "date_end": "2019-12-31",
+    "date_start": "2016-01-01",
+    "excludes_2026_plus_holdout": true,
+    "holdout_cutoff_exclusive": "2026-01-01",
+    "non_commercial_personal_research_only": true,
+    "plan": "BASIC_FREE",
+    "post_termination_deletion_days": 5,
+    "provider": "alpaca",
+    "redistribution_allowed": false,
+    "retention_policy": "ACTIVE_SUBSCRIPTION_WITH_5BD_TERMINATION_DELETE",
+    "retention_scope_status": "PERMISSION_REQUIRED"
+  },
+  "storage_rights": "NOT_CONFIRMED"
+}
