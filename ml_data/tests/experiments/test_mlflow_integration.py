@@ -5,6 +5,7 @@ Real-server test (marker ``mlflow_server``). Uses a temporary store and a free p
 from __future__ import annotations
 
 import socket
+import sys
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,12 @@ def test_local_server_smoke_persistence_and_localhost_binding(tmp_path: Path) ->
     assert all(s["checks"].values()), s["checks"]
     assert rep["health_first_start"]["server_version"] == T.PINNED_MLFLOW_VERSION
     assert rep["listening_addresses"] in ([], ["127.0.0.1"]) and rep["non_loopback_reachable"] == []
+    if rep["non_loopback_probe"] == "SKIPPED_OFFLINE_GUARD":
+        # under the offline guard the bind address must be proven from the OS socket table instead
+        if sys.platform.startswith("linux") or sys.platform == "win32":
+            assert rep["listening_addresses"] == ["127.0.0.1"], rep
+    else:
+        assert rep["non_loopback_probe"] == "RAN"
     assert rep["ui_root_http_status"] == 200 and rep["ui_root_is_html"]
     a = rep["after_restart"]
     assert a["verification"]["complete"] and a["same_run_found"] and a["child_found"] and a["metrics_match"]

@@ -739,8 +739,27 @@ def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+OFFLINE_GUARD_ENV = "CI_OFFLINE_NETGUARD"
+
+
+def non_loopback_probe_skipped() -> bool:
+    """True when the offline network guard is active: CI (``CI_OFFLINE_NETGUARD=1``) or a default pytest run, where
+    ``ml_data/tests/conftest.py`` installs ``ml_data.testing.netguard``. The non-loopback probe below has to connect
+    to this machine's own non-loopback addresses, which the guard counts as network access by design (R3-04), so
+    under the guard the bind address is verified from the kernel's socket table instead (``listening_addresses``).
+    A normal (unguarded) run on the owner's machine still runs the probe."""
+    if os.environ.get(OFFLINE_GUARD_ENV, "").strip() == "1":
+        return True
+    guard = sys.modules.get("ml_data.testing.netguard")
+    return bool(guard is not None and getattr(guard, "installed", lambda: False)())
+
+
 def non_loopback_reachable(port: int) -> List[str]:
-    """Local non-loopback IPv4 addresses on which ``port`` accepts connections (must be empty)."""
+    """Local non-loopback IPv4 addresses on which ``port`` accepts connections (must be empty).
+
+    Returns [] without probing when ``non_loopback_probe_skipped()``; callers record that status."""
+    if non_loopback_probe_skipped():
+        return []
     addrs = set()
     try:
         addrs.update(socket.gethostbyname_ex(socket.gethostname())[2])
@@ -761,10 +780,37 @@ def non_loopback_reachable(port: int) -> List[str]:
     return out
 
 
+def _proc_net_listeners(port: int) -> List[str]:
+    """Linux: local addresses in LISTEN state on ``port`` read from /proc/net/tcp{,6} (no network access)."""
+    import ipaddress
+
+    out = set()
+    for name, width in (("/proc/net/tcp", 8), ("/proc/net/tcp6", 32)):
+        try:
+            with open(name, encoding="ascii") as fh:
+                lines = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            f = line.split()
+            if len(f) < 4 or f[3] != "0A":                       # 0A = TCP_LISTEN
+                continue
+            addr_hex, port_hex = f[1].split(":")
+            if int(port_hex, 16) != int(port) or len(addr_hex) != width:
+                continue
+            # the kernel prints each 32-bit word in host (little-endian) byte order
+            raw = b"".join(bytes.fromhex(addr_hex[i:i + 8])[::-1] for i in range(0, width, 8))
+            ip = ipaddress.ip_address(raw)
+            mapped = getattr(ip, "ipv4_mapped", None)
+            out.add(str(mapped if mapped is not None else ip))
+    return sorted(out)
+
+
 def listening_addresses(port: int) -> List[str]:
-    """Windows: local addresses in LISTEN state on ``port`` (via Get-NetTCPConnection)."""
+    """Local addresses in LISTEN state on ``port``: Windows via Get-NetTCPConnection, Linux via /proc/net/tcp{,6};
+    [] where neither is available."""
     if os.name != "nt":
-        return []
+        return _proc_net_listeners(port) if sys.platform.startswith("linux") else []
     cmd = (f"Get-NetTCPConnection -LocalPort {int(port)} -State Listen -ErrorAction SilentlyContinue | "
            "Select-Object -ExpandProperty LocalAddress")
     r = subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=60)
@@ -1029,6 +1075,7 @@ def run_managed_smoke(root: Path, port: int, report_path: Optional[Path] = None)
         rep["health_first_start"] = check_server(uri)
         rep["listening_addresses"] = listening_addresses(port)
         rep["non_loopback_reachable"] = non_loopback_reachable(port)
+        rep["non_loopback_probe"] = "SKIPPED_OFFLINE_GUARD" if non_loopback_probe_skipped() else "RAN"
         tracker = ExperimentTracker(settings, required=True)
         # The synthetic fixture is kept next to the store so the run's dataset reference stays resolvable.
         fx_dir = lay["reports"] / "smoke_fixtures" / datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -1104,6 +1151,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out["health"] = check_server(s.tracking_uri, timeout_s=s.timeout_s, retries=0)
             out["listening_addresses"] = listening_addresses(s.port)
             out["non_loopback_reachable"] = non_loopback_reachable(s.port)
+            out["non_loopback_probe"] = "SKIPPED_OFFLINE_GUARD" if non_loopback_probe_skipped() else "RAN"
         except TrackingUnavailableError as exc:
             out["health"] = {"ok": False, "error": str(exc)}
         out["autolog"] = {f: autolog_compatibility(f) for f in AUTOLOG_FRAMEWORKS}
