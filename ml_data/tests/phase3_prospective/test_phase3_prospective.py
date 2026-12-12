@@ -354,6 +354,15 @@ def test_28_completed_partition_never_reprocessed(monkeypatch, sb, tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------- integration (historical)
+_P3P_LOCAL_INPUTS = (
+    "local_market_data/phase3_feature_research_v1/features_v1/feature_snapshot_v2.parquet",
+    "local_market_data/phase2_simulation_v1/full_universe/primary_simulation_v1/outcomes.jsonl.gz",
+    "local_market_data/phase2_simulation_v1/full_universe/input_release_v1/full_universe_input_manifest.json",
+)
+
+
+@pytest.mark.skipif(not all((REPO / p).is_file() for p in _P3P_LOCAL_INPUTS),
+                    reason="needs the git-ignored local Phase 2 / Phase 3.1 research data (not present in this checkout)")
 def test_29_integration_on_development_bars_reproduces_phase31_and_phase2():
     """TEST ONLY: real scanner + frozen features + frozen simulator on 2025 DEVELOPMENT bars (never prospective,
     never holdout) must reproduce the Phase 3.1 frozen feature values and the Phase 2 primary outcome."""

@@ -40,8 +40,13 @@ def test_full_flow_layout_manifest_and_provenance(tmp_path):
     store = IngestionStore(str(tmp_path))
     assert store.verify_integrity()["ok"]
     # raw and normalized stay distinct: raw keeps provider text verbatim, normalized keys bars by security identity
-    raw = json.loads(next((tmp_path / "raw").rglob("*.json")).read_text(encoding="utf-8"))
-    assert raw["records"] and "security_id" not in raw["records"][0]
+    # rglob order is filesystem-dependent and some chunks legitimately deliver zero records, so inspect a raw file
+    # that has records rather than whichever file happens to be listed first
+    raws = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((tmp_path / "raw").rglob("*.json"))]
+    with_records = [r for r in raws if r.get("records")]
+    assert with_records, "no raw file with records was written"
+    raw = with_records[0]
+    assert "security_id" not in raw["records"][0]
     row = store.query("SELECT security_id, mapping_version, start_utc, open FROM bars LIMIT 1")[0]
     assert row[0].startswith("US:SEC#") and row[1] == "map-v1" and row[2].endswith("+00:00")
     assert "secret" not in mp.read_text(encoding="utf-8").lower().replace("secrets", "")

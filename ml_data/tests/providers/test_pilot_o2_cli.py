@@ -119,16 +119,17 @@ def test_pilot_plan_structure_roster_and_cli_validation(tmp_path: Path) -> None:
         ["--budget", "151", "--dry-run"],
         ["--max-mb", "30", "--dry-run"],
         ["--output-dir", str(Path(__file__).resolve().parents[3]), "--dry-run"],
-        ["--output-dir", r"E:\trading-bot\claude-trading-bot-o2-closeout-v1\sub", "--dry-run"],
-        ["--output-dir", r"E:\trading-bot\local_market_data\x", "--dry-run"],
-        ["--output-dir", r"E:\trading-bot\sealed_2026_test", "--dry-run"],
+        ["--output-dir", str(Path(__file__).resolve().parents[3] / "o2-closeout-v1" / "sub"), "--dry-run"],
+        ["--output-dir", str(tmp_path / "local_market_data" / "x"), "--dry-run"],
+        ["--output-dir", str(tmp_path / "sealed_2026_test"), "--dry-run"],
     ):
         err = io.StringIO()
         code = pilot_o2_cli.run_pilot_o2_cli(bad_args, stdout=io.StringIO(), stderr=err)
         assert code == 1, f"expected refusal for {bad_args}, got {code}"
 
     # Non-archive directories containing substring 'datasets' remain allowed cleanly
-    assert pilot_o2_cli.validate_destination_root(Path(r"E:\trading-bot\datasets_store")).name == "datasets_store"
+    # (a tmp_path location, so the check is the same on Windows and on the Linux CI runners)
+    assert pilot_o2_cli.validate_destination_root(tmp_path / "datasets_store").name == "datasets_store"
 
 
 def test_preflight_and_dry_run_never_touch_network_or_create_output_dir(tmp_path: Path) -> None:
@@ -422,7 +423,13 @@ def test_non_temp_persistent_root_and_shared_gate_env(tmp_path: Path, monkeypatc
         ),
     )
 
-    outside_dir = Path(tempfile.gettempdir()).resolve().parent / f"_pilot_cli_nontemp_test_{os.getpid()}"
+    # A root outside the system temp dir. Point tempfile at a private "temp" under tmp_path so a sibling
+    # directory is non-temporary on every platform; the parent of the real temp dir (e.g. "/" on Linux CI)
+    # is not writable on the runners.
+    fake_system_tmp = tmp_path / "system_tmp"
+    fake_system_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(fake_system_tmp))
+    outside_dir = tmp_path / f"pilot_cli_nontemp_root_{os.getpid()}"
     shared_gate_env_dir = tmp_path / "shared_env_gate"
     if outside_dir.exists():
         shutil.rmtree(outside_dir)
