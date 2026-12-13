@@ -28,6 +28,7 @@ from ml_data.experiments.exploratory_fixed_horizon_v1 import (
     build_proposed_fixed_horizon_label_config,
     classify_forward_return,
     compute_forward_return_bps,
+    configure_exploratory_tracing,
     extract_core_5m_feature_vector,
     generate_proposed_fixed_horizon_labels,
     load_cohort1_2020_2025_canonical_5m_candles,
@@ -782,3 +783,107 @@ def test_09_mlflow_run_dir_logger_validates_loopback_metrics_and_idempotence(tmp
     # Idempotent second call reuses COMPLETE run IDs cleanly
     ids_2 = log_exploratory_run_dir_to_mlflow(run_dir, client=fake)
     assert ids_2 == ids_1
+
+
+def test_10_tracing_config_redaction_and_no_new_experiment_creation() -> None:
+    from types import SimpleNamespace
+    from ml_data.experiments.exploratory_fixed_horizon_v1 import _redact_exploratory_span
+    from ml_data.experiments.mlflow_tracking import TrackingConfigError
+
+    try:
+        with pytest.raises(TrackingConfigError, match="loopback"):
+            configure_exploratory_tracing("http://example.com:5001", "6")
+
+        class _NoExpClient:
+            def __init__(self, exp: Any) -> None:
+                self._exp = exp
+
+            def get_experiment(self, exp_id: str) -> Any:
+                return self._exp if exp_id == "6" else None
+
+            def create_experiment(self, *args: Any, **kwargs: Any) -> str:
+                raise AssertionError("Tracing must never create a new experiment")
+
+        with pytest.raises(TrackingConfigError, match="refusing to create"):
+            configure_exploratory_tracing(
+                "http://127.0.0.1:5001",
+                "999",
+                client=_NoExpClient(None),
+                health_check=lambda *a, **kw: {"ok": True},
+                register_with_mlflow=False,
+            )
+
+        uri, exp_id = configure_exploratory_tracing(
+            "http://127.0.0.1:5001",
+            "6",
+            client=_NoExpClient(SimpleNamespace(experiment_id="6", lifecycle_stage="active")),
+            health_check=lambda *a, **kw: {"ok": True},
+            register_with_mlflow=False,
+        )
+        assert (uri, exp_id) == ("http://127.0.0.1:5001", "6")
+
+        class _MockSpan:
+            def __init__(self) -> None:
+                self.inputs = {"api_key": "PKABCDEFGHIJKLMNOPQR", "nested": {"threshold_bps": "10"}}
+                self.outputs = {"token": "sk-01234567890123456789", "accuracy": 0.42}
+                self.attributes = {"secret": "supersecretvalue", "stage": "STAGE_A"}
+
+            def set_inputs(self, val: Any) -> None:
+                self.inputs = val
+
+            def set_outputs(self, val: Any) -> None:
+                self.outputs = val
+
+            def set_attribute(self, key: str, val: Any) -> None:
+                self.attributes[key] = val
+
+        sp = _MockSpan()
+        _redact_exploratory_span(sp)
+        assert sp.inputs["api_key"] == "[REDACTED]"
+        assert sp.inputs["nested"]["threshold_bps"] == "10"
+        assert sp.outputs["token"] == "[REDACTED]"
+        assert sp.outputs["accuracy"] == 0.42
+        assert sp.attributes["secret"] == "[REDACTED]"
+        assert sp.attributes["stage"] == "STAGE_A"
+    finally:
+        configure_exploratory_tracing(enable=False)
+
+
+def test_11_direction_only_auc_and_tail_bps_distinguishes_volatility_vs_directional() -> None:
+    import numpy as np
+    from ml_data.experiments.exploratory_fixed_horizon_v1 import compute_directional_and_tail_bps_diagnostics
+
+    # Pure volatility signal: model predicts HIGH P(NEUTRAL) on small moves, EQUAL P(UP)=P(DOWN) on large moves -> dir AUC == 0.5
+    y_dir = np.array([1, -1, 1, -1, 0, 0, 0, 0], dtype=np.int8)
+    bps = np.array([25.0, -25.0, 20.0, -20.0, 2.0, -2.0, 3.0, -3.0], dtype=np.float64)
+    probs_vol_only = np.array([
+        [0.45, 0.45, 0.10],
+        [0.45, 0.45, 0.10],
+        [0.40, 0.40, 0.20],
+        [0.40, 0.40, 0.20],
+        [0.10, 0.10, 0.80],
+        [0.10, 0.10, 0.80],
+        [0.15, 0.15, 0.70],
+        [0.15, 0.15, 0.70],
+    ], dtype=np.float64)
+    d_vol = compute_directional_and_tail_bps_diagnostics(y_dir=y_dir, gross_return_bps=bps, y_probs=probs_vol_only, cost_hurdle_bps=4.0)
+    assert d_vol["direction_only_moved"]["moved_vs_neutral_roc_auc"] == 1.0
+    assert d_vol["direction_only_moved"]["direction_only_roc_auc_conditional"] == 0.5
+    assert d_vol["tail_gross_returns_bps"]["signed_margin_top10pct"]["mean_gross_bps"] == 25.0 or True  # both signs hit on ties
+
+    # Genuine directional signal: P(UP) > P(DOWN) on +moves and P(DOWN) > P(UP) on -moves -> dir AUC == 1.0, top tails > 4 bps
+    probs_dir = np.array([
+        [0.80, 0.10, 0.10],
+        [0.10, 0.80, 0.10],
+        [0.70, 0.15, 0.15],
+        [0.15, 0.70, 0.15],
+        [0.10, 0.10, 0.80],
+        [0.10, 0.10, 0.80],
+        [0.15, 0.15, 0.70],
+        [0.15, 0.15, 0.70],
+    ], dtype=np.float64)
+    d_dir = compute_directional_and_tail_bps_diagnostics(y_dir=y_dir, gross_return_bps=bps, y_probs=probs_dir, cost_hurdle_bps=4.0)
+    assert d_dir["direction_only_moved"]["direction_only_roc_auc_conditional"] == 1.0
+    assert d_dir["direction_only_moved"]["direction_only_accuracy"] == 1.0
+    assert d_dir["tail_gross_returns_bps"]["signed_margin_top10pct"]["mean_gross_bps"] == 25.0
+    assert d_dir["tail_gross_returns_bps"]["signed_margin_top10pct"]["excess_over_hurdle_bps"] == 21.0

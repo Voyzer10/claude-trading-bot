@@ -17,13 +17,15 @@ import gc
 import json
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 import re
+import subprocess
 import time
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -103,6 +105,128 @@ UNAPPROVED_CANDIDATE_THRESHOLDS_BPS: Tuple[Decimal, ...] = (
 # OD-EXP-MODEL-01: Use the 23 verified causal 5m features; MTF (15m/1h) deferred until aligned contracts verified.
 CORE_5M_FEATURE_NAMES: Tuple[str, ...] = tuple(n for n in FEATURE_NAMES if not n.startswith("mtf_"))
 DEFERRED_MTF_FEATURE_NAMES: Tuple[str, ...] = tuple(n for n in FEATURE_NAMES if n.startswith("mtf_"))
+
+_TRACING_DEFAULT_URI = "http://127.0.0.1:5001"
+_TRACING_DEFAULT_EXPERIMENT_ID = "6"
+_TRACING_ENABLED = False
+_TRACING_STATE: Dict[str, str] = {}
+
+
+def _import_mlflow_safe() -> Any:
+    """Import MLflow lazily with telemetry and agent hints disabled."""
+    from . import mlflow_tracking as mt  # noqa: PLC0415
+
+    return mt._mlflow()
+
+
+def _redact_trace_payload(obj: Any, key: str = "") -> Any:
+    """Recursively redact secret-looking keys/values before trace spans leave this process."""
+    from . import mlflow_tracking as mt  # noqa: PLC0415
+
+    return mt.redact(obj, key=key)
+
+
+def _redact_exploratory_span(span: Any) -> None:
+    """MLflow span processor redacting inputs, outputs, and attributes via public LiveSpan setters."""
+    if getattr(span, "inputs", None) is not None:
+        span.set_inputs(_redact_trace_payload(span.inputs))
+    if getattr(span, "outputs", None) is not None:
+        span.set_outputs(_redact_trace_payload(span.outputs))
+    attrs = getattr(span, "attributes", None)
+    if isinstance(attrs, Mapping):
+        for k, v in list(attrs.items()):
+            redacted = _redact_trace_payload(v, key=str(k))
+            if redacted != v:
+                span.set_attribute(str(k), redacted)
+
+
+def configure_exploratory_tracing(
+    tracking_uri: Optional[str] = None,
+    experiment_id: Optional[str] = None,
+    *,
+    enable: bool = True,
+    client: Any = None,
+    health_check: Optional[Callable[..., Dict[str, Any]]] = None,
+    register_with_mlflow: bool = True,
+) -> Tuple[str, str]:
+    """Configure loopback MLflow tracing onto existing experiment_id='6' (never creates a new experiment)."""
+    global _TRACING_ENABLED
+    from . import mlflow_tracking as mt  # noqa: PLC0415
+
+    if not enable:
+        _TRACING_ENABLED = False
+        _TRACING_STATE.clear()
+        return ("", "")
+
+    uri = (tracking_uri or os.environ.get("MLFLOW_TRACKING_URI") or _TRACING_DEFAULT_URI).strip()
+    mt.validate_tracking_uri(uri)
+    exp_id = str(experiment_id or os.environ.get("MLFLOW_EXPERIMENT_ID") or _TRACING_DEFAULT_EXPERIMENT_ID).strip()
+    if not exp_id:
+        raise mt.TrackingConfigError("experiment_id must be non-empty; refusing to create a new experiment")
+
+    (health_check or mt.check_server)(uri, timeout_s=5.0, retries=2)
+    mlflow = _import_mlflow_safe()
+    if client is None:
+        from mlflow.tracking import MlflowClient  # noqa: PLC0415
+
+        client = MlflowClient(tracking_uri=uri)
+
+    exp = client.get_experiment(exp_id)
+    if exp is None or getattr(exp, "lifecycle_stage", "active") != "active":
+        raise mt.TrackingConfigError(
+            f"Existing active MLflow experiment_id={exp_id!r} not found at {uri}; refusing to create a new experiment"
+        )
+
+    if register_with_mlflow:
+        mlflow.set_tracking_uri(uri)
+        mlflow.set_experiment(experiment_id=exp_id)
+        mlflow.tracing.enable()
+        mlflow.tracing.configure(span_processors=[_redact_exploratory_span])
+
+    _TRACING_ENABLED = True
+    _TRACING_STATE["tracking_uri"] = uri
+    _TRACING_STATE["experiment_id"] = exp_id
+    return uri, exp_id
+
+
+@contextmanager
+def _exploratory_span(
+    name: str,
+    *,
+    span_type: str = "UNKNOWN",
+    inputs: Optional[Mapping[str, Any]] = None,
+    attributes: Optional[Mapping[str, Any]] = None,
+) -> Iterator[Any]:
+    """Start an MLflow child/root span only when tracing is explicitly enabled."""
+    if not _TRACING_ENABLED:
+        yield None
+        return
+    mlflow = _import_mlflow_safe()
+    with mlflow.start_span(name=name, span_type=span_type) as span:
+        if inputs is not None:
+            span.set_inputs(_redact_trace_payload(dict(inputs)))
+        if attributes:
+            for ak, av in _redact_trace_payload(dict(attributes)).items():
+                span.set_attribute(str(ak), av)
+        yield span
+
+
+def _compact_eval_summary(eval_block: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for model_key in ("majority_baseline", "logistic_regression"):
+        m = eval_block.get(model_key, {})
+        out[model_key] = {
+            "n_samples": m.get("n_samples"),
+            "accuracy": m.get("accuracy"),
+            "balanced_accuracy": m.get("balanced_accuracy"),
+            "macro_f1": m.get("macro_f1"),
+            "roc_auc_ovr_macro": m.get("roc_auc_ovr_macro"),
+            "pr_auc_ovr_macro": m.get("pr_auc_ovr_macro"),
+            "brier_score": m.get("brier_score"),
+            "ece": m.get("ece"),
+        }
+    return out
+
 
 _PROHIBITED_V6_PROFILE_IDS = frozenset({"phase2-us-equity-cohort1"})
 _YEAR_2026_PLUS_RE = re.compile(r"(?:^|[_/\-])(?:202[6-9]|20[3-9][0-9])(?:$|[_/\-])")
@@ -852,6 +976,177 @@ def load_cohort1_2020_2025_canonical_5m_candles(artifact: DatasetValidationArtif
     return candles
 
 
+def _git_code_provenance(repo_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Capture non-fatal Git HEAD and dirtiness metadata for exploratory run provenance."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        commit = head.stdout.strip() if head.returncode == 0 and head.stdout.strip() else None
+        st = subprocess.run(
+            ["git", "status", "--short", "--", "ml_data/experiments/exploratory_fixed_horizon_v1.py"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        dirty = bool(st.stdout.strip()) if st.returncode == 0 else None
+    except Exception:
+        return {"code_git_commit": None, "code_git_dirty": None}
+    return {"code_git_commit": commit, "code_git_dirty": dirty}
+
+
+def compute_directional_and_tail_bps_diagnostics(
+    *,
+    y_dir: Sequence[int] | np.ndarray,
+    gross_return_bps: Sequence[float] | np.ndarray,
+    y_probs: Sequence[Sequence[float]] | np.ndarray,  # ordered (+1, -1, 0)
+    cost_hurdle_bps: float = 4.0,
+) -> Dict[str, Any]:
+    """Measure conditional UP-vs-DOWN AUC strictly on moved bars and gross tail bps vs a 4 bps cost hurdle."""
+    y_arr = np.asarray(y_dir, dtype=np.int8)
+    bps_arr = np.asarray(gross_return_bps, dtype=np.float64)
+    probs = np.maximum(0.0, np.asarray(y_probs, dtype=np.float64))
+    n = int(len(y_arr))
+    if n == 0 or len(bps_arr) != n or probs.shape != (n, 3):
+        raise ValueError("y_dir, gross_return_bps, and (N,3) y_probs must be non-empty and aligned")
+
+    row_sums = probs.sum(axis=1, keepdims=True)
+    probs = probs / np.where(row_sums > 0.0, row_sums, 1.0)
+    p_up = probs[:, 0]
+    p_down = probs[:, 1]
+    p_neutral = probs[:, 2]
+
+    # 1) Direction-only evaluation strictly on samples that actually moved (y_dir != 0)
+    moved_mask = y_arr != 0
+    n_moved = int(np.sum(moved_mask))
+    n_up = int(np.sum(y_arr == 1))
+    n_down = int(np.sum(y_arr == -1))
+
+    moved_vs_neutral_auc = _binary_roc_auc(moved_mask.astype(np.int8), 1.0 - p_neutral)
+    if n_moved > 0 and n_up > 0 and n_down > 0:
+        ym_up = (y_arr[moved_mask] == 1).astype(np.int8)
+        ym_dn = (y_arr[moved_mask] == -1).astype(np.int8)
+        pu_m = p_up[moved_mask]
+        pd_m = p_down[moved_mask]
+        dir_sum = pu_m + pd_m
+        p_up_cond = np.where(dir_sum > 0.0, pu_m / np.where(dir_sum > 0.0, dir_sum, 1.0), 0.5)
+        margin_m = pu_m - pd_m
+        dir_auc_cond = _binary_roc_auc(ym_up, p_up_cond)
+        dir_auc_margin = _binary_roc_auc(ym_up, margin_m)
+        dir_pr_up = _binary_pr_auc(ym_up, p_up_cond)
+        dir_pr_dn = _binary_pr_auc(ym_dn, 1.0 - p_up_cond)
+        pred_up = pu_m >= pd_m
+        dir_acc_moved = float(np.mean(pred_up == (y_arr[moved_mask] == 1)))
+    else:
+        dir_auc_cond = None
+        dir_auc_margin = None
+        dir_pr_up = None
+        dir_pr_dn = None
+        dir_acc_moved = None
+
+    # 2) Money / gross return in bps on highest-confidence 5% and 10% predictions vs 4 bps hurdle
+    sign_pred = np.where(p_up >= p_down, 1.0, -1.0)
+    signed_bps_all = sign_pred * bps_arr
+    abs_margin = np.abs(p_up - p_down)
+    non_neutral_score = 1.0 - p_neutral
+
+    def _summarize_slice(trade_bps: np.ndarray, idx: np.ndarray, trade_is_long: np.ndarray) -> Dict[str, Any]:
+        sel_bps = trade_bps[idx]
+        sel_y = y_arr[idx]
+        sel_long = trade_is_long[idx]
+        mv = sel_y != 0
+        mv_acc: Optional[float] = None
+        if int(np.sum(mv)) > 0:
+            expected_long = sel_y[mv] == 1
+            mv_acc = float(np.mean(sel_long[mv] == expected_long))
+        mean_bps = float(np.mean(sel_bps))
+        return {
+            "count": int(len(idx)),
+            "fraction": float(len(idx) / n),
+            "mean_gross_bps": mean_bps,
+            "median_gross_bps": float(np.median(sel_bps)),
+            "std_gross_bps": float(np.std(sel_bps)),
+            "excess_over_hurdle_bps": mean_bps - float(cost_hurdle_bps),
+            "win_rate_gt_0bps": float(np.mean(sel_bps > 0.0)),
+            "win_rate_gt_hurdle": float(np.mean(sel_bps > float(cost_hurdle_bps))),
+            "long_fraction": float(np.mean(sel_long)),
+            "direction_accuracy_on_moved": mv_acc,
+        }
+
+    tail_buckets: Dict[str, Dict[str, Any]] = {
+        "unconditional_all_long": {
+            "count": n,
+            "mean_gross_bps": float(np.mean(bps_arr)),
+            "median_gross_bps": float(np.median(bps_arr)),
+            "excess_over_hurdle_bps": float(np.mean(bps_arr)) - float(cost_hurdle_bps),
+        },
+        "unconditional_all_model_sign": {
+            "count": n,
+            "mean_gross_bps": float(np.mean(signed_bps_all)),
+            "median_gross_bps": float(np.median(signed_bps_all)),
+            "excess_over_hurdle_bps": float(np.mean(signed_bps_all)) - float(cost_hurdle_bps),
+            "long_fraction": float(np.mean(sign_pred > 0.0)),
+        },
+    }
+
+    order_margin = np.argsort(-abs_margin, kind="stable")
+    order_up = np.argsort(-p_up, kind="stable")
+    order_dn = np.argsort(-p_down, kind="stable")
+    order_nn = np.argsort(-non_neutral_score, kind="stable")
+    all_long = np.ones(n, dtype=bool)
+    all_short = np.zeros(n, dtype=bool)
+    pred_long_mask = sign_pred > 0.0
+
+    for pct in (5, 10):
+        k = max(1, min(n, int(round(n * (pct / 100.0)))))
+        tail_buckets[f"signed_margin_top{pct}pct"] = _summarize_slice(signed_bps_all, order_margin[:k], pred_long_mask)
+        tail_buckets[f"long_p_up_top{pct}pct"] = _summarize_slice(bps_arr, order_up[:k], all_long)
+        tail_buckets[f"short_p_down_top{pct}pct"] = _summarize_slice(-bps_arr, order_dn[:k], all_short)
+        tail_buckets[f"non_neutral_top{pct}pct"] = _summarize_slice(signed_bps_all, order_nn[:k], pred_long_mask)
+
+    return {
+        "diagnostic_only_not_stage_b_backtest": True,
+        "cost_hurdle_bps": float(cost_hurdle_bps),
+        "n_samples": n,
+        "direction_only_moved": {
+            "moved_count": n_moved,
+            "n_up": n_up,
+            "n_down": n_down,
+            "moved_fraction": float(n_moved / n),
+            "direction_only_roc_auc_conditional": dir_auc_cond,
+            "direction_only_roc_auc_margin": dir_auc_margin,
+            "direction_only_pr_auc_up": dir_pr_up,
+            "direction_only_pr_auc_down": dir_pr_dn,
+            "direction_only_accuracy": dir_acc_moved,
+            "moved_vs_neutral_roc_auc": moved_vs_neutral_auc,
+        },
+        "tail_gross_returns_bps": tail_buckets,
+    }
+
+
+def _evaluate_model_directional_diagnostics(
+    model: SoftmaxLinearModel,
+    xs_arr: np.ndarray,
+    yds_arr: np.ndarray,
+    bps_arr: np.ndarray,
+    *,
+    cost_hurdle_bps: float = 4.0,
+) -> Dict[str, Any]:
+    probs_np = _predict_softmax_numpy(model, xs_arr)
+    return compute_directional_and_tail_bps_diagnostics(
+        y_dir=yds_arr,
+        gross_return_bps=bps_arr,
+        y_probs=probs_np,
+        cost_hurdle_bps=cost_hurdle_bps,
+    )
+
+
 def persist_exploratory_run_outputs(
     *,
     result: Mapping[str, Any],
@@ -866,6 +1161,7 @@ def persist_exploratory_run_outputs(
     for sub in ("validation", "models", "predictions", "metrics"):
         (root / sub).mkdir(parents=True, exist_ok=True)
 
+    prov = _git_code_provenance()
     (root / "experiment_config.json").write_text(
         json.dumps(
             {
@@ -877,6 +1173,8 @@ def persist_exploratory_run_outputs(
                 "deferred_models": result["deferred_models"],
                 "validation_artifact_sha256": validation_artifact_sha256,
                 "archive_rights_clearance_doc": rights_doc_path,
+                "code_git_commit": prov["code_git_commit"],
+                "code_git_dirty": prov["code_git_dirty"],
                 "registered_as_production_model": False,
             },
             indent=2,
@@ -917,6 +1215,11 @@ def persist_exploratory_run_outputs(
         json.dumps({"val_2024": result["val_2024"], "test_2025": result["test_2025"]}, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    if "directional_diagnostics" in result:
+        (root / "metrics" / "directional_diagnostics.json").write_text(
+            json.dumps(result["directional_diagnostics"], indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
     (root / "predictions" / "oos_prediction_overview.json").write_text(
         json.dumps(
             {
@@ -1120,6 +1423,8 @@ def _predict_softmax_numpy(model: SoftmaxLinearModel, X_arr: np.ndarray) -> np.n
 
 def _iter_cohort1_candles_by_instrument(
     artifact: DatasetValidationArtifact,
+    *,
+    min_year: Optional[int] = None,
 ) -> Iterable[Tuple[str, List[CanonicalCandle]]]:
     """Stream canonical 5m candles grouped cleanly by instrument component across verified 2020-2025 manifests."""
     validate_2020_2025_validation_artifact_scope(artifact)
@@ -1137,7 +1442,12 @@ def _iter_cohort1_candles_by_instrument(
         if ra != rb:
             parent[rb] = ra
 
+    yr_pat = re.compile(r"pilot_[a-z]+_(20[0-9]{2})_can_5m/v1\.json$")
     for mp in artifact.canonical_manifest_paths:
+        if min_year is not None:
+            ym = yr_pat.search(mp.replace("\\", "/"))
+            if ym and int(ym.group(1)) < min_year:
+                continue
         man = verify_manifest(mp)
         manifest_infos.append((mp, man))
         iids = tuple(sorted(set(man.instrument_ids))) or (f"__MANIFEST__:{mp}",)
@@ -1156,6 +1466,7 @@ def _iter_cohort1_candles_by_instrument(
 
     seen_files: Set[str] = set()
     seen_instruments: Set[str] = set()
+    min_start_utc = datetime(min_year, 1, 1, 0, 0, tzinfo=UTC) if min_year is not None else TRAIN_START_UTC
     for rep_key in sorted(groups.keys()):
         by_inst: Dict[str, Dict[datetime, CanonicalCandle]] = {}
         for _, man in groups[rep_key]:
@@ -1165,7 +1476,7 @@ def _iter_cohort1_candles_by_instrument(
                     continue
                 seen_files.add(norm_fp)
                 for c in read_candles_parquet(fpath):
-                    if c.timestamp_start_utc < TRAIN_START_UTC or c.timestamp_end_utc >= HOLDOUT_START_UTC:
+                    if c.timestamp_start_utc < min_start_utc or c.timestamp_end_utc >= HOLDOUT_START_UTC:
                         continue
                     inst_map = by_inst.setdefault(c.instrument_id, {})
                     if c.timestamp_start_utc not in inst_map:
@@ -1184,6 +1495,7 @@ class _SplitAccumulator:
     xs_chunks: List[np.ndarray]
     y_dir_chunks: List[np.ndarray]
     y_idx_chunks: List[np.ndarray]
+    bps_chunks: List[np.ndarray]
     ts_us_chunks: List[np.ndarray]
     inst_chunks: List[np.ndarray]
     count: int = 0
@@ -1196,6 +1508,7 @@ class _SplitAccumulator:
         rows: List[Tuple[float, ...]],
         y_dirs: List[int],
         y_idxs: List[int],
+        bps_vals: List[float],
         ts_uss: List[int],
         inst_code: int,
         min_d: datetime,
@@ -1208,6 +1521,7 @@ class _SplitAccumulator:
         self.xs_chunks.append(np.asarray(rows, dtype=np.float64))
         self.y_dir_chunks.append(np.asarray(y_dirs, dtype=np.int8))
         self.y_idx_chunks.append(np.asarray(y_idxs, dtype=np.int8))
+        self.bps_chunks.append(np.asarray(bps_vals, dtype=np.float64))
         self.ts_us_chunks.append(np.asarray(ts_uss, dtype=np.int64))
         self.inst_chunks.append(np.full(n, inst_code, dtype=np.uint16))
         self.count += n
@@ -1218,15 +1532,17 @@ class _SplitAccumulator:
     def finalize_sorted(
         self,
         inst_list: Sequence[str],
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str], List[datetime]]:
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[str], List[datetime]]:
         X_all = np.vstack(self.xs_chunks)
         y_dir_all = np.concatenate(self.y_dir_chunks)
         y_idx_all = np.concatenate(self.y_idx_chunks)
+        bps_all = np.concatenate(self.bps_chunks)
         ts_all = np.concatenate(self.ts_us_chunks)
         inst_codes = np.concatenate(self.inst_chunks)
         self.xs_chunks.clear()
         self.y_dir_chunks.clear()
         self.y_idx_chunks.clear()
+        self.bps_chunks.clear()
         self.ts_us_chunks.clear()
         self.inst_chunks.clear()
 
@@ -1240,6 +1556,7 @@ class _SplitAccumulator:
         X_sorted = X_all[order]
         y_dir_sorted = y_dir_all[order]
         y_idx_sorted = y_idx_all[order]
+        bps_sorted = bps_all[order]
         ts_sorted = ts_all[order]
         inst_sorted_codes = inst_codes[order]
 
@@ -1252,7 +1569,177 @@ class _SplitAccumulator:
                 ts_cache[u] = dt
             tss.append(dt)
         insts = [inst_list[c] for c in inst_sorted_codes.tolist()]
-        return X_sorted, y_dir_sorted, y_idx_sorted, insts, tss
+        return X_sorted, y_dir_sorted, y_idx_sorted, bps_sorted, insts, tss
+
+
+def _collect_split_buffers(
+    instrument_batches: Iterable[Tuple[str, Sequence[CanonicalCandle]]],
+    *,
+    label_cfg: LabelConfig,
+    verify_calendar: bool,
+    include_train: bool = True,
+    verbose_progress: bool = False,
+) -> Dict[str, Any]:
+    """Stream per-instrument features and labels cleanly into chronological train/val/test NumPy buffers."""
+    engine = LabelEngine(config=label_cfg)
+    embargo_delta = DEFAULT_EMBARGO_DELTA
+    val_embargo_end = VAL_START_UTC + embargo_delta
+    test_embargo_end = TEST_START_UTC + embargo_delta
+
+    tr_acc = _SplitAccumulator([], [], [], [], [], [])
+    val_acc = _SplitAccumulator([], [], [], [], [], [])
+    te_acc = _SplitAccumulator([], [], [], [], [], [])
+    purged_tv = 0
+    purged_vt = 0
+    emb_val = 0
+    emb_test = 0
+    inst_list: List[str] = []
+    inst_to_code: Dict[str, int] = {}
+
+    for batch_idx, (iid, inst_candles) in enumerate(instrument_batches, start=1):
+        if not inst_candles:
+            continue
+        for c in inst_candles:
+            if c.timestamp_start_utc >= HOLDOUT_START_UTC or c.timestamp_end_utc >= HOLDOUT_START_UTC:
+                raise ValidationProtocolError(
+                    f"2026+ sealed holdout bar rejected ({c.instrument_id}@{c.timestamp_end_utc.isoformat()})"
+                )
+
+        # Keep MTF deferred per OD-EXP-MODEL-01 while enforcing 23 core 5m warmup + CA guards
+        pairs = compute_point_in_time_feature_rows(
+            inst_candles,
+            candles_15m=(),
+            candles_1h=(),
+            verify_calendar=verify_calendar,
+        )
+        feat_by_ts: Dict[datetime, Tuple[float, ...]] = {}
+        for c, frow in pairs:
+            vec_t = _extract_core_5m_vector_from_row(frow)
+            if vec_t is not None:
+                feat_by_ts[c.timestamp_end_utc.astimezone(UTC)] = vec_t
+        del pairs
+
+        inst_labels = engine.generate(inst_candles)
+        del inst_candles
+
+        if iid not in inst_to_code:
+            inst_to_code[iid] = len(inst_list)
+            inst_list.append(iid)
+        code = inst_to_code[iid]
+
+        tr_r: List[Tuple[float, ...]] = []
+        tr_d: List[int] = []
+        tr_i: List[int] = []
+        tr_b: List[float] = []
+        tr_t: List[int] = []
+        tr_min_d = tr_max_d = tr_max_a = None
+
+        va_r: List[Tuple[float, ...]] = []
+        va_d: List[int] = []
+        va_i: List[int] = []
+        va_b: List[float] = []
+        va_t: List[int] = []
+        va_min_d = va_max_d = va_max_a = None
+
+        te_r: List[Tuple[float, ...]] = []
+        te_d: List[int] = []
+        te_i: List[int] = []
+        te_b: List[float] = []
+        te_t: List[int] = []
+        te_min_d = te_max_d = te_max_a = None
+
+        for r in inst_labels:
+            if r.completion_status != "COMPLETE":
+                continue
+            dec_key = r.decision_ts_utc.astimezone(UTC)
+            fvec = feat_by_ts.get(dec_key)
+            if fvec is None:
+                continue
+            dec, avail = _validate_record_interval(r)
+            if dec >= HOLDOUT_START_UTC or avail >= HOLDOUT_START_UTC:
+                raise ValidationProtocolError(
+                    f"SEALED_COUNT_ONLY violation: accessible record touches >= {HOLDOUT_START_UTC.isoformat()} "
+                    f"({r.instrument_id}@{dec.isoformat()}, avail={avail.isoformat()})"
+                )
+            if r.direction not in _CLASSES or r.gross_return is None:
+                raise ValidationProtocolError(
+                    f"Complete record {r.instrument_id}@{dec.isoformat()} missing target values"
+                )
+            dir_val = int(r.direction)
+            cls_idx = _CLS_TO_IDX[dir_val]
+            ret_bps = float(r.gross_return) * 10000.0
+            ts_us = _dt_to_us(dec)
+
+            if TRAIN_START_UTC <= dec < VAL_START_UTC:
+                if avail >= VAL_START_UTC:
+                    purged_tv += 1
+                    continue
+                if include_train:
+                    tr_r.append(fvec)
+                    tr_d.append(dir_val)
+                    tr_i.append(cls_idx)
+                    tr_b.append(ret_bps)
+                    tr_t.append(ts_us)
+                    tr_min_d = dec if tr_min_d is None or dec < tr_min_d else tr_min_d
+                    tr_max_d = dec if tr_max_d is None or dec > tr_max_d else tr_max_d
+                    tr_max_a = avail if tr_max_a is None or avail > tr_max_a else tr_max_a
+            elif VAL_START_UTC <= dec < TEST_START_UTC:
+                if embargo_delta > timedelta(0) and dec < val_embargo_end:
+                    emb_val += 1
+                    continue
+                if avail >= TEST_START_UTC:
+                    purged_vt += 1
+                    continue
+                va_r.append(fvec)
+                va_d.append(dir_val)
+                va_i.append(cls_idx)
+                va_b.append(ret_bps)
+                va_t.append(ts_us)
+                va_min_d = dec if va_min_d is None or dec < va_min_d else va_min_d
+                va_max_d = dec if va_max_d is None or dec > va_max_d else va_max_d
+                va_max_a = avail if va_max_a is None or avail > va_max_a else va_max_a
+            elif TEST_START_UTC <= dec < HOLDOUT_START_UTC:
+                if embargo_delta > timedelta(0) and dec < test_embargo_end:
+                    emb_test += 1
+                    continue
+                te_r.append(fvec)
+                te_d.append(dir_val)
+                te_i.append(cls_idx)
+                te_b.append(ret_bps)
+                te_t.append(ts_us)
+                te_min_d = dec if te_min_d is None or dec < te_min_d else te_min_d
+                te_max_d = dec if te_max_d is None or dec > te_max_d else te_max_d
+                te_max_a = avail if te_max_a is None or avail > te_max_a else te_max_a
+            else:
+                raise ValidationProtocolError(f"Record decision_ts_utc {dec.isoformat()} outside 2020-2025 bounds")
+
+        if include_train and tr_r and tr_min_d is not None and tr_max_d is not None and tr_max_a is not None:
+            tr_acc.append_chunk(tr_r, tr_d, tr_i, tr_b, tr_t, code, tr_min_d, tr_max_d, tr_max_a)
+        if va_r and va_min_d is not None and va_max_d is not None and va_max_a is not None:
+            val_acc.append_chunk(va_r, va_d, va_i, va_b, va_t, code, va_min_d, va_max_d, va_max_a)
+        if te_r and te_min_d is not None and te_max_d is not None and te_max_a is not None:
+            te_acc.append_chunk(te_r, te_d, te_i, te_b, te_t, code, te_min_d, te_max_d, te_max_a)
+
+        if verbose_progress:
+            print(
+                f"[{batch_idx}] {iid}: train+={len(tr_r)}, val+={len(va_r)}, test+={len(te_r)}",
+                flush=True,
+            )
+
+        del inst_labels, feat_by_ts, tr_r, tr_d, tr_i, tr_b, tr_t, va_r, va_d, va_i, va_b, va_t, te_r, te_d, te_i, te_b, te_t
+        gc.collect()
+
+    return {
+        "tr_acc": tr_acc,
+        "val_acc": val_acc,
+        "te_acc": te_acc,
+        "purged_tv": purged_tv,
+        "purged_vt": purged_vt,
+        "emb_val": emb_val,
+        "emb_test": emb_test,
+        "embargo_delta": embargo_delta,
+        "inst_list": inst_list,
+    }
 
 
 def _run_exploratory_stream(
@@ -1297,264 +1784,254 @@ def _run_exploratory_stream(
         sensitivity_15bps=sensitivity_15bps,
         manifest_sha256=(verified_art.artifact_sha256 if verified_art else None),
     )
-    engine = LabelEngine(config=label_cfg)
     embargo_delta = DEFAULT_EMBARGO_DELTA
-    val_embargo_end = VAL_START_UTC + embargo_delta
-    test_embargo_end = TEST_START_UTC + embargo_delta
 
-    tr_acc = _SplitAccumulator([], [], [], [], [])
-    val_acc = _SplitAccumulator([], [], [], [], [])
-    te_acc = _SplitAccumulator([], [], [], [], [])
-    purged_tv = 0
-    purged_vt = 0
-    emb_val = 0
-    emb_test = 0
-    inst_list: List[str] = []
-    inst_to_code: Dict[str, int] = {}
-
-    for batch_idx, (iid, inst_candles) in enumerate(instrument_batches, start=1):
-        if not inst_candles:
-            continue
-        for c in inst_candles:
-            if c.timestamp_start_utc >= HOLDOUT_START_UTC or c.timestamp_end_utc >= HOLDOUT_START_UTC:
-                raise ValidationProtocolError(
-                    f"2026+ sealed holdout bar rejected ({c.instrument_id}@{c.timestamp_end_utc.isoformat()})"
-                )
-
-        # Keep MTF deferred per OD-EXP-MODEL-01 while enforcing 23 core 5m warmup + CA guards
-        pairs = compute_point_in_time_feature_rows(
-            inst_candles,
-            candles_15m=(),
-            candles_1h=(),
-            verify_calendar=(not synthetic_test_mode),
-        )
-        feat_by_ts: Dict[datetime, Tuple[float, ...]] = {}
-        for c, frow in pairs:
-            vec_t = _extract_core_5m_vector_from_row(frow)
-            if vec_t is not None:
-                feat_by_ts[c.timestamp_end_utc.astimezone(UTC)] = vec_t
-        del pairs
-
-        inst_labels = engine.generate(inst_candles)
-        del inst_candles
-
-        if iid not in inst_to_code:
-            inst_to_code[iid] = len(inst_list)
-            inst_list.append(iid)
-        code = inst_to_code[iid]
-
-        tr_r: List[Tuple[float, ...]] = []
-        tr_d: List[int] = []
-        tr_i: List[int] = []
-        tr_t: List[int] = []
-        tr_min_d = tr_max_d = tr_max_a = None
-
-        va_r: List[Tuple[float, ...]] = []
-        va_d: List[int] = []
-        va_i: List[int] = []
-        va_t: List[int] = []
-        va_min_d = va_max_d = va_max_a = None
-
-        te_r: List[Tuple[float, ...]] = []
-        te_d: List[int] = []
-        te_i: List[int] = []
-        te_t: List[int] = []
-        te_min_d = te_max_d = te_max_a = None
-
-        for r in inst_labels:
-            if r.completion_status != "COMPLETE":
-                continue
-            dec_key = r.decision_ts_utc.astimezone(UTC)
-            fvec = feat_by_ts.get(dec_key)
-            if fvec is None:
-                continue
-            dec, avail = _validate_record_interval(r)
-            if dec >= HOLDOUT_START_UTC or avail >= HOLDOUT_START_UTC:
-                raise ValidationProtocolError(
-                    f"SEALED_COUNT_ONLY violation: accessible record touches >= {HOLDOUT_START_UTC.isoformat()} "
-                    f"({r.instrument_id}@{dec.isoformat()}, avail={avail.isoformat()})"
-                )
-            if r.direction not in _CLASSES or r.gross_return is None:
-                raise ValidationProtocolError(
-                    f"Complete record {r.instrument_id}@{dec.isoformat()} missing target values"
-                )
-            dir_val = int(r.direction)
-            cls_idx = _CLS_TO_IDX[dir_val]
-            ts_us = _dt_to_us(dec)
-
-            if TRAIN_START_UTC <= dec < VAL_START_UTC:
-                if avail >= VAL_START_UTC:
-                    purged_tv += 1
-                    continue
-                tr_r.append(fvec)
-                tr_d.append(dir_val)
-                tr_i.append(cls_idx)
-                tr_t.append(ts_us)
-                tr_min_d = dec if tr_min_d is None or dec < tr_min_d else tr_min_d
-                tr_max_d = dec if tr_max_d is None or dec > tr_max_d else tr_max_d
-                tr_max_a = avail if tr_max_a is None or avail > tr_max_a else tr_max_a
-            elif VAL_START_UTC <= dec < TEST_START_UTC:
-                if embargo_delta > timedelta(0) and dec < val_embargo_end:
-                    emb_val += 1
-                    continue
-                if avail >= TEST_START_UTC:
-                    purged_vt += 1
-                    continue
-                va_r.append(fvec)
-                va_d.append(dir_val)
-                va_i.append(cls_idx)
-                va_t.append(ts_us)
-                va_min_d = dec if va_min_d is None or dec < va_min_d else va_min_d
-                va_max_d = dec if va_max_d is None or dec > va_max_d else va_max_d
-                va_max_a = avail if va_max_a is None or avail > va_max_a else va_max_a
-            elif TEST_START_UTC <= dec < HOLDOUT_START_UTC:
-                if embargo_delta > timedelta(0) and dec < test_embargo_end:
-                    emb_test += 1
-                    continue
-                te_r.append(fvec)
-                te_d.append(dir_val)
-                te_i.append(cls_idx)
-                te_t.append(ts_us)
-                te_min_d = dec if te_min_d is None or dec < te_min_d else te_min_d
-                te_max_d = dec if te_max_d is None or dec > te_max_d else te_max_d
-                te_max_a = avail if te_max_a is None or avail > te_max_a else te_max_a
-            else:
-                raise ValidationProtocolError(f"Record decision_ts_utc {dec.isoformat()} outside 2020-2025 bounds")
-
-        if tr_r and tr_min_d is not None and tr_max_d is not None and tr_max_a is not None:
-            tr_acc.append_chunk(tr_r, tr_d, tr_i, tr_t, code, tr_min_d, tr_max_d, tr_max_a)
-        if va_r and va_min_d is not None and va_max_d is not None and va_max_a is not None:
-            val_acc.append_chunk(va_r, va_d, va_i, va_t, code, va_min_d, va_max_d, va_max_a)
-        if te_r and te_min_d is not None and te_max_d is not None and te_max_a is not None:
-            te_acc.append_chunk(te_r, te_d, te_i, te_t, code, te_min_d, te_max_d, te_max_a)
-
-        if verbose_progress:
-            print(
-                f"[{batch_idx}] {iid}: train+={len(tr_r)}, val+={len(va_r)}, test+={len(te_r)}",
-                flush=True,
-            )
-
-        del inst_labels, feat_by_ts, tr_r, tr_d, tr_i, tr_t, va_r, va_d, va_i, va_t, te_r, te_d, te_i, te_t
-        gc.collect()
-
-    if not tr_acc.count or not val_acc.count or not te_acc.count:
-        raise ValidationProtocolError(
-            f"Empty partition in split_plan: train={tr_acc.count}, val={val_acc.count}, test={te_acc.count}"
-        )
-
-    assert tr_acc.max_dec is not None and tr_acc.max_avail is not None
-    assert val_acc.min_dec is not None and val_acc.max_dec is not None and val_acc.max_avail is not None
-    assert te_acc.min_dec is not None and te_acc.max_avail is not None
-    if tr_acc.max_avail >= val_acc.min_dec or tr_acc.max_dec >= val_acc.min_dec:
-        raise LeakageError("Train interval overlaps validation start after purging")
-    prior_max_avail = max(tr_acc.max_avail, val_acc.max_avail)
-    prior_max_dec = max(tr_acc.max_dec, val_acc.max_dec)
-    if prior_max_avail >= te_acc.min_dec or prior_max_dec >= te_acc.min_dec:
-        raise LeakageError("Train/val interval overlaps test start after purging")
-
-    check_preprocessing_leakage(fitted_until_utc=tr_acc.max_dec, train_end_utc=VAL_START_UTC)
-
-    plan_sha = sha256_of_payload(
-        {
-            "experiment_id": EXPERIMENT_ID,
-            "train_count": tr_acc.count,
-            "val_count": val_acc.count,
-            "test_count": te_acc.count,
-            "purged_train_to_val": purged_tv,
-            "purged_val_to_test": purged_vt,
-            "embargoed_into_val": emb_val,
-            "embargoed_into_test": emb_test,
-            "excluded_incomplete": 0,
-            "embargo_delta_seconds": int(embargo_delta.total_seconds()),
-        }
-    )
-
-    tr_x_arr, tr_yd_arr, tr_yi_arr, _, _ = tr_acc.finalize_sorted(inst_list)
-    counts_tr = [int(np.sum(tr_yd_arr == c)) for c in _CLASSES]
-    n_tr = float(len(tr_yd_arr))
-    probs_tr = (counts_tr[0] / n_tr, counts_tr[1] / n_tr, counts_tr[2] / n_tr)
-    modal_idx = max(range(3), key=lambda idx: counts_tr[idx])
-    majority = MajorityClassBaseline(modal_class=_CLASSES[modal_idx], class_probs=probs_tr)
-
-    if verbose_progress:
-        print(f"Fitting SoftmaxLinearModel on {len(tr_yi_arr):,} train samples (80 epochs)...", flush=True)
-    lr_model = _fit_softmax_linear_numpy(
-        tr_x_arr, tr_yi_arr, n_classes=3, epochs=80, lr=0.15, l2_reg=l2_reg
-    )
-    del tr_x_arr, tr_yd_arr, tr_yi_arr
-    gc.collect()
-
-    val_x_arr, val_yd_arr, _, val_inst, val_ts = val_acc.finalize_sorted(inst_list)
-    te_x_arr, te_yd_arr, _, te_inst, te_ts = te_acc.finalize_sorted(inst_list)
-
-    def _eval_split_arr(
-        xs_arr: np.ndarray,
-        yds_arr: np.ndarray,
-        insts: Sequence[str],
-        tss: Sequence[datetime],
-    ) -> Dict[str, Any]:
-        yds_list = yds_arr.tolist()
-        maj_m, maj_p = majority.predict_one()
-        maj_pred = [maj_m] * len(yds_list)
-        maj_prob = [maj_p] * len(yds_list)
-
-        probs_np = _predict_softmax_numpy(lr_model, xs_arr)
-        lr_pred_idx = np.argmax(probs_np, axis=1)
-        cls_arr = np.asarray(_CLASSES, dtype=np.int8)
-        lr_pred = cls_arr[lr_pred_idx].tolist()
-        return {
-            "majority_baseline": evaluate_exploratory_predictions(
-                y_true=yds_list, y_pred=maj_pred, y_probs=maj_prob, instruments=insts, timestamps_utc=tss
-            ),
-            "logistic_regression": evaluate_exploratory_predictions(
-                y_true=yds_list, y_pred=lr_pred, y_probs=probs_np, instruments=insts, timestamps_utc=tss
-            ),
-        }
-
-    if verbose_progress:
-        print(f"Evaluating val_2024 ({len(val_yd_arr):,}) and test_2025 ({len(te_yd_arr):,})...", flush=True)
-
-    result_payload: Dict[str, Any] = {
+    root_inputs = {
         "experiment_id": EXPERIMENT_ID,
         "synthetic_test_mode": synthetic_test_mode,
+        "threshold_bps": str(label_cfg.neutral_threshold_bps),
+        "horizon_bars": list(label_cfg.horizons_bars),
+        "l2_reg": l2_reg,
         "random_seed": random_seed,
-        "label_config": {
-            "config_id": label_cfg.config_id,
-            "method": label_cfg.method,
-            "horizon_bars": label_cfg.horizons_bars,
-            "neutral_threshold_bps": str(label_cfg.neutral_threshold_bps),
-            "cost_profile": None,
-            "require_same_session": label_cfg.require_same_session,
-        },
-        "feature_names_used": list(CORE_5M_FEATURE_NAMES),
         "feature_count": len(CORE_5M_FEATURE_NAMES),
-        "deferred_mtf_features": list(DEFERRED_MTF_FEATURE_NAMES),
-        "deferred_models": ["HistGradientBoosting", "XGBoost", "LightGBM", "DeepLearning", "GPU"],
-        "split_counts": {
-            "train_2020_2023": tr_acc.count,
-            "val_2024": val_acc.count,
-            "test_2025": te_acc.count,
-            "purged_train_to_val": purged_tv,
-            "purged_val_to_test": purged_vt,
-            "embargoed_into_val": emb_val,
-            "embargoed_into_test": emb_test,
-            "excluded_incomplete": 0,
-            "split_plan_sha256": plan_sha,
-        },
-        "preprocessing_fitted_on": "train_2020_2023_only",
-        "val_2024": _eval_split_arr(val_x_arr, val_yd_arr, val_inst, val_ts),
-        "test_2025": _eval_split_arr(te_x_arr, te_yd_arr, te_inst, te_ts),
+        "validation_artifact_sha256": (verified_art.artifact_sha256 if verified_art else None),
     }
-    if output_dir is not None:
-        saved = persist_exploratory_run_outputs(
-            result=result_payload,
-            majority=majority,
-            lr_model=lr_model,
-            output_dir=output_dir,
-            validation_artifact_sha256=(verified_art.artifact_sha256 if verified_art else None),
-            rights_doc_path=archive_rights_doc,
-        )
-        result_payload["output_dir"] = str(saved)
+    with _exploratory_span(
+        "exploratory_stage_a_pipeline",
+        span_type="CHAIN",
+        inputs=root_inputs,
+        attributes={
+            "project": "Exploratory_ML_V1",
+            "strategy_family": "NON_V6_NON_H5",
+            "stage": "STAGE_A_CLASSIFICATION_ONLY",
+            "net_return_reported": False,
+            "profitability_claimed": False,
+        },
+    ) as root_span:
+        if _TRACING_ENABLED and root_span is not None:
+            _import_mlflow_safe().update_current_trace(
+                tags={
+                    "project": "Exploratory_ML_V1",
+                    "strategy_family": "NON_V6_NON_H5",
+                    "stage": "STAGE_A_CLASSIFICATION_ONLY",
+                    "threshold_bps": str(label_cfg.neutral_threshold_bps),
+                    "synthetic_test_mode": str(synthetic_test_mode).lower(),
+                }
+            )
+
+        with _exploratory_span(
+            "prepare_features_and_labels",
+            span_type="RETRIEVER",
+            inputs={
+                "verify_calendar": (not synthetic_test_mode),
+                "horizon_bars": list(label_cfg.horizons_bars),
+                "neutral_threshold_bps": str(label_cfg.neutral_threshold_bps),
+                "embargo_delta_seconds": int(embargo_delta.total_seconds()),
+            },
+        ) as prep_span:
+            bufs = _collect_split_buffers(
+                instrument_batches,
+                label_cfg=label_cfg,
+                verify_calendar=(not synthetic_test_mode),
+                include_train=True,
+                verbose_progress=verbose_progress,
+            )
+            tr_acc = bufs["tr_acc"]
+            val_acc = bufs["val_acc"]
+            te_acc = bufs["te_acc"]
+            purged_tv = bufs["purged_tv"]
+            purged_vt = bufs["purged_vt"]
+            emb_val = bufs["emb_val"]
+            emb_test = bufs["emb_test"]
+            inst_list = bufs["inst_list"]
+
+            if not tr_acc.count or not val_acc.count or not te_acc.count:
+                raise ValidationProtocolError(
+                    f"Empty partition in split_plan: train={tr_acc.count}, val={val_acc.count}, test={te_acc.count}"
+                )
+
+            assert tr_acc.max_dec is not None and tr_acc.max_avail is not None
+            assert val_acc.min_dec is not None and val_acc.max_dec is not None and val_acc.max_avail is not None
+            assert te_acc.min_dec is not None and te_acc.max_avail is not None
+            if tr_acc.max_avail >= val_acc.min_dec or tr_acc.max_dec >= val_acc.min_dec:
+                raise LeakageError("Train interval overlaps validation start after purging")
+            prior_max_avail = max(tr_acc.max_avail, val_acc.max_avail)
+            prior_max_dec = max(tr_acc.max_dec, val_acc.max_dec)
+            if prior_max_avail >= te_acc.min_dec or prior_max_dec >= te_acc.min_dec:
+                raise LeakageError("Train/val interval overlaps test start after purging")
+
+            check_preprocessing_leakage(fitted_until_utc=tr_acc.max_dec, train_end_utc=VAL_START_UTC)
+
+            plan_sha = sha256_of_payload(
+                {
+                    "experiment_id": EXPERIMENT_ID,
+                    "train_count": tr_acc.count,
+                    "val_count": val_acc.count,
+                    "test_count": te_acc.count,
+                    "purged_train_to_val": purged_tv,
+                    "purged_val_to_test": purged_vt,
+                    "embargoed_into_val": emb_val,
+                    "embargoed_into_test": emb_test,
+                    "excluded_incomplete": 0,
+                    "embargo_delta_seconds": int(embargo_delta.total_seconds()),
+                }
+            )
+            if prep_span is not None:
+                prep_span.set_outputs(
+                    {
+                        "instruments_count": len(inst_list),
+                        "train_2020_2023": tr_acc.count,
+                        "val_2024": val_acc.count,
+                        "test_2025": te_acc.count,
+                        "purged_train_to_val": purged_tv,
+                        "purged_val_to_test": purged_vt,
+                        "embargoed_into_val": emb_val,
+                        "embargoed_into_test": emb_test,
+                        "split_plan_sha256": plan_sha,
+                    }
+                )
+
+        with _exploratory_span(
+            "fit_stage_a_models",
+            span_type="TASK",
+            inputs={
+                "train_samples": tr_acc.count,
+                "n_features": len(CORE_5M_FEATURE_NAMES),
+                "n_classes": len(_CLASSES),
+                "epochs": 80,
+                "lr": 0.15,
+                "l2_reg": l2_reg,
+            },
+        ) as fit_span:
+            tr_x_arr, tr_yd_arr, tr_yi_arr, _, _, _ = tr_acc.finalize_sorted(inst_list)
+            counts_tr = [int(np.sum(tr_yd_arr == c)) for c in _CLASSES]
+            n_tr = float(len(tr_yd_arr))
+            probs_tr = (counts_tr[0] / n_tr, counts_tr[1] / n_tr, counts_tr[2] / n_tr)
+            modal_idx = max(range(3), key=lambda idx: counts_tr[idx])
+            majority = MajorityClassBaseline(modal_class=_CLASSES[modal_idx], class_probs=probs_tr)
+
+            if verbose_progress:
+                print(f"Fitting SoftmaxLinearModel on {len(tr_yi_arr):,} train samples (80 epochs)...", flush=True)
+            lr_model = _fit_softmax_linear_numpy(
+                tr_x_arr, tr_yi_arr, n_classes=3, epochs=80, lr=0.15, l2_reg=l2_reg
+            )
+            del tr_x_arr, tr_yd_arr, tr_yi_arr
+            gc.collect()
+            if fit_span is not None:
+                fit_span.set_outputs(
+                    {
+                        "majority_modal_class": majority.modal_class,
+                        "majority_class_probs": list(majority.class_probs),
+                        "lr_model_sha256": lr_model.content_sha256(),
+                        "lr_l2_reg": lr_model.l2_reg,
+                    }
+                )
+
+        val_x_arr, val_yd_arr, _, val_bps_arr, val_inst, val_ts = val_acc.finalize_sorted(inst_list)
+        te_x_arr, te_yd_arr, _, te_bps_arr, te_inst, te_ts = te_acc.finalize_sorted(inst_list)
+
+        def _eval_split_arr(
+            xs_arr: np.ndarray,
+            yds_arr: np.ndarray,
+            bps_arr: np.ndarray,
+            insts: Sequence[str],
+            tss: Sequence[datetime],
+        ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            yds_list = yds_arr.tolist()
+            maj_m, maj_p = majority.predict_one()
+            maj_pred = [maj_m] * len(yds_list)
+            maj_prob = [maj_p] * len(yds_list)
+
+            probs_np = _predict_softmax_numpy(lr_model, xs_arr)
+            lr_pred_idx = np.argmax(probs_np, axis=1)
+            cls_arr = np.asarray(_CLASSES, dtype=np.int8)
+            lr_pred = cls_arr[lr_pred_idx].tolist()
+            eval_res = {
+                "majority_baseline": evaluate_exploratory_predictions(
+                    y_true=yds_list, y_pred=maj_pred, y_probs=maj_prob, instruments=insts, timestamps_utc=tss
+                ),
+                "logistic_regression": evaluate_exploratory_predictions(
+                    y_true=yds_list, y_pred=lr_pred, y_probs=probs_np, instruments=insts, timestamps_utc=tss
+                ),
+            }
+            diag_res = compute_directional_and_tail_bps_diagnostics(
+                y_dir=yds_arr,
+                gross_return_bps=bps_arr,
+                y_probs=probs_np,
+                cost_hurdle_bps=4.0,
+            )
+            return eval_res, diag_res
+
+        if verbose_progress:
+            print(f"Evaluating val_2024 ({len(val_yd_arr):,}) and test_2025 ({len(te_yd_arr):,})...", flush=True)
+
+        with _exploratory_span(
+            "evaluate_oos_splits",
+            span_type="EVALUATOR",
+            inputs={"val_samples": len(val_yd_arr), "test_samples": len(te_yd_arr)},
+        ) as eval_span:
+            val_eval, val_diag = _eval_split_arr(val_x_arr, val_yd_arr, val_bps_arr, val_inst, val_ts)
+            test_eval, test_diag = _eval_split_arr(te_x_arr, te_yd_arr, te_bps_arr, te_inst, te_ts)
+            if eval_span is not None:
+                eval_span.set_outputs(
+                    {
+                        "val_2024": _compact_eval_summary(val_eval),
+                        "test_2025": _compact_eval_summary(test_eval),
+                        "directional_diagnostics": {"val_2024": val_diag, "test_2025": test_diag},
+                    }
+                )
+
+        result_payload: Dict[str, Any] = {
+            "experiment_id": EXPERIMENT_ID,
+            "synthetic_test_mode": synthetic_test_mode,
+            "random_seed": random_seed,
+            "label_config": {
+                "config_id": label_cfg.config_id,
+                "method": label_cfg.method,
+                "horizon_bars": label_cfg.horizons_bars,
+                "neutral_threshold_bps": str(label_cfg.neutral_threshold_bps),
+                "cost_profile": None,
+                "require_same_session": label_cfg.require_same_session,
+            },
+            "feature_names_used": list(CORE_5M_FEATURE_NAMES),
+            "feature_count": len(CORE_5M_FEATURE_NAMES),
+            "deferred_mtf_features": list(DEFERRED_MTF_FEATURE_NAMES),
+            "deferred_models": ["HistGradientBoosting", "XGBoost", "LightGBM", "DeepLearning", "GPU"],
+            "split_counts": {
+                "train_2020_2023": tr_acc.count,
+                "val_2024": val_acc.count,
+                "test_2025": te_acc.count,
+                "purged_train_to_val": purged_tv,
+                "purged_val_to_test": purged_vt,
+                "embargoed_into_val": emb_val,
+                "embargoed_into_test": emb_test,
+                "excluded_incomplete": 0,
+                "split_plan_sha256": plan_sha,
+            },
+            "preprocessing_fitted_on": "train_2020_2023_only",
+            "val_2024": val_eval,
+            "test_2025": test_eval,
+            "directional_diagnostics": {"val_2024": val_diag, "test_2025": test_diag},
+        }
+        if output_dir is not None:
+            saved = persist_exploratory_run_outputs(
+                result=result_payload,
+                majority=majority,
+                lr_model=lr_model,
+                output_dir=output_dir,
+                validation_artifact_sha256=(verified_art.artifact_sha256 if verified_art else None),
+                rights_doc_path=archive_rights_doc,
+            )
+            result_payload["output_dir"] = str(saved)
+        if root_span is not None:
+            root_span.set_outputs(
+                {
+                    "split_counts": result_payload["split_counts"],
+                    "val_2024": _compact_eval_summary(val_eval),
+                    "test_2025": _compact_eval_summary(test_eval),
+                    "output_dir": result_payload.get("output_dir"),
+                }
+            )
     return result_payload
 
 
@@ -1725,11 +2202,14 @@ def log_exploratory_run_dir_to_mlflow(
     eval_doc = json.loads(eval_path.read_text(encoding="utf-8"))
     split_doc = json.loads(split_path.read_text(encoding="utf-8"))
     lr_doc = json.loads(lr_path.read_text(encoding="utf-8"))
+    diag_path = root / "metrics" / "directional_diagnostics.json"
+    diag_doc = json.loads(diag_path.read_text(encoding="utf-8")) if diag_path.is_file() else None
     label_cfg = cfg_doc.get("label_config", {})
     thresh_bps = str(label_cfg.get("neutral_threshold_bps", ""))
 
     # Keep only safe summary reference for clearance doc (no user-local filesystem prefixes if not needed)
     rights_doc_name = Path(str(cfg_doc.get("archive_rights_clearance_doc") or "")).name
+    code_commit = cfg_doc.get("code_git_commit")
 
     common_params = mt.flatten_params(
         {
@@ -1744,6 +2224,7 @@ def log_exploratory_run_dir_to_mlflow(
             "validation_artifact_sha256": cfg_doc.get("validation_artifact_sha256"),
             "split_plan_sha256": split_doc.get("split_plan_sha256"),
             "archive_rights_doc_name": rights_doc_name,
+            "code_git_commit": code_commit,
             "run_dir_name": root.name,
         }
     )
@@ -1763,9 +2244,49 @@ def log_exploratory_run_dir_to_mlflow(
     logged_ids: Dict[str, str] = {}
     ts_ms = int(time.time() * 1000)
 
+    def _diag_metrics_dict(diag_doc_in: Optional[Mapping[str, Any]], model_k: str) -> Dict[str, float]:
+        if not diag_doc_in or model_k != "logistic_regression":
+            return {}
+        out_m: Dict[str, float] = {}
+        for split_k, short in (("val_2024", "val"), ("test_2025", "test")):
+            sb = diag_doc_in.get(split_k, {})
+            dm = sb.get("direction_only_moved", {})
+            if dm.get("direction_only_roc_auc_conditional") is not None:
+                out_m[f"{short}_dir_only_roc_auc"] = float(dm["direction_only_roc_auc_conditional"])
+            if dm.get("direction_only_accuracy") is not None:
+                out_m[f"{short}_dir_only_accuracy"] = float(dm["direction_only_accuracy"])
+            if dm.get("moved_vs_neutral_roc_auc") is not None:
+                out_m[f"{short}_moved_vs_neutral_roc_auc"] = float(dm["moved_vs_neutral_roc_auc"])
+            tails = sb.get("tail_gross_returns_bps", {})
+            for bk in (
+                "signed_margin_top5pct",
+                "signed_margin_top10pct",
+                "long_p_up_top5pct",
+                "long_p_up_top10pct",
+                "short_p_down_top5pct",
+                "short_p_down_top10pct",
+                "non_neutral_top5pct",
+                "non_neutral_top10pct",
+            ):
+                b = tails.get(bk, {})
+                if "mean_gross_bps" in b:
+                    out_m[f"{short}_{bk}_gross_bps"] = float(b["mean_gross_bps"])
+                    out_m[f"{short}_{bk}_excess_vs_4bps"] = float(b["excess_over_hurdle_bps"])
+        return out_m
+
     for model_key, model_file in (("logistic_regression", lr_path), ("majority_baseline", maj_path)):
         if (root.name, model_key) in existing_map:
-            logged_ids[model_key] = existing_map[(root.name, model_key)]
+            rid = existing_map[(root.name, model_key)]
+            if code_commit:
+                client.log_batch(rid, tags=[RunTag("code_git_commit", str(code_commit))])
+            d_metrics = _diag_metrics_dict(diag_doc, model_key)
+            if d_metrics:
+                d_objs = [Metric(k, mt.validate_metric(k, v, 0), ts_ms, 0) for k, v in sorted(d_metrics.items())]
+                for i in range(0, len(d_objs), 500):
+                    client.log_batch(rid, metrics=d_objs[i : i + 500])
+                if diag_path.is_file():
+                    client.log_artifact(rid, str(diag_path), "metrics")
+            logged_ids[model_key] = rid
             continue
 
         run_name = f"exp_v1_{thresh_bps}bps_{model_key}__{root.name}"
@@ -1777,6 +2298,7 @@ def log_exploratory_run_dir_to_mlflow(
             "threshold_bps": thresh_bps,
             "model_type": model_key,
             "run_dir_name": root.name,
+            "code_git_commit": str(code_commit or ""),
             "net_return_reported": "false",
             "profitability_claimed": "false",
             mt.TAG_STATUS: mt.STATUS_RUNNING,
@@ -1826,6 +2348,7 @@ def log_exploratory_run_dir_to_mlflow(
                         if pk in pc:
                             metrics_dict[f"{short}_{pk}_{cname}"] = float(pc[pk])
 
+            metrics_dict.update(_diag_metrics_dict(diag_doc, model_key))
             clean_metrics = [Metric(k, mt.validate_metric(k, v, 0), ts_ms, 0) for k, v in sorted(metrics_dict.items())]
             param_objs = [Param(k, str(mt.redact_value(k, v))[:mt.MAX_PARAM_VALUE_LEN]) for k, v in sorted(m_params.items())]
             for i in range(0, len(param_objs), 100):
@@ -1833,14 +2356,17 @@ def log_exploratory_run_dir_to_mlflow(
             for i in range(0, len(clean_metrics), 500):
                 client.log_batch(rid, metrics=clean_metrics[i : i + 500])
 
-            for art_fp, art_dir in (
+            art_items: List[Tuple[Path, Optional[str]]] = [
                 (cfg_path, None),
                 (contracts_path, None),
                 (split_path, "validation"),
                 (eval_path, "metrics"),
                 (pred_path, "predictions"),
                 (model_file, "models"),
-            ):
+            ]
+            if diag_path.is_file():
+                art_items.append((diag_path, "metrics"))
+            for art_fp, art_dir in art_items:
                 client.log_artifact(rid, str(art_fp), art_dir)
 
             client.log_batch(rid, tags=[RunTag(mt.TAG_STATUS, mt.STATUS_COMPLETE)])
@@ -1862,6 +2388,200 @@ def log_exploratory_run_dir_to_mlflow(
     return logged_ids
 
 
+def diagnose_saved_run_dirs(
+    run_dirs: Sequence[Path],
+    *,
+    validation_artifact: DatasetValidationArtifact,
+    owner_r3_10_archive_read_approved: bool,
+    archive_rights_doc: Optional[str],
+    allowed_auth_dir: Optional[Path] = None,
+    cost_hurdle_bps: float = 4.0,
+    code_git_commit_tag: Optional[str] = None,
+    sync_mlflow: bool = False,
+    tracking_uri: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate direction-only AUC and top 5-10% gross return bps on saved models over 2024-2025 splits."""
+    assert_real_archive_execution_authorized(
+        owner_r3_10_archive_read_approved=owner_r3_10_archive_read_approved,
+        validation_artifact=validation_artifact,
+        holdout_policy=HOLDOUT_POLICY_SEALED_COUNT_ONLY,
+        allow_deferred_trees=False,
+        archive_rights_doc=archive_rights_doc,
+        enforce_rights_doc=True,
+        allowed_auth_dir=allowed_auth_dir,
+    )
+    verified_art = verify_dataset_validation_artifact(
+        validation_artifact,
+        expected_dataset_id="exploratory_cohort1_20_2020_2025",
+        expected_adjustment_mode="RAW",
+    )
+    validate_2020_2025_validation_artifact_scope(verified_art)
+
+    # Stream 2023-2025 once (2023 provides full 252 trading-day warmup for val_2024 & test_2025 features)
+    label_cfg_base = build_approved_stage_a_label_config(
+        sensitivity_15bps=False,
+        manifest_sha256=verified_art.artifact_sha256,
+    )
+    bufs = _collect_split_buffers(
+        _iter_cohort1_candles_by_instrument(verified_art, min_year=2023),
+        label_cfg=label_cfg_base,
+        verify_calendar=True,
+        include_train=False,
+        verbose_progress=True,
+    )
+    inst_list = bufs["inst_list"]
+    val_x, _, _, val_bps, _, _ = bufs["val_acc"].finalize_sorted(inst_list)
+    te_x, _, _, te_bps, _, _ = bufs["te_acc"].finalize_sorted(inst_list)
+
+    out_reports: Dict[str, Any] = {}
+    for rd in run_dirs:
+        root = Path(rd).resolve()
+        cfg_p = root / "experiment_config.json"
+        lr_p = root / "models" / "logistic_regression_model.json"
+        cfg_doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+        if code_git_commit_tag and not cfg_doc.get("code_git_commit"):
+            cfg_doc["code_git_commit"] = code_git_commit_tag
+            cfg_doc["code_git_dirty"] = False
+            cfg_p.write_text(json.dumps(cfg_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        thresh = Decimal(str(cfg_doc["label_config"]["neutral_threshold_bps"]))
+        val_y_dir = np.where(val_bps > float(thresh), 1, np.where(val_bps < -float(thresh), -1, 0)).astype(np.int8)
+        te_y_dir = np.where(te_bps > float(thresh), 1, np.where(te_bps < -float(thresh), -1, 0)).astype(np.int8)
+
+        lr_model = SoftmaxLinearModel.from_dict(json.loads(lr_p.read_text(encoding="utf-8")))
+        diag = {
+            "run_dir": str(root),
+            "neutral_threshold_bps": str(thresh),
+            "code_git_commit": cfg_doc.get("code_git_commit"),
+            "val_2024": _evaluate_model_directional_diagnostics(
+                lr_model, val_x, val_y_dir, val_bps, cost_hurdle_bps=cost_hurdle_bps
+            ),
+            "test_2025": _evaluate_model_directional_diagnostics(
+                lr_model, te_x, te_y_dir, te_bps, cost_hurdle_bps=cost_hurdle_bps
+            ),
+        }
+        (root / "metrics" / "directional_diagnostics.json").write_text(
+            json.dumps(diag, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if sync_mlflow:
+            diag["mlflow_run_ids"] = log_exploratory_run_dir_to_mlflow(root, tracking_uri=tracking_uri)
+        out_reports[root.name] = diag
+    return out_reports
+
+
+def run_traced_validation_check(
+    *,
+    tracking_uri: Optional[str] = None,
+    experiment_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run one safe synthetic Stage A traced operation into experiment ID 6 and verify persisted trace readback."""
+    from ..instruments import AssetClass, Instrument, Market, Segment  # noqa: PLC0415
+
+    uri, exp_id = configure_exploratory_tracing(tracking_uri=tracking_uri, experiment_id=experiment_id)
+    mlflow = _import_mlflow_safe()
+
+    def _mk_candle(sym: str, inst: Instrument, day_d: Any, bar_idx: int, close_delta: Decimal) -> CanonicalCandle:
+        st = datetime(day_d.year, day_d.month, day_d.day, 14, 30, tzinfo=UTC) + timedelta(minutes=5 * bar_idx)
+        en = st + timedelta(minutes=5)
+        o = Decimal("100.00") + Decimal(bar_idx) * Decimal("0.02")
+        c = o + close_delta
+        return CanonicalCandle(
+            instrument_id=inst.instrument_id,
+            market=inst.market.value,
+            asset_class=inst.asset_class.value,
+            segment=inst.segment.value,
+            exchange=inst.exchange,
+            provider="alpaca",
+            provider_symbol=sym,
+            provider_instrument_id=sym,
+            timestamp_start_utc=st,
+            timestamp_end_utc=en,
+            event_time_utc=en,
+            received_at_utc=en,
+            timeframe="5m",
+            trading_date=day_d,
+            trading_session="REGULAR",
+            session_id=f"XNAS_{day_d.isoformat()}",
+            calendar_id="XNAS",
+            calendar_version="1.0.0",
+            open=o,
+            high=max(o, c) + Decimal("0.15"),
+            low=min(o, c) - Decimal("0.15"),
+            close=c,
+            volume=Decimal("1200"),
+            provider_feed="synthetic",
+            source_snapshot_id="trace-smoke-snap",
+            source_record_id=f"trace:{sym}:{st.isoformat()}",
+            dataset_version="synth-trace-v1",
+            adjustment_mode="RAW",
+            retrieval_run_id="trace-smoke-run",
+            quality_status="VERIFIED",
+        )
+
+    synth_bars: List[CanonicalCandle] = []
+    for sym_i, sym in enumerate(("AAPL", "MSFT")):
+        inst = Instrument(
+            instrument_id="",
+            market=Market.US,
+            asset_class=AssetClass.EQUITY,
+            segment=Segment.US_EQUITY,
+            exchange="NASDAQ",
+            canonical_symbol=sym,
+            trading_symbol=sym,
+            display_name=sym,
+            price_currency="USD",
+            primary_provider="alpaca",
+            tick_size=Decimal("0.01"),
+            lot_size=Decimal("1"),
+            quantity_step=Decimal("1"),
+            minimum_order_quantity=Decimal("1"),
+        )
+        for yr_idx, yr in enumerate((2021, 2022, 2023, 2024, 2025)):
+            day_d = datetime(yr, 1, 5, tzinfo=UTC).date()
+            for b in range(78):
+                step_sign = Decimal("0.04") if ((b + yr_idx + sym_i) % 3 == 0) else Decimal("-0.03")
+                synth_bars.append(_mk_candle(sym, inst, day_d, b, step_sign))
+
+    run_start_ms = int(time.time() * 1000)
+    res = run_exploratory_pipeline(candles_5m=synth_bars, synthetic_test_mode=True, random_seed=42)
+    trace_id = mlflow.get_last_active_trace_id()
+    run_end_ms = int(time.time() * 1000) + 1000
+    print(f"[mlflow-trace] captured trace_id={trace_id} window_ms=[{run_start_ms}, {run_end_ms}]", flush=True)
+
+    mlflow.flush_trace_async_logging()
+    trace = None
+    if trace_id:
+        trace = mlflow.get_trace(trace_id)
+    if trace is None:
+        traces = mlflow.search_traces(
+            locations=[exp_id],
+            filter_string=f"trace.timestamp_ms >= {run_start_ms} AND trace.timestamp_ms <= {run_end_ms}",
+            max_results=1,
+            return_type="list",
+            include_spans=True,
+        )
+        trace = traces[0] if traces else None
+    if trace is None:
+        raise RuntimeError(f"Persisted trace readback failed (trace_id={trace_id}, experiment_id={exp_id})")
+    spans = list(getattr(trace.data, "spans", ()) or ())
+    if not spans:
+        raise RuntimeError(f"Trace {trace.info.trace_id} contained zero spans")
+
+    span_names = [s.name for s in spans]
+    return {
+        "status": "TRACE_VERIFIED",
+        "tracking_uri": uri,
+        "experiment_id": exp_id,
+        "trace_id": trace.info.trace_id,
+        "request_time_ms": trace.info.request_time,
+        "run_start_ms": run_start_ms,
+        "run_end_ms": run_end_ms,
+        "span_count": len(spans),
+        "span_names": span_names,
+        "test_2025_roc_auc": res["test_2025"]["logistic_regression"]["roc_auc_ovr_macro"],
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Exploratory ML V1 (Fixed Horizon, 20 Stocks) fail-closed CLI.")
     parser.add_argument("--preflight", action="store_true", help="Print metadata-only readiness & blockers (no data read).")
@@ -1877,12 +2597,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--log-mlflow", action="store_true", help="Log persisted exploratory run outputs to the local MLflow tracking server.")
     parser.add_argument("--log-run-dir", type=str, default=None, help="Log an already-persisted run directory under local_market_data/exploratory_ml_v1_runs/ to local MLflow.")
     parser.add_argument("--tracking-uri", type=str, default=None, help="Optional loopback MLflow tracking URI (default http://127.0.0.1:5001).")
+    parser.add_argument("--trace", action="store_true", help="Enable MLflow tracing against http://127.0.0.1:5001 and experiment ID 6.")
+    parser.add_argument("--trace-verify", action="store_true", help="Run one traced synthetic validation operation and verify the persisted trace in experiment ID 6.")
+    parser.add_argument("--experiment-id", type=str, default=_TRACING_DEFAULT_EXPERIMENT_ID, help="Existing MLflow experiment ID for tracing (default '6').")
+    parser.add_argument("--diagnose-run-dirs", nargs="+", default=None, help="Run direction-only AUC + top 5-10%% gross bps diagnostics on saved run dirs.")
+    parser.add_argument("--cost-hurdle-bps", type=float, default=4.0, help="Diagnostic cost hurdle in bps (default 4.0 bps).")
+    parser.add_argument("--code-git-commit", type=str, default=None, help="Optional git SHA provenance tag to backfill on run dirs lacking one.")
     args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[2]
     if args.mint_validation_artifact:
         art, prov = mint_real_cohort1_2020_2025_validation_bundle(repo_root)
         print(json.dumps({"minted_artifact_sha256": art.artifact_sha256, "manifest_count": prov["manifest_count"], "unresolved_gap_count": prov["unresolved_gap_count"]}, indent=2, sort_keys=True))
+        return 0
+
+    if args.diagnose_run_dirs:
+        auth_dir = repo_root / "local_market_data" / "authorizations" / "alpaca"
+        default_art = repo_root / "local_market_data" / "exploratory_ml_v1_fixed_horizon_v1" / "dataset_validation_artifact_2020_2025.json"
+        art_path = args.validation_artifact or (str(default_art) if default_art.is_file() else None)
+        val_art = verify_dataset_validation_artifact(art_path, expected_dataset_id="exploratory_cohort1_20_2020_2025") if art_path else None
+        if val_art is None:
+            print("EXECUTION REFUSED (FAIL-CLOSED): DatasetValidationArtifact missing")
+            return 2
+        try:
+            diag_rep = diagnose_saved_run_dirs(
+                [Path(p) for p in args.diagnose_run_dirs],
+                validation_artifact=val_art,
+                owner_r3_10_archive_read_approved=args.r3_10_cleared,
+                archive_rights_doc=args.archive_rights_doc,
+                allowed_auth_dir=auth_dir,
+                cost_hurdle_bps=args.cost_hurdle_bps,
+                code_git_commit_tag=args.code_git_commit,
+                sync_mlflow=args.log_mlflow,
+                tracking_uri=args.tracking_uri,
+            )
+        except ExploratoryGovernanceError as exc:
+            print(f"EXECUTION REFUSED (FAIL-CLOSED): {exc}")
+            return 2
+        print(json.dumps(diag_rep, indent=2, sort_keys=True))
+        return 0
+
+    if args.trace_verify:
+        rep = run_traced_validation_check(tracking_uri=args.tracking_uri, experiment_id=args.experiment_id)
+        print(json.dumps(rep, indent=2, sort_keys=True))
         return 0
 
     if args.log_run_dir:
@@ -1893,6 +2650,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.preflight or not args.execute:
         print(json.dumps(preflight_summary(repo_root=repo_root), indent=2, sort_keys=True))
         return 0
+
+    if args.trace:
+        configure_exploratory_tracing(tracking_uri=args.tracking_uri, experiment_id=args.experiment_id)
 
     auth_dir = repo_root / "local_market_data" / "authorizations" / "alpaca"
     default_art = repo_root / "local_market_data" / "exploratory_ml_v1_fixed_horizon_v1" / "dataset_validation_artifact_2020_2025.json"
