@@ -1708,6 +1708,7 @@ def log_exploratory_run_dir_to_mlflow(
         eid = client.create_experiment(
             experiment_name,
             tags={
+                "mlflow.experimentKind": "custom_model_development",
                 "project": "Exploratory_ML_V1",
                 "strategy_family": "NON_V6_NON_H5",
                 "stage": "STAGE_A_CLASSIFICATION_ONLY",
@@ -1717,6 +1718,8 @@ def log_exploratory_run_dir_to_mlflow(
         if getattr(exp, "lifecycle_stage", "active") != "active":
             raise mt.TrackingConfigError(f"MLflow experiment {experiment_name!r} is deleted")
         eid = exp.experiment_id
+        if hasattr(client, "set_experiment_tag") and (exp.tags or {}).get("mlflow.experimentKind") != "custom_model_development":
+            client.set_experiment_tag(eid, "mlflow.experimentKind", "custom_model_development")
 
     cfg_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
     eval_doc = json.loads(eval_path.read_text(encoding="utf-8"))
