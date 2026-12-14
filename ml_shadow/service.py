@@ -226,6 +226,25 @@ def _next_cycle_utc(now_utc: datetime) -> datetime:
     return datetime.fromtimestamp(nxt, tz=UTC_TZ)
 
 
+def _inactive_session_status(session: str) -> str:
+    if session == "PRE_MARKET":
+        return "PRE-MARKET"
+    if session == "POST_MARKET":
+        return "POST-MARKET"
+    return "MARKET CLOSED"
+
+
+def _next_regular_open_utc(calendar: LiteUSCalendar, now_utc: datetime) -> Optional[datetime]:
+    """Return the upcoming NYSE regular-session open (09:30 ET) in UTC for today or the next trading day."""
+    ny_day = now_utc.astimezone(NY_TZ).date()
+    for offset in range(10):
+        day = ny_day + timedelta(days=offset)
+        bounds = calendar.regular_bounds(day)
+        if bounds is not None and bounds[0].astimezone(UTC_TZ) > now_utc:
+            return bounds[0].astimezone(UTC_TZ)
+    return None
+
+
 class MlShadowService:
     """Runs one or continuous shadow scoring cycles and maintains all files in trader/live/ml/."""
 
@@ -281,7 +300,9 @@ class MlShadowService:
             write_json_atomic(self.ml_dir / "ml_control.json", updated_ctl)
             control = updated_ctl
 
-        market_open = bool(self.calendar.classify_session(now, require_verified=False) == "REGULAR")
+        session = self.calendar.classify_session(now, require_verified=False)
+        market_open = bool(session == "REGULAR")
+        next_open = None if market_open else _next_regular_open_utc(self.calendar, now)
         existing_preds = read_jsonl(self.ml_dir / "ml_predictions.jsonl", limit=MAX_PREDICTION_HISTORY)
         existing_outcomes = read_jsonl(self.ml_dir / "ml_outcomes.jsonl", limit=MAX_OUTCOME_HISTORY)
 
@@ -302,8 +323,8 @@ class MlShadowService:
             status = "PAUSED"
             self._log("Cycle skipped: paused by ml_control.json.", now_utc=now)
         elif not market_open and not score_now:
-            status = "MARKET CLOSED"
-            self._log("Market closed (XNYS outside 09:30-16:00 ET) — idle heartbeat.", now_utc=now)
+            status = _inactive_session_status(session)
+            self._log(f"{status} (XNYS {session}, outside 09:30-16:00 ET) — idle heartbeat.", now_utc=now)
         else:
             enabled_syms = [s for s in control.get("enabled_symbols") or [] if s in COHORT1_SYMBOLS]
             if not enabled_syms:
@@ -406,7 +427,7 @@ class MlShadowService:
 
                     self._consecutive_failures = 0
                     self._error_count += cycle_errors
-                    status = "RUNNING" if market_open else "MARKET CLOSED"
+                    status = "RUNNING" if market_open else _inactive_session_status(session)
                     self._log(
                         f"Cycle done ({status}): {len(enabled_syms) - len(rejected_rows)}/{len(enabled_syms)} scored, "
                         f"{len(new_pred_records)} new predictions, {len(new_outcomes)} settled outcomes, {len(rejected_rows)} rejected.",
@@ -436,7 +457,9 @@ class MlShadowService:
         state = {
             "schema_version": "1.0.0",
             "status": status,
+            "session": session,
             "market_open": market_open,
+            "next_regular_open_utc": iso_utc(next_open) if next_open is not None else None,
             "shadow_only_locked": True,
             "heartbeat_utc": iso_utc(now),
             "last_prediction_utc": last_pred_utc,

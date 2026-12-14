@@ -149,7 +149,9 @@ type MlStatusPayload = {
   shadow_only_locked: boolean;
   health: {
     status: string;
+    session?: string | null;
     market_open: boolean;
+    next_regular_open_utc?: string | null;
     heartbeat_utc: string | null;
     heartbeat_age_sec: number | null;
     heartbeat_stale: boolean;
@@ -236,7 +238,7 @@ function fmtBps(v: number | null | undefined): string {
 function statusChipClass(status: string): string {
   if (status === "RUNNING") return "c-good";
   if (status === "PAUSED") return "c-warn";
-  if (status === "MARKET CLOSED" || status === "OFFLINE") return "c-off";
+  if (status === "PRE-MARKET" || status === "POST-MARKET" || status === "MARKET CLOSED" || status === "OFFLINE") return "c-off";
   return "c-bad";
 }
 
@@ -437,7 +439,9 @@ export default function MlShadowPanel({
                 <span className="label">Last heartbeat</span>
                 <span className="value">{h.heartbeat_utc ? timeIST(h.heartbeat_utc, true) : "Never"}</span>
                 <span className="sub">
-                  {h.heartbeat_age_sec !== null ? `${ago(h.heartbeat_age_sec)} (${h.market_open ? "US market open" : "US market closed"})` : "Run worker or dry check"}
+                  {h.heartbeat_age_sec !== null
+                    ? `${ago(h.heartbeat_age_sec)} (${h.market_open ? "US regular open" : h.status === "PRE-MARKET" && h.next_regular_open_utc ? `opens ${timeIST(h.next_regular_open_utc)} IST` : h.status === "POST-MARKET" ? "after-hours" : "US market closed"})`
+                    : "Run worker or dry check"}
                 </span>
               </div>
               <div className="stat">

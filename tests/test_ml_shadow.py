@@ -314,6 +314,29 @@ def test_fastapi_ml_endpoints_and_shadow_lock(tmp_path: Path, monkeypatch: pytes
     assert r_preds.json()["shadow_only_locked"] is True
 
 
+def test_session_status_distinguishes_premarket_postmarket_and_closed(tmp_path: Path) -> None:
+    svc = MlShadowService(ml_dir=tmp_path, bars_fetcher=lambda *a, **kw: {}, alert_sender=lambda k, t: True)
+
+    # Monday 07:15 ET (17:45 IST) -> PRE-MARKET, opens 09:30 ET (14:30 UTC)
+    pre_utc = datetime(2026, 12, 14, 7, 15, tzinfo=NY_TZ).astimezone(UTC_TZ)
+    st_pre = svc.run_once(now_utc=pre_utc)
+    assert st_pre["status"] == "PRE-MARKET"
+    assert st_pre["session"] == "PRE_MARKET"
+    assert st_pre["next_regular_open_utc"] == "2026-12-14T14:30:00Z"
+
+    # Monday 17:00 ET -> POST-MARKET
+    post_utc = datetime(2026, 12, 14, 17, 0, tzinfo=NY_TZ).astimezone(UTC_TZ)
+    st_post = svc.run_once(now_utc=post_utc)
+    assert st_post["status"] == "POST-MARKET"
+    assert st_post["session"] == "POST_MARKET"
+
+    # Saturday -> MARKET CLOSED
+    wknd_utc = datetime(2026, 12, 12, 12, 0, tzinfo=NY_TZ).astimezone(UTC_TZ)
+    st_wknd = svc.run_once(now_utc=wknd_utc)
+    assert st_wknd["status"] == "MARKET CLOSED"
+    assert st_wknd["session"] == "CLOSED"
+
+
 def test_features_lite_exact_parity_with_indicators_and_zero_heavy_deps() -> None:
     """Verify VPS-safe features_lite matches ml_data.features.indicators to 1e-7 on multi-day bars."""
     from ml_data.calendars.us_equity import USEquityCalendarAdapter

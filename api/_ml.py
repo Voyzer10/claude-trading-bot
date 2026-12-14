@@ -170,7 +170,9 @@ def ml_status() -> Dict[str, Any]:
 
     health = {
         "status": state.get("status") or ("STOPPED" if control.get("kill_switch") else "PAUSED" if control.get("paused") else "OFFLINE"),
+        "session": state.get("session"),
         "market_open": market_open,
+        "next_regular_open_utc": state.get("next_regular_open_utc"),
         "heartbeat_utc": state.get("heartbeat_utc"),
         "heartbeat_age_sec": hb_age_sec,
         "heartbeat_stale": hb_stale,
