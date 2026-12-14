@@ -105,7 +105,7 @@ systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypt
 
 say "Firewall"
 # keep SSH open on whatever port sshd really listens on, before the firewall is switched on
-SSH_PORT="$((sshd -T 2>/dev/null || true) | awk '/^port /{print $2; exit}')"
+SSH_PORT="$( (sshd -T 2>/dev/null || true) | awk '/^port /{print $2; exit}')"
 SSH_PORT="${SSH_PORT:-22}"
 ufw allow "$SSH_PORT"/tcp >/dev/null
 echo "SSH stays open on port $SSH_PORT"
