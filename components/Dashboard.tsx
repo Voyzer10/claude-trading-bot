@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import MlShadowPanel, { type MlTabKey } from "@/components/MlShadowPanel";
+import MlPaperPanel from "@/components/MlPaperPanel";
 import Alerts from "@/components/Alerts";
 import Icon from "@/components/Icon";
 
@@ -9,6 +10,7 @@ const POLL_MS = 30_000;
 
 const TABS: [MlTabKey, string][] = [
   ["overview", "Overview"],
+  ["paper", "Paper Trades"],
   ["predictions", "Predictions"],
   ["performance", "Performance"],
   ["drift", "Drift & Data"],
@@ -22,7 +24,9 @@ const LEGACY_HASH: Record<string, MlTabKey> = {
   health: "overview",
   controls: "overview",
   predictions: "predictions",
-  trades: "predictions",
+  trades: "paper",
+  paper: "paper",
+  positions: "paper",
   performance: "performance",
   scorecard: "performance",
   drift: "drift",
@@ -62,6 +66,7 @@ function useMlNav() {
 function TabIcon({ k }: { k: MlTabKey }) {
   const d: Record<MlTabKey, string> = {
     overview: "M12 3v3M7 8h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3zM9 13h.01M15 13h.01M9 17h6",
+    paper: "M3 7h18v12H3zM3 11h18M8 15h3M16 3l-2 4M8 3l2 4",
     predictions: "M4 6h16M4 12h16M4 18h10",
     performance: "M3 17l5-5 4 4 8-8M15 8h5v5",
     drift: "M4 19V9M10 19V5M16 19v-7M22 19H2",
@@ -104,7 +109,7 @@ function pillState(health: { status: string; stale: boolean } | null): { label: 
   return { label: health.status, cls: "" };
 }
 
-/** Dedicated Shadow-Only ML Dashboard (no legacy Zerodha/Crypto/NSE/FNO/V6 panes). */
+/** ML-only dashboard: the ML model is the only thing that analyses and (paper) trades; no scanner/agent panes. */
 export default function Dashboard() {
   const nav = useMlNav();
   const [refreshKey, setRefreshKey] = useState(0);
@@ -121,9 +126,9 @@ export default function Dashboard() {
     <div className="app">
       <header className="appbar">
         <div className="titleblock">
-          <h1>ML Shadow Monitor</h1>
+          <h1>ML Trader</h1>
           <div className="muted small">
-            Shadow-only US 5m Equities · {health?.modelId ?? "exploratory_v1_10bps"} · times in IST
+            US 5m equities · {health?.modelId ?? "exploratory_v1_10bps"} · paper simulation, no broker orders · times in IST
           </div>
         </div>
         <button className="btn small-btn" onClick={() => setRefreshKey((k) => k + 1)}>
@@ -152,6 +157,7 @@ export default function Dashboard() {
           onHealthChange={setHealth}
           alertsConfigNode={<Alerts />}
         />
+        {nav.tab === "paper" && <MlPaperPanel refreshKey={refreshKey} />}
       </main>
     </div>
   );

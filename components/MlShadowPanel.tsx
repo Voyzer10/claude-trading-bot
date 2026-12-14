@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { errText, getJSON, postJSON } from "@/lib/api";
 import { ago, timeIST } from "@/lib/format";
 
-export type MlTabKey = "overview" | "predictions" | "performance" | "drift" | "model";
+export type MlTabKey = "overview" | "paper" | "predictions" | "performance" | "drift" | "model";
 
 type Driver = { feature: string; contribution: number };
 type Outcome = {
@@ -148,6 +148,10 @@ type ModelCard = {
 type MlStatusPayload = {
   shadow_only_locked: boolean;
   health: {
+    experiment_id?: string | null;
+    feed_mode?: string | null;
+    data_delay_minutes?: number | null;
+    data_asof_utc?: string | null;
     status: string;
     session?: string | null;
     market_open: boolean;
@@ -238,7 +242,7 @@ function fmtBps(v: number | null | undefined): string {
 function statusChipClass(status: string): string {
   if (status === "RUNNING") return "c-good";
   if (status === "PAUSED") return "c-warn";
-  if (status === "PRE-MARKET" || status === "POST-MARKET" || status === "MARKET CLOSED" || status === "OFFLINE") return "c-off";
+  if (status === "PRE-MARKET" || status === "POST-MARKET" || status === "MARKET CLOSED" || status === "OFFLINE" || status === "WAITING_FOR_DATA") return "c-off";
   return "c-bad";
 }
 
@@ -419,12 +423,13 @@ export default function MlShadowPanel({
               <div>
                 <div className="ml-title-row">
                   <h2 id="ml-health-h">Model Health &amp; Heartbeat</h2>
-                  <span className="chip plain c-accent">SHADOW ONLY · NO TRADE PATH</span>
+                  <span className="chip plain c-accent">PAPER SIMULATION · NO BROKER ORDERS</span>
                 </div>
                 <p>
                   Active model <code className="mono">{h.model.model_id}</code> ({h.model.neutral_threshold_bps ?? 10} bps, 60m horizon) ·
                   commit <code className="mono">{(h.model.git_commit ?? "—").slice(0, 7)}</code> ·
                   trained {h.model.training_date_utc ? timeIST(h.model.training_date_utc, true) : "—"}
+                  {h.feed_mode ? <> · feed <code className="mono">{h.feed_mode}</code>{h.data_delay_minutes ? ` (data ${h.data_delay_minutes} min behind, matches training SIP)` : ""}</> : null}
                 </p>
               </div>
               <div className="ml-head-badges">
@@ -497,7 +502,7 @@ export default function MlShadowPanel({
                 <h2 id="ml-ctl-h">Model Controls &amp; Governance Lock</h2>
                 <p>Writes <code className="mono">ml_control.json</code> and records every action in <code className="mono">ml_audit.jsonl</code>.</p>
               </div>
-              <span className="chip plain c-accent">No trade path exists</span>
+              <span className="chip plain c-accent">No broker / no real orders</span>
             </div>
 
             <div className="ml-ctl-bar">
@@ -572,7 +577,7 @@ export default function MlShadowPanel({
             </div>
 
             <p className="muted small" style={{ margin: "8px 0 0" }}>
-              Shadow-only lock is enforced in backend code: moving from shadow to paper or live trading requires a code change and PR, not a click.
+              Broker lock is enforced in backend code: the model trades only in the internal paper simulator (Paper Trades tab); sending real or broker orders would need a code change and PR, not a click.
               Confirmed in <code className="mono">ml_state.json</code>: paused={String(ctl.paused)}, kill_switch={String(ctl.kill_switch)}.
             </p>
 
