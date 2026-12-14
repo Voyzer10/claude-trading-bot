@@ -1,5 +1,5 @@
 [Unit]
-Description=Trader ML Shadow scoring worker (Cohort 1 US 5m, shadow-only -> trader/live/ml/; no trade path)
+Description=Trader ML worker (Cohort 1 US 5m: scoring + internal paper simulator -> trader/live/ml/; no broker, no orders)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,6 +7,8 @@ Wants=network-online.target
 User=trader
 WorkingDirectory=/opt/trader
 EnvironmentFile=/etc/trader/trader.env
+# Delayed consolidated SIP (matches the training data); set ML_SHADOW_FEED=iex in trader.env for real-time IEX.
+Environment=ML_SHADOW_FEED=sip_delayed
 ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow --loop
 Restart=always
 RestartSec=15

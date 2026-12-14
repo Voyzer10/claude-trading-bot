@@ -1,4 +1,5 @@
-"""Read/control FastAPI router for the Shadow-Only ML monitoring dashboard (/api/py/ml/*)."""
+"""Read/control FastAPI router for the ML dashboard (/api/py/ml/*): shadow predictions, internal paper simulator
+(no broker, no orders) and controls."""
 from __future__ import annotations
 
 import json
@@ -117,6 +118,8 @@ def ml_status() -> Dict[str, Any]:
             "model_id": raw_ctl.get("model_id") or "exploratory_v1_10bps",
             "enabled_symbols": raw_ctl.get("enabled_symbols") or [],
             "score_now": bool(raw_ctl.get("score_now", False)),
+            "flatten_now": bool(raw_ctl.get("flatten_now", False)),
+            "paper": raw_ctl.get("paper") or {},
             "shadow_only": True,
             "updated_at": raw_ctl.get("updated_at"),
             "updated_by": raw_ctl.get("updated_by") or "default",
@@ -168,9 +171,23 @@ def ml_status() -> Dict[str, Any]:
             rec["outcome"] = outcome_by_pid[pid]
         recent_predictions.append(rec)
 
+    paper = state.get("paper_summary")
+    if paper is None:
+        try:
+            import ml_shadow.paper_sim as ml_paper
+            paper = ml_paper.summarize(ml_dir)
+        except Exception:
+            paper = None
+
     health = {
+        "experiment_id": state.get("experiment_id"),
+        "feed_mode": state.get("feed_mode"),
+        "data_delay_minutes": state.get("data_delay_minutes"),
+        "data_asof_utc": state.get("data_asof_utc"),
         "status": state.get("status") or ("STOPPED" if control.get("kill_switch") else "PAUSED" if control.get("paused") else "OFFLINE"),
+        "session": state.get("session"),
         "market_open": market_open,
+        "next_regular_open_utc": state.get("next_regular_open_utc"),
         "heartbeat_utc": state.get("heartbeat_utc"),
         "heartbeat_age_sec": hb_age_sec,
         "heartbeat_stale": hb_stale,
@@ -218,6 +235,28 @@ def ml_status() -> Dict[str, Any]:
         "model_card": active_card,
         "audit": audit,
         "alerts": alerts,
+        "paper": paper,
+    }
+
+
+@router.get("/paper")
+def ml_paper(limit: int = 200) -> Dict[str, Any]:
+    """Internal paper simulator: summary, open positions, recent closed trades and recent policy decisions."""
+    ml_dir = _ml_dir()
+    lim = max(1, min(int(limit), 1000))
+    try:
+        import ml_shadow.paper_sim as ml_paper
+        summary = ml_paper.summarize(ml_dir)
+        trades = _read_jsonl(ml_dir / ml_paper.PAPER_TRADES_FILE, limit=lim)
+        decisions = _read_jsonl(ml_dir / ml_paper.PAPER_DECISIONS_FILE, limit=lim)
+    except Exception as exc:
+        raise HTTPException(503, f"ml_shadow paper simulator unavailable: {type(exc).__name__}")
+    return {
+        "summary": summary,
+        "trades": list(reversed(trades)),
+        "decisions": list(reversed(decisions)),
+        "broker_orders": False,
+        "shadow_only_locked": True,
     }
 
 
@@ -291,7 +330,8 @@ async def ml_run_once() -> Dict[str, Any]:
     _, _, _, ml_svc = _import_ml_shadow()
     if ml_svc is None:
         raise HTTPException(503, "ml_shadow service unavailable")
-    svc = ml_svc.MlShadowService(ml_dir=_ml_dir())
+    # run_paper=False: the long-running service is the only writer of the paper ledger.
+    svc = ml_svc.MlShadowService(ml_dir=_ml_dir(), run_paper=False)
     st = svc.run_once(force_score=True)
     return {
         "ok": True,

@@ -2,8 +2,8 @@ import "./globals.css";
 import type { Metadata, Viewport } from "next";
 
 export const metadata: Metadata = {
-  title: "Trader Bot",
-  description: "Live view of the paper-trading bot: runner uptime, coins watched, agent decisions and skip reasons.",
+  title: "ML Shadow Monitor",
+  description: "Shadow-only ML model monitoring: health, live predictions, 1-hour outcome verification, PSI drift, controls, and model cards.",
 };
 
 export const viewport: Viewport = {
