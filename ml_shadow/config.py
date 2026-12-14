@@ -43,7 +43,9 @@ CORE_23_FEATURES: Tuple[str, ...] = (
 
 IEX_VS_SIP_FEATURES = frozenset({"rel_volume_20", "vol_delta_ratio"})
 
-# Fail-closed shadow-only lock: no trade switch exists in control schema or UI.
+# Fail-closed broker lock: nothing in ml_shadow can reach a broker or send an order. The owner-approved internal
+# paper simulator (ml_shadow/paper_sim.py, controlled through the "paper" control block) only writes simulated
+# fills to local ledgers. Real or broker-paper order execution would still need a code change and a PR.
 SHADOW_ONLY_LOCK = True
 FORBIDDEN_CONTROL_KEYS = frozenset({
     "trade",
@@ -58,6 +60,31 @@ FORBIDDEN_CONTROL_KEYS = frozenset({
 
 DEFAULT_MODEL_ID = "exploratory_v1_10bps"
 CYCLE_SECONDS = 300
+# Seconds after a 5m boundary before a cycle runs, so the bar that just ended is final at the provider.
+CYCLE_GRACE_SECONDS = 20
+
+# Internal paper simulator defaults and hard bounds (dashboard edits are clamped to these).
+PAPER_POLICY_VERSION = "ml-paper-policy-v1"
+DEFAULT_PAPER: Dict[str, Any] = {
+    "enabled": True,
+    "min_confidence": 0.40,          # trade only when the predicted class probability is at least this
+    "allow_short": True,             # DOWN predictions open simulated shorts
+    "max_open_positions": 5,
+    "max_trades_per_day": 20,
+    "daily_loss_cap_bps": 300.0,     # stop opening new trades once today's closed net bps sum <= -cap
+    "notional_usd": 10000.0,         # simulated size per trade
+    "cost_bps_round_trip": 4.0,      # spread + slippage, same hurdle as the model card backtest
+}
+PAPER_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "min_confidence": (0.0, 1.0),
+    "max_open_positions": (0, 20),
+    "max_trades_per_day": (0, 200),
+    "daily_loss_cap_bps": (0.0, 5000.0),
+    "notional_usd": (100.0, 1_000_000.0),
+    "cost_bps_round_trip": (0.0, 100.0),
+}
+_PAPER_INT_KEYS = frozenset({"max_open_positions", "max_trades_per_day"})
+_PAPER_BOOL_KEYS = frozenset({"enabled", "allow_short"})
 HEARTBEAT_STALE_SECONDS = 600
 MAX_LOG_LINES = 20
 MAX_PREDICTION_HISTORY = 2000
@@ -109,10 +136,46 @@ def default_control(default_model_id: str = DEFAULT_MODEL_ID) -> Dict[str, Any]:
         "model_id": default_model_id,
         "enabled_symbols": list(COHORT1_SYMBOLS),
         "score_now": False,
+        "flatten_now": False,
+        "paper": dict(DEFAULT_PAPER),
         "shadow_only": True,
         "updated_at": None,
         "updated_by": "default",
     }
+
+
+def _clean_paper(raw: Any, base: Mapping[str, Any], *, strict: bool) -> Dict[str, Any]:
+    """Merge a paper-policy patch onto ``base``. strict=True raises ValueError on unknown keys / bad values
+    (dashboard edits); strict=False silently keeps base values (reading a possibly hand-edited file)."""
+    out = dict(base)
+    if raw is None:
+        return out
+    if not isinstance(raw, Mapping):
+        if strict:
+            raise ValueError("paper must be a JSON object")
+        return out
+    for k, v in raw.items():
+        if k not in DEFAULT_PAPER:
+            if strict:
+                raise ValueError(f"Unknown paper setting {k!r}; allowed: {sorted(DEFAULT_PAPER)}")
+            continue
+        try:
+            if k in _PAPER_BOOL_KEYS:
+                if not isinstance(v, bool):
+                    raise ValueError(f"paper.{k} must be true or false")
+                out[k] = v
+                continue
+            num = float(v)
+            if num != num or num in (float("inf"), float("-inf")):
+                raise ValueError(f"paper.{k} must be a finite number")
+            lo, hi = PAPER_BOUNDS[k]
+            if not lo <= num <= hi:
+                raise ValueError(f"paper.{k}={num} is outside the allowed range [{lo}, {hi}]")
+            out[k] = int(num) if k in _PAPER_INT_KEYS else num
+        except (TypeError, ValueError) as exc:
+            if strict:
+                raise ValueError(str(exc)) from None
+    return out
 
 
 def read_json(path: Path, default: Any = None) -> Any:
@@ -200,6 +263,9 @@ def load_control(ml_dir: Path, *, available_models: Optional[Sequence[str]] = No
             cfg["kill_switch"] = bool(raw["kill_switch"])
         if "score_now" in raw:
             cfg["score_now"] = bool(raw["score_now"])
+        if "flatten_now" in raw:
+            cfg["flatten_now"] = bool(raw["flatten_now"])
+        cfg["paper"] = _clean_paper(raw.get("paper"), DEFAULT_PAPER, strict=False)
         if isinstance(raw.get("model_id"), str) and raw["model_id"].strip():
             mid = raw["model_id"].strip()
             if available_models is None or mid in available_models:
@@ -256,6 +322,10 @@ def apply_control_update(
             after["paused"] = True
     if "score_now" in patch:
         after["score_now"] = bool(patch["score_now"])
+    if "flatten_now" in patch:
+        after["flatten_now"] = bool(patch["flatten_now"])
+    if "paper" in patch:
+        after["paper"] = _clean_paper(patch["paper"], before.get("paper") or DEFAULT_PAPER, strict=True)
     if "model_id" in patch:
         mid = str(patch["model_id"] or "").strip()
         if mid not in available_models:
@@ -285,7 +355,7 @@ def apply_control_update(
     write_json_atomic(ml_dir / "ml_control.json", after)
 
     changed_fields: Dict[str, Dict[str, Any]] = {}
-    for field in ("paused", "kill_switch", "model_id", "enabled_symbols", "score_now"):
+    for field in ("paused", "kill_switch", "model_id", "enabled_symbols", "score_now", "flatten_now", "paper"):
         if before.get(field) != after.get(field):
             changed_fields[field] = {"before": before.get(field), "after": after.get(field)}
 
@@ -310,6 +380,12 @@ def _describe_action(changes: Mapping[str, Any]) -> str:
         return f"switch_model:{changes['model_id']['after']}"
     if "paused" in changes:
         return "pause_predictions" if changes["paused"]["after"] else "resume_predictions"
+    if "flatten_now" in changes and changes["flatten_now"]["after"]:
+        return "paper_flatten_all"
+    if "paper" in changes:
+        b, a = changes["paper"]["before"] or {}, changes["paper"]["after"] or {}
+        diff = sorted(k for k in a if b.get(k) != a.get(k))
+        return "paper_policy:" + ",".join(diff)
     if "enabled_symbols" in changes:
         return f"update_symbols:{len(changes['enabled_symbols']['after'])}"
     if "score_now" in changes:

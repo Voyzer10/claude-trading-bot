@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import shutil
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -9,9 +11,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from .alerts_ml import evaluate_and_dispatch_alerts
+from . import paper_sim
 from .config import (
     COHORT1_SYMBOLS,
     CORE_23_FEATURES,
+    CYCLE_GRACE_SECONDS,
     CYCLE_SECONDS,
     HEARTBEAT_STALE_SECONDS,
     MAX_LOG_LINES,
@@ -31,6 +35,32 @@ from .metrics import compute_feature_drift_psi, compute_scorecard
 from .registry import DeployedModel, available_model_ids, load_deployed_model
 
 FEATURE_SCHEMA_VERSION = "1.0.0"
+# v2: closed bars only (v1 scored the still-forming 5m bar), delayed-SIP feed option, paper simulator.
+LEDGER_VERSION = "2"
+# Bars of the current session needed before the in-session features (12-bar returns / volatility) exist.
+SESSION_WARMUP_BARS = 13
+LEDGER_FILES = (
+    "ml_predictions.jsonl",
+    "ml_outcomes.jsonl",
+    paper_sim.PAPER_STATE_FILE,
+    paper_sim.PAPER_TRADES_FILE,
+    paper_sim.PAPER_DECISIONS_FILE,
+)
+
+# Live feed. "sip_delayed" (default) reads consolidated SIP bars 16 minutes late, which the free Alpaca plan
+# allows and which matches the SIP data the model was trained on; "iex" is real time but IEX-only (~2-4% of
+# volume), so its OHLC and volume differ from training.
+FEED_MODES = {"sip_delayed": ("sip", 16), "iex": ("iex", 0)}
+DEFAULT_FEED_MODE = "sip_delayed"
+
+
+def resolve_feed_mode(mode: Optional[str] = None) -> Tuple[str, str, int]:
+    """(mode, alpaca feed, delay minutes) from the argument or ML_SHADOW_FEED."""
+    m = (mode or os.environ.get("ML_SHADOW_FEED", "") or DEFAULT_FEED_MODE).strip().lower()
+    if m not in FEED_MODES:
+        m = DEFAULT_FEED_MODE
+    feed, delay = FEED_MODES[m]
+    return m, feed, delay
 NY_TZ = ZoneInfo("America/New_York")
 UTC_TZ = timezone.utc
 
@@ -41,8 +71,10 @@ def default_alpaca_bars_fetcher(
     symbols: Sequence[str],
     start_utc: datetime,
     end_utc: datetime,
+    *,
+    feed: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
-    """Fetch raw 5Min IEX bars through alpaca.py (strictly paper-key + rate-gate protected)."""
+    """Fetch raw 5Min bars (SIP or IEX, see ML_SHADOW_FEED) through alpaca.py (paper key, data only)."""
     import alpaca
 
     if not alpaca.configured():
@@ -58,7 +90,7 @@ def default_alpaca_bars_fetcher(
         params: Dict[str, Any] = {
             "symbols": ",".join(syms),
             "timeframe": "5Min",
-            "feed": alpaca.FEED,
+            "feed": feed or resolve_feed_mode()[1],
             "adjustment": "raw",
             "limit": 10000,
             "start": start_utc.astimezone(UTC_TZ).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -169,6 +201,19 @@ def _settle_outcomes(
     return new_outcomes
 
 
+def _expected_bars(calendar: LiteUSCalendar, asof_utc: datetime) -> int:
+    """Regular-session 5m bars of asof's NY day that have fully closed by asof."""
+    day = asof_utc.astimezone(NY_TZ).date()
+    bounds = calendar.regular_bounds(day)
+    if bounds is None:
+        return 0
+    reg_open, reg_close = bounds
+    end = min(asof_utc.astimezone(NY_TZ), reg_close)
+    if end < reg_open:
+        return 0
+    return int((end - reg_open).total_seconds() // 60) // 5
+
+
 def _compute_gaps_for_symbol(
     candles: Sequence[LiteBar],
     *,
@@ -187,20 +232,30 @@ def _compute_gaps_for_symbol(
         }
 
     latest = candles[-1]
-    feed_lag = max(0, int((now_utc - latest.timestamp_end_utc).total_seconds()))
 
     today_ny = now_utc.astimezone(NY_TZ).date()
     today_bars = [c for c in candles if c.trading_date == today_ny]
     bounds = calendar.regular_bounds(today_ny)
 
     expected_today = 0
+    first_bar_end: Optional[datetime] = None
     if bounds is not None:
         reg_open, reg_close = bounds
+        first_bar_end = (reg_open + timedelta(minutes=5)).astimezone(UTC_TZ)
         now_ny = now_utc.astimezone(NY_TZ)
         if now_ny >= reg_open:
             capped_end = min(now_ny, reg_close)
             elapsed_min = max(0, int((capped_end - reg_open).total_seconds() // 60))
             expected_today = elapsed_min // 5
+
+    # Lag of the newest *closed* bar of today's session. Before today's first bar has closed there is nothing
+    # to be late (the previous session's last bar is not "stale"), so the lag is None, not hours.
+    if today_bars:
+        feed_lag: Optional[int] = int((now_utc - today_bars[-1].timestamp_end_utc).total_seconds())
+    elif expected_today > 0 and first_bar_end is not None:
+        feed_lag = int((now_utc - first_bar_end).total_seconds())
+    else:
+        feed_lag = None
 
     intraday_gaps = 0
     for i in range(1, len(today_bars)):
@@ -221,9 +276,38 @@ def _compute_gaps_for_symbol(
 
 
 def _next_cycle_utc(now_utc: datetime) -> datetime:
+    """Next 5-minute boundary plus a grace period, so the bar that just ended is final at the provider."""
     sec = int(now_utc.timestamp())
-    nxt = ((sec // CYCLE_SECONDS) + 1) * CYCLE_SECONDS + 3
+    nxt = ((sec - CYCLE_GRACE_SECONDS) // CYCLE_SECONDS + 1) * CYCLE_SECONDS + CYCLE_GRACE_SECONDS
     return datetime.fromtimestamp(nxt, tz=UTC_TZ)
+
+
+def experiment_id_for(model_id: str, feed_mode: str) -> str:
+    return f"{model_id}|feed={feed_mode}|ledger=v{LEDGER_VERSION}"
+
+
+def ensure_experiment_ledger(ml_dir: Path, experiment_id: str, *, now_utc: datetime) -> Optional[str]:
+    """Start a fresh ledger when the experiment (model / feed / ledger version) changes. The old files are moved
+    to archive/<timestamp>/, never deleted. Returns the archive path when an archive happened."""
+    meta_path = ml_dir / "ml_experiment.json"
+    meta = read_json(meta_path)
+    prev = meta.get("experiment_id") if isinstance(meta, dict) else None
+    if prev == experiment_id:
+        return None
+    existing = [f for f in LEDGER_FILES if (ml_dir / f).exists()]
+    archived: Optional[str] = None
+    if existing:
+        dest = ml_dir / "archive" / now_utc.strftime("%Y%m%dT%H%M%SZ")
+        dest.mkdir(parents=True, exist_ok=True)
+        for f in existing:
+            shutil.move(str(ml_dir / f), str(dest / f))
+        write_json_atomic(dest / "archive_info.json", {"previous_experiment_id": prev or "v1-unversioned",
+                                                       "next_experiment_id": experiment_id,
+                                                       "archived_at": iso_utc(now_utc), "files": existing})
+        archived = str(dest)
+    write_json_atomic(meta_path, {"experiment_id": experiment_id, "started_at": iso_utc(now_utc),
+                                  "previous_experiment_id": prev, "archived_to": archived})
+    return archived
 
 
 def _inactive_session_status(session: str) -> str:
@@ -255,9 +339,22 @@ class MlShadowService:
         bars_fetcher: Optional[BarsFetcher] = None,
         alert_sender: Optional[Callable[[str, str], bool]] = None,
         registry_dir: Optional[Path] = None,
+        feed_mode: Optional[str] = None,
+        data_delay_minutes: Optional[int] = None,
+        run_paper: bool = True,
     ) -> None:
         self.ml_dir = get_ml_dir(ml_dir)
-        self.bars_fetcher = bars_fetcher or default_alpaca_bars_fetcher
+        if bars_fetcher is None:
+            self.feed_mode, feed, delay = resolve_feed_mode(feed_mode)
+            self.bars_fetcher = lambda syms, s, e: default_alpaca_bars_fetcher(syms, s, e, feed=feed)
+        else:
+            # Injected fetchers (tests, replays) get the data as-is unless a delay is asked for explicitly.
+            self.feed_mode, delay = (feed_mode or "custom"), 0
+            self.bars_fetcher = bars_fetcher
+        self.data_delay = timedelta(minutes=int(data_delay_minutes if data_delay_minutes is not None else delay))
+        # Only the long-running service process advances the paper simulator; the API's "run dry check" does not,
+        # so two processes never write the paper ledger at once.
+        self.run_paper = bool(run_paper)
         self.alert_sender = alert_sender
         self.registry_dir = registry_dir
         self.calendar = LiteUSCalendar()
@@ -283,6 +380,58 @@ class MlShadowService:
         with open(self.ml_dir / "ml_shadow.log", "a", encoding="utf-8", newline="\n") as fh:
             fh.write(line + "\n")
 
+    def _closed_candles(self, sym: str, raw: Optional[Sequence[Mapping[str, Any]]], data_asof: datetime) -> List[LiteBar]:
+        """Regular-session bars whose 5 minutes have fully elapsed on the data clock. The provider also returns the
+        bar that is still forming; scoring that one was the v1 bug (the model was trained on closed bars)."""
+        candles = bars_to_lite_bars(sym, list(raw or []), calendar=self.calendar)
+        return [c for c in candles if c.timestamp_end_utc <= data_asof]
+
+    def _paper_position_symbols(self) -> set:
+        if not self.run_paper:
+            return set()
+        st = read_json(self.ml_dir / paper_sim.PAPER_STATE_FILE)
+        return {str(p.get("symbol")) for p in (st or {}).get("positions") or [] if p.get("symbol")}
+
+    def _session_closes(self, candles_by_symbol: Mapping[str, Sequence[LiteBar]]) -> Dict[Any, Optional[datetime]]:
+        out: Dict[Any, Optional[datetime]] = {}
+        for cs in candles_by_symbol.values():
+            for c in cs[-200:]:
+                if c.trading_date not in out:
+                    b = self.calendar.regular_bounds(c.trading_date)
+                    out[c.trading_date] = b[1].astimezone(UTC_TZ) if b else None
+        return out
+
+    def _paper_maintenance(
+        self,
+        control: Mapping[str, Any],
+        model_meta: Mapping[str, Any],
+        experiment_id: str,
+        now: datetime,
+        data_asof: datetime,
+        *,
+        flatten_reason: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Manage open paper positions on cycles that do not score (paused, idle, kill switch): close positions
+        whose horizon or session has ended, or flatten everything on request. Opens nothing."""
+        if not self.run_paper:
+            return None
+        syms = sorted(self._paper_position_symbols())
+        if not syms:
+            return None
+        try:
+            raw = self.bars_fetcher(syms, data_asof - timedelta(days=5), data_asof)
+            candles = {s: self._closed_candles(s, raw.get(s), data_asof) for s in syms}
+            return paper_sim.process_cycle(
+                self.ml_dir, control=control, signals=[], candles_by_symbol=candles,
+                session_close_by_date=self._session_closes(candles), model_meta=model_meta,
+                experiment_id=experiment_id, now_utc=now, flatten_reason=flatten_reason,
+            )
+        except Exception as exc:
+            err_txt = f"paper maintenance: {type(exc).__name__}: {exc}"
+            self._recent_errors = (self._recent_errors + [f"{iso_utc(now)} {err_txt}"])[-10:]
+            self._log(err_txt, now_utc=now)
+            return None
+
     def run_once(self, *, now_utc: Optional[datetime] = None, force_score: bool = False) -> Dict[str, Any]:
         """Execute one deterministic shadow scoring cycle and atomically write ml_state.json."""
         now = (now_utc or datetime.now(UTC_TZ)).astimezone(UTC_TZ)
@@ -300,9 +449,30 @@ class MlShadowService:
             write_json_atomic(self.ml_dir / "ml_control.json", updated_ctl)
             control = updated_ctl
 
+        experiment_id = experiment_id_for(model.model_id, self.feed_mode)
+        archived_to = ensure_experiment_ledger(self.ml_dir, experiment_id, now_utc=now)
+        if archived_to:
+            self._log(f"New experiment {experiment_id}: previous ledger archived to {archived_to}.", now_utc=now)
+
+        flatten_requested = bool(control.get("flatten_now"))
+        if flatten_requested:
+            ctl2 = dict(control)
+            ctl2["flatten_now"] = False
+            write_json_atomic(self.ml_dir / "ml_control.json", ctl2)
+            control = ctl2
+
+        # Market status is wall-clock; scoring follows the data clock (data_asof = now - feed delay), so with the
+        # delayed SIP feed the service starts ~16 minutes after the open and finishes ~16 minutes after the close.
+        data_asof = now - self.data_delay
         session = self.calendar.classify_session(now, require_verified=False)
         market_open = bool(session == "REGULAR")
+        data_session = self.calendar.classify_session(data_asof, require_verified=False)
+        data_active = bool(data_session == "REGULAR")
         next_open = None if market_open else _next_regular_open_utc(self.calendar, now)
+        data_today = data_asof.astimezone(NY_TZ).date()
+        paper_summary: Optional[Dict[str, Any]] = None
+        model_meta = {"model_id": model.model_id, "run_tag": model.card.get("run_tag"),
+                      "git_commit": model.card.get("git_commit")}
         existing_preds = read_jsonl(self.ml_dir / "ml_predictions.jsonl", limit=MAX_PREDICTION_HISTORY)
         existing_outcomes = read_jsonl(self.ml_dir / "ml_outcomes.jsonl", limit=MAX_OUTCOME_HISTORY)
 
@@ -318,13 +488,23 @@ class MlShadowService:
         if control.get("kill_switch"):
             status = "STOPPED"
             stop_requested = True
-            self._log("Kill switch active — stopping ml_shadow service cleanly.", now_utc=now)
+            paper_summary = self._paper_maintenance(control, model_meta, experiment_id, now, data_asof,
+                                                    flatten_reason="KILL_SWITCH")
+            self._log("Kill switch active — paper positions flattened, stopping ml_shadow service cleanly.", now_utc=now)
         elif control.get("paused") and not score_now:
             status = "PAUSED"
-            self._log("Cycle skipped: paused by ml_control.json.", now_utc=now)
-        elif not market_open and not score_now:
-            status = _inactive_session_status(session)
-            self._log(f"{status} (XNYS {session}, outside 09:30-16:00 ET) — idle heartbeat.", now_utc=now)
+            paper_summary = self._paper_maintenance(control, model_meta, experiment_id, now, data_asof,
+                                                    flatten_reason="FLATTEN_REQUESTED" if flatten_requested else None)
+            self._log("Cycle skipped: paused by ml_control.json (open paper positions still managed).", now_utc=now)
+        elif not data_active and not score_now:
+            status = "WAITING_FOR_DATA" if market_open else _inactive_session_status(session)
+            paper_summary = self._paper_maintenance(control, model_meta, experiment_id, now, data_asof,
+                                                    flatten_reason="FLATTEN_REQUESTED" if flatten_requested else None)
+            if market_open:
+                self._log(f"Market open; waiting for the first closed bar on the {self.feed_mode} feed "
+                          f"(data clock {iso_utc(data_asof)}).", now_utc=now)
+            else:
+                self._log(f"{status} (XNYS {session}, outside 09:30-16:00 ET) — idle heartbeat.", now_utc=now)
         else:
             enabled_syms = [s for s in control.get("enabled_symbols") or [] if s in COHORT1_SYMBOLS]
             if not enabled_syms:
@@ -332,20 +512,33 @@ class MlShadowService:
                 self._log("No symbols enabled in ml_control.json.", now_utc=now)
             else:
                 try:
-                    start_utc = now - timedelta(days=5)
-                    raw_bars_map = self.bars_fetcher(enabled_syms, start_utc, now)
+                    start_utc = data_asof - timedelta(days=5)
+                    fetch_syms = sorted(set(enabled_syms) | self._paper_position_symbols())
+                    raw_bars_map = self.bars_fetcher(fetch_syms, start_utc, data_asof)
                     existing_ids = {str(p.get("prediction_id")) for p in existing_preds if p.get("prediction_id")}
 
                     new_pred_records: List[Dict[str, Any]] = []
                     candles_by_symbol: Dict[str, List[LiteBar]] = {}
                     rejected_rows = []
 
+                    expected_today = _expected_bars(self.calendar, data_asof)
+                    for sym in fetch_syms:
+                        if sym not in enabled_syms:
+                            candles_by_symbol[sym] = self._closed_candles(sym, raw_bars_map.get(sym), data_asof)
                     for sym in enabled_syms:
-                        candles = bars_to_lite_bars(sym, raw_bars_map.get(sym) or [], calendar=self.calendar)
+                        candles = self._closed_candles(sym, raw_bars_map.get(sym), data_asof)
                         candles_by_symbol[sym] = candles
-                        gaps_by_sym[sym] = _compute_gaps_for_symbol(candles, calendar=self.calendar, now_utc=now)
+                        gaps_by_sym[sym] = _compute_gaps_for_symbol(candles, calendar=self.calendar, now_utc=data_asof)
+                        if expected_today == 0 and not score_now:
+                            # Today's first bar has not closed yet: nothing to score, and not an error.
+                            continue
 
                         last_c, feat_map, ok, rej_reasons = compute_latest_core_23_features(candles)
+                        if last_c is not None and ok and not score_now and (
+                            last_c.trading_date != data_today
+                            or (data_asof - last_c.timestamp_end_utc).total_seconds() > HEARTBEAT_STALE_SECONDS
+                        ):
+                            ok, rej_reasons = False, ("STALE_BAR:latest_closed_bar_" + iso_utc(last_c.timestamp_start_utc),)
                         if last_c is None:
                             cycle_errors += 1
                             rej = {
@@ -361,6 +554,18 @@ class MlShadowService:
                             continue
 
                         bar_ts = iso_utc(last_c.timestamp_start_utc)
+                        today_count = sum(1 for c in candles if c.trading_date == last_c.trading_date)
+                        if (not ok and rej_reasons and today_count < SESSION_WARMUP_BARS
+                                and all(str(r).startswith("WARMUP_INCOMPLETE") for r in rej_reasons)):
+                            # In-session features (ret_12, realized_vol_12, ...) need ~1 hour of today's bars, so
+                            # the first bars of every session cannot be scored. Expected, not an error, and not
+                            # written to the prediction ledger.
+                            latest_by_sym[sym] = {
+                                "symbol": sym, "bar_ts": bar_ts, "status": "WARMUP",
+                                "reason": f"session warmup: {today_count}/{SESSION_WARMUP_BARS} bars today",
+                                "logged_at": iso_utc(now), "model_id": model.model_id,
+                            }
+                            continue
                         if not ok:
                             cycle_errors += 1
                             rej = {
@@ -401,7 +606,10 @@ class MlShadowService:
                             "features": feat_map,
                             "status": "SCORED",
                             "logged_at": iso_utc(now),
-                            "manual_dry_run": bool(not market_open and score_now),
+                            "manual_dry_run": bool(not data_active and score_now),
+                            "experiment_id": experiment_id,
+                            "feed_mode": self.feed_mode,
+                            "data_asof_utc": iso_utc(data_asof),
                         }
                         latest_by_sym[sym] = rec
                         if pid not in existing_ids:
@@ -425,11 +633,32 @@ class MlShadowService:
                         append_jsonl(self.ml_dir / "ml_outcomes.jsonl", new_outcomes, max_rows=MAX_OUTCOME_HISTORY)
                         existing_outcomes = read_jsonl(self.ml_dir / "ml_outcomes.jsonl", limit=MAX_OUTCOME_HISTORY)
 
+                    if self.run_paper:
+                        signals = []
+                        for rec in new_pred_records:
+                            if rec.get("manual_dry_run"):
+                                continue
+                            sig_c = candles_by_symbol[rec["symbol"]][-1]
+                            signals.append({**rec, "bar_end_dt": sig_c.timestamp_end_utc, "trading_date": sig_c.trading_date})
+                        paper_summary = paper_sim.process_cycle(
+                            self.ml_dir,
+                            control=control,
+                            signals=signals,
+                            candles_by_symbol=candles_by_symbol,
+                            session_close_by_date=self._session_closes(candles_by_symbol),
+                            model_meta=model_meta,
+                            experiment_id=experiment_id,
+                            now_utc=now,
+                            flatten_reason="FLATTEN_REQUESTED" if flatten_requested else None,
+                        )
+
                     self._consecutive_failures = 0
                     self._error_count += cycle_errors
-                    status = "RUNNING" if market_open else _inactive_session_status(session)
+                    status = "RUNNING" if data_active else _inactive_session_status(session)
+                    warming = sum(1 for v in latest_by_sym.values() if v.get("status") == "WARMUP" and v.get("logged_at") == iso_utc(now))
                     self._log(
-                        f"Cycle done ({status}): {len(enabled_syms) - len(rejected_rows)}/{len(enabled_syms)} scored, "
+                        f"Cycle done ({status}): {len(enabled_syms) - len(rejected_rows) - warming}/{len(enabled_syms)} scored, "
+                        f"{warming} in session warmup, "
                         f"{len(new_pred_records)} new predictions, {len(new_outcomes)} settled outcomes, {len(rejected_rows)} rejected.",
                         now_utc=now,
                     )
@@ -449,7 +678,9 @@ class MlShadowService:
             if isinstance(v.get("feed_lag_sec"), (int, float))
         ]
         max_lag = max(lags) if lags else None
-        feed_stale = bool(market_open and max_lag is not None and max_lag > HEARTBEAT_STALE_SECONDS)
+        feed_stale = bool(data_active and max_lag is not None and max_lag > HEARTBEAT_STALE_SECONDS)
+        if paper_summary is None:
+            paper_summary = paper_sim.summarize(self.ml_dir, experiment_id=experiment_id, now_utc=now)
 
         scorecard = compute_scorecard(existing_preds, existing_outcomes, model_card=model.card, now_utc=now)
         drift = compute_feature_drift_psi(existing_preds, model)
@@ -461,6 +692,12 @@ class MlShadowService:
             "market_open": market_open,
             "next_regular_open_utc": iso_utc(next_open) if next_open is not None else None,
             "shadow_only_locked": True,
+            "experiment_id": experiment_id,
+            "ledger_version": LEDGER_VERSION,
+            "feed_mode": self.feed_mode,
+            "data_delay_minutes": int(self.data_delay.total_seconds() // 60),
+            "data_asof_utc": iso_utc(data_asof),
+            "data_session": data_session,
             "heartbeat_utc": iso_utc(now),
             "last_prediction_utc": last_pred_utc,
             "next_expected_utc": iso_utc(_next_cycle_utc(now)),
@@ -486,6 +723,7 @@ class MlShadowService:
             "gaps_by_symbol": gaps_by_sym,
             "scorecard_summary": scorecard,
             "drift_summary": drift,
+            "paper_summary": paper_summary,
             "stop_requested": stop_requested,
         }
         write_json_atomic(self.ml_dir / "ml_state.json", state)
@@ -508,14 +746,15 @@ class MlShadowService:
             cycles += 1
             if st.get("stop_requested") or (max_cycles is not None and cycles >= max_cycles):
                 break
-            # Sleep cleanly in 5-second increments so kill_switch / score_now reacts promptly
-            deadline = time.time() + CYCLE_SECONDS
+            # Sleep until the next 5-minute boundary + grace (bars are final by then), waking every 5 s so
+            # kill_switch / score_now / flatten_now react promptly.
+            deadline = _next_cycle_utc(datetime.now(UTC_TZ)).timestamp()
             while time.time() < deadline:
                 ctl = load_control(self.ml_dir)
                 if ctl.get("kill_switch"):
                     self.run_once()
                     return
-                if ctl.get("score_now"):
+                if ctl.get("score_now") or ctl.get("flatten_now"):
                     break
                 time.sleep(min(5.0, max(0.2, deadline - time.time())))
 
