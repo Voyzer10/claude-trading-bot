@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -75,11 +76,43 @@ def _get(path, params, timeout=8):
         raise AlpacaBlocked("refused: only an Alpaca PAPER key (id starting with PK) is used")
     req = urllib.request.Request(url, headers={"APCA-API-KEY-ID": k, "APCA-API-SECRET-KEY": s,
                                                "Accept": "application/json"}, method="GET")
+    gate = account_gate()
+    try:
+        gate.acquire(label="alpaca.py %s" % path)
+    except Exception as e:
+        raise AlpacaError("Alpaca %s: account rate gate refused (no request sent): %s" % (path, e))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
+            _observe(gate, getattr(r, "status", 200), getattr(r, "headers", None))
             return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        _observe(gate, e.code, getattr(e, "headers", None))
+        raise AlpacaError("Alpaca %s: %s" % (path, str(e).replace(s, "***")))
     except Exception as e:
         raise AlpacaError("Alpaca %s: %s" % (path, str(e).replace(s, "***")))
+
+
+_GATE = None
+
+
+def account_gate():
+    """Phase 2.4 (R1-01): every request from this module (us_ticker, paper, the chart API, us_options) draws from the
+    cross-process account gate shared with the historical downloader. Fail closed if it cannot be built."""
+    global _GATE
+    if _GATE is None:
+        try:
+            from ml_data.providers.account_rate_limit import default_alpaca_gate
+            _GATE = default_alpaca_gate()
+        except Exception as e:
+            raise AlpacaError("account rate gate unavailable (no request sent): %s" % (e,))
+    return _GATE
+
+
+def _observe(gate, status, headers):
+    try:
+        gate.observe_response(int(status or 0) or None, dict(headers.items()) if headers is not None else {})
+    except Exception:
+        pass    # adaptation is best effort after a response; the next acquire() still fails closed on bad state
 
 
 def _iso(t):

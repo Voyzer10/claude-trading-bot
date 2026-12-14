@@ -138,12 +138,25 @@ def parse_bars(symbol: str, payload: Dict) -> List[Bar]:
 
 
 class AlpacaBars:
-    def __init__(self, credential: DataCredential, feed: str, transport: Transport = urllib_transport):
+    def __init__(self, credential: DataCredential, feed: str, transport: Transport = urllib_transport, gate=None):
         if feed not in ("iex", "sip"):
             raise AlpacaDataError("feed must be iex or sip (owner decision)")
         if not isinstance(credential, DataCredential):
             raise CredentialError("a V6 DataCredential is required")
         self.cred, self.feed, self.transport = credential, feed, transport
+        self.gate = gate
+
+    def _gate(self):
+        """Phase 2.4 (R1-01): the real urllib transport must draw from the cross-process Alpaca account gate (same
+        scope as the V4 poller and the downloader: conservative, the V6 key may share the account). Injected test
+        transports are not gated unless a gate is passed. Fail closed if the gate cannot be built."""
+        if self.gate is None and self.transport is urllib_transport:
+            try:
+                from ml_data.providers.account_rate_limit import default_alpaca_gate
+                self.gate = default_alpaca_gate()
+            except Exception as e:
+                raise AlpacaDataError("account rate gate unavailable (no request sent): %s" % (e,)) from e
+        return self.gate
 
     def url(self, symbol: str, timeframe: str, start: datetime, end: datetime, page_token: Optional[str] = None) -> str:
         if timeframe not in TIMEFRAMES:
@@ -160,6 +173,12 @@ class AlpacaBars:
         for _ in range(50):
             url = self.url(symbol, timeframe, start, end, token)
             check_request("GET", url)
+            gate = self._gate()
+            if gate is not None:
+                try:
+                    gate.acquire(label="v6_runtime bars")
+                except Exception as e:
+                    raise AlpacaDataError("account rate gate refused (no request sent): %s" % (e,)) from e
             payload = self.transport("GET", url, self.cred.headers())
             out.extend(parse_bars(symbol, payload))
             token = payload.get("next_page_token")

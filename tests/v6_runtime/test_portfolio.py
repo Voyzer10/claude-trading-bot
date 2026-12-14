@@ -1,12 +1,24 @@
 """V6 portfolio around the unchanged Module E: booking = Module E figures, book gates, shadow trades, MTM, daily
 loss, recovery without double booking, signals metadata. SYNTHETIC fixture data only."""
+import importlib.util
 import json
+import os
 from decimal import Decimal
 
 import pytest
 
-import _fx
-from _fx import T
+
+def _load_fx():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_fx.py")
+    spec = importlib.util.spec_from_file_location("_fx_test_portfolio", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_fx = _load_fx()
+T = _fx.T
 from scanner_v6.exit import execution as E
 from v6_runtime.ledger import BookLedger, LedgerCorrupt
 from v6_runtime.paths import DataRoot
@@ -58,22 +70,26 @@ def test_risk_gate_rejects_oversized_entry_as_shadow(tmp_path):
     assert led.state["closed_trades"] == [] and led.open_trade is None
     assert [r["code"] for r in led.state["rejections"]] == [BOOK_RISK_EXCEEDED, BOOK_RISK_EXCEEDED]
     assert led.cash() == Decimal("1000")
+    st = pf.streams["AAA"]
+    assert st.account.cash == Decimal("100000") and st.account.position is None
+    assert not st.account.cash_events and not st.account.intervals and not st.account.latched_days
     sig = root.read_jsonl("signals", "US.jsonl")
-    exits = [s for s in sig if s["stage"] in (E.STOPPED_OUT, E.TARGET_HIT)]
-    assert exits and all(s["shadow"] and s["book_decision"] == "SHADOW" for s in exits)
+    rejected = [s for s in sig if s["book_decision"] == "REJECTED"]
+    assert len(rejected) == 2 and all(s["shadow"] and s["stage"] == E.NO_TRADE for s in rejected)
+    assert [s for s in sig if s["stage"] in (E.STOPPED_OUT, E.TARGET_HIT)] == []
 
 
 def test_one_position_per_book_across_instruments(tmp_path):
     root, led = _fx.book(tmp_path)
     pf = Portfolio(root, led, [_fx.spec("BBB"), _fx.spec("AAA")])
     _fx.feed(pf, {"AAA": _fx.candles(_fx.OPEN_ROWS, "AAA"), "BBB": _fx.candles(_fx.OPEN_ROWS, "BBB")})
-    assert led.open_trade["instrument"] == "AAA"                       # instrument-id order at the same timestamp
+    assert led.open_trade is not None and led.open_trade["instrument"] == "AAA"                       # instrument-id order at the same timestamp
     assert [(r["instrument"], r["code"]) for r in led.state["rejections"]] == [("BBB", BOOK_POSITION_LIMIT)]
 
 
 def test_open_position_mtm_and_committed(tmp_path):
     root, led, pf = _run(tmp_path, rows=_fx.OPEN_ROWS)
-    assert led.open_trade is not None and pf.mtm["status"] == "OK"
+    assert led.open_trade is not None and pf.mtm is not None and pf.mtm["status"] == "OK"
     s = pf.summary()
     assert s["mtm_status"] == "OK" and s["equity"] is not None
     exp = led.cash() + Decimal(pf.mtm["unrealized"]) - Decimal(pf.mtm["est_exit_fee"])
@@ -92,12 +108,14 @@ def test_daily_loss_latch_blocks_new_entries(tmp_path):
 
 def test_recovery_replays_without_double_booking(tmp_path):
     root, led, pf = _run(tmp_path, rows=_fx.OPEN_ROWS)
+    assert led.open_trade is not None
     seq, ot = led.state["seq"], led.open_trade["setup_id"]
     n_sig = len(root.read_jsonl("signals", "US.jsonl"))
     led2 = BookLedger.load(root, "US")
     pf2 = Portfolio(root, led2, [_fx.spec("AAA")])
     n = pf2.recover()
-    assert n == len(_fx.OPEN_ROWS) and led2.state["seq"] == seq and led2.open_trade["setup_id"] == ot
+    assert (n == len(_fx.OPEN_ROWS) and led2.state["seq"] == seq
+            and led2.open_trade is not None and led2.open_trade["setup_id"] == ot)
     assert len(root.read_jsonl("signals", "US.jsonl")) == n_sig        # signals deduplicated
     # continuing after recovery closes the SAME trade exactly once
     rest = _fx.candles(_fx.TWO_CLOSED_ROWS, "AAA")[len(_fx.OPEN_ROWS):]

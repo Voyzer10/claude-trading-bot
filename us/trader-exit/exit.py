@@ -295,6 +295,8 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
     elif stop_rule == "atr":
         if atr is None:
             raise PlanError("an atr stop needs the session's bars")
+        if atr_bars is None or atr_bars < 1:
+            raise PlanError("an atr stop needs at least 1 bar for atr_bars")
         a = D(round(atr, 6))
         raw = e - stop_param * a
         label = "%s x ATR(%d) under the entry" % (num(stop_param), atr_bars)
@@ -469,6 +471,10 @@ def session_bars(chart, day, interval, upto_slot=None, now_utc=None):
 def atr_of(bars, n=ATR_BARS):
     """Average true range of the last n bars (all of them if fewer). The first
     bar of the session uses its own high - low (no overnight gap)."""
+    if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+        raise PlanError("ATR period must be a positive integer (got %r)" % (n,))
+    if not bars:
+        raise PlanError("cannot compute ATR from empty bars")
     trs, prev = [], None
     for b in bars:
         tr = b["h"] - b["l"]

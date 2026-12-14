@@ -1,0 +1,855 @@
+{
+  "as_of_utc": "2026-01-05T14:30:00+00:00",
+  "coverage_status": "INCOMPLETE_HISTORICAL_LISTING",
+  "exchanges": [
+    "XNAS",
+    "XNYS"
+  ],
+  "member_count": 93,
+  "members": [
+    {
+      "active_ticker": "AAPL",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AAPL#67004d96eaeaf24f2a7aa16221464a2c",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ABNB",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:ABNB#e744e85405fffaa2650e3ed242f95e63",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ADBE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:ADBE#0938d1039288a38e3a6939fa68b103b3",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AMAT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AMAT#100d6891e7f0d8ab588653d05162597a",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AMD",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AMD#15b5f0e4ba21c9466cd2735a5324cdac",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AMGN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AMGN#b11cae370d8fc46cb150fceb520059e2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AMZN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AMZN#feec97a980c148d176c5064f7f0cb7eb",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AVGO",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:AVGO#e4c1b1c7159598e84ff03eecd904ed63",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "BKNG",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:BKNG#8c74150d4cd8386a368523f94629dd37",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CHTR",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:CHTR#117f307c12eea968584380e5cec6f01e",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CMCSA",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:CMCSA#d034408868a16c4cf2ed4d793ab233d2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CME",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:CME#f50cd1f3d884925dc8b7a91e32045732",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "COIN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:COIN#6117ba2bdaeedd84271854fcffb23c28",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "COST",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:COST#259e63da480801e17d68d7db3690ee01",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CRWD",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:CRWD#ecd63e5df3e1b04858f295ca6c9c4015",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CSCO",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:CSCO#fac27b0abfd550bb599c03084fb63e98",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "GILD",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:GILD#a80abce137148fe997c1bc644abc5325",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "GOOGL",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:GOOGL#74305cffe2805de51b90e5c8fa10ffd4",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "HON",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:HON#d924d2492ea328dd6aa2bd9e84d97fc2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "INTC",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:INTC#949e379b03ca0854895e94500e3de9b9",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "INTU",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:INTU#2bfb2c7264442ab7ec33e82663f2bf35",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ISRG",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:ISRG#a5d821d1016fa6170f0e677e6ed872c0",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "LIN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:LIN#bcbd811e5edc905b01a071a6f82d67aa",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MAR",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:MAR#2af3d93d02cc0bc4f3d4aeff23a6b627",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "META",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:META#b41433c47385751f3ceac4a5a2a75e0a",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MSFT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:MSFT#3e53db159cf3439f5c1faa7834249b0c",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MU",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:MU#f90e46c29ab50eaf70a914625aa0b2b8",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "NFLX",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:NFLX#b8fcc3c5a380319b8836130e8e3c9da5",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "NVDA",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:NVDA#c03f87206fe1486ba5d9bac01720b6e3",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PANW",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:PANW#09cd6c076deb6601fa7857d73ff60832",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PEP",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:PEP#0d386212941c4dbcec187758faf76122",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PLTR",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:PLTR#c229c39140dd8827812d6a28fe9c18ff",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PYPL",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:PYPL#36f7370d20e8b6028a4b487641a7031d",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "QCOM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:QCOM#eb1c49292490bc1ee690117877efa7e1",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "RIVN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:RIVN#20818a37c4d6ee58f8b80f8d31a89ebb",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "SBUX",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:SBUX#174709cfd3a18677ee87f261a8a0b7c9",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "TMUS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:TMUS#3ebe15157c9d7fcc7c9b87287501e788",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "TSLA",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:TSLA#5bd509f9de5fad6df03a70078297ee0f",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "TXN",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNAS",
+      "instrument_id": "US:NASDAQ:EQUITY:TXN#732363c3fbcdbc7bd7fd2cd4187171a0",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ABBV",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:ABBV#8985e4e43af6c4aa0d8267b295739c65",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "AXP",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:AXP#af847038bbe3b0eb4808c8b3eb7384fb",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "BA",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:BA#3fa158d57e69f8bb12c1a1184c824de2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "BAC",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:BAC#f642c657fc8a035dd6936c5cd9ef05f6",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "BLK",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:BLK#153f69852910f76ee1d4d53864e1820e",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "C",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:C#24eb347fd6705cfc58be67155778c165",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CAT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:CAT#3810e9594c7565ff63c0e8d59394988f",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CI",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:CI#168611a7da3f695d84bb6dcb9524e738",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CRM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:CRM#8ad56bc06325628c9ddcdfb337af7025",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CVS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:CVS#346b40bf9c033224551614c205c75818",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "CVX",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:CVX#e3f1b18e5407046db7f2fb47dc1666fc",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "DE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:DE#18543db69c579ad0c967b1e1d9938521",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "DHR",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:DHR#c8b4025b12b00d51afea5d39d8f59c08",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "DIS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:DIS#cafaafe892e272c87decf4db6cc92262",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "DOW",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:DOW#7337c3ad1711857727cfc87fdfeee563",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "F",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:F#1449826da8fed287ade3a7200fd8b16a",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "FDX",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:FDX#e0a698676e25cc3e3b633f004ee63057",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "GE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:GE#48e92cdcca6280252aeb091e100494d0",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "GM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:GM#602d6249c956505f249b44b09c2f293d",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "GS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:GS#f10e8582b344320cb3a0c2d69718b7a9",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "HD",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:HD#2a3d2204be68aefa9facfc8e140e74a1",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "HLT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:HLT#fff4cab05131177aaf204869d4f6f28e",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ICE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:ICE#143f141b50217c45f51ad6c3eaed7a39",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "JNJ",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:JNJ#1cdbf3a9a352c1c990fa3e890643113d",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "JPM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:JPM#3fbeab70ed1c93fb59e70d7e396a5f3d",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "KO",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:KO#3d6f781298f7f7fe244cd6b0acc94317",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "LLY",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:LLY#e6bee68b5c77b215d5c4623f15bb34cb",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "LMT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:LMT#bbe643365f1eea69cf718a508ce52738",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "LYFT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:LYFT#37f60f3909e99c6c5318c30293c4bb49",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MA",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:MA#c1652996e7ee90e1f04c9e0f77eca4b0",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MCD",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:MCD#ba5406e7b7d67bbd10ee3b426c74ac72",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MMM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:MMM#699e616eda47168380efd73601bb7bda",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MRK",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:MRK#0124a04f1ccb7af86c9ec5283fa6f332",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "MS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:MS#d0918ecd2dcdfb8a3776d45d2c189fc8",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "NKE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:NKE#8aa291977b02b1e3d83e0320bb9ed415",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "NOW",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:NOW#d4e51127898046e59cdfb7eb526c9fe3",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "ORCL",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:ORCL#b5fa668eb8d40c3dd6784ca83dd1bad2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PFE",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:PFE#cfa0ccb525fd4577685c2e81cdecf680",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "PG",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:PG#15dd874f293fbebcef1ad7ef8230d502",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "RTX",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:RTX#3602b6cbf59df600057f117044fa21ea",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "SCHW",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:SCHW#5ceb5b40cc73d2124cd927d941b3d825",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "SHOP",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:SHOP#37958d32cd9e137dd648af6430a002f2",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "SNOW",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:SNOW#a21f259c5766a5063f9660a9e83be72b",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "SPGI",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:SPGI#857e9f159721ba0dc4605900b588f503",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "T",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:T#5f92dbdf9fabd600d24b95aaebf26bfb",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "TMO",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:TMO#e2e86d0c9e4aa006b1398dc12db07e73",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "UBER",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:UBER#48dacdc12e07b420c15aace6fe327157",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "UNH",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:UNH#2fb80d4c56b4abc80101a72030258c9b",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "UPS",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:UPS#8ab599fe05d8e6e98e1b5643d5eb7710",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "V",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:V#3ef5f9b1748005bcabac8f9ed4177294",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "VZ",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:VZ#881f4d9c2947130b7f7e51e856313c55",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "WFC",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:WFC#bdccab9a05ba6d304f8549d90b494725",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "WMT",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:WMT#aa0b7427891f35dbc9939ff857f65588",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    },
+    {
+      "active_ticker": "XOM",
+      "delisting_effective_utc": null,
+      "exchange_mic": "XNYS",
+      "instrument_id": "US:NYSE:EQUITY:XOM#c082af06008b1b8568df4e63dcb9dfd5",
+      "lifecycle_state": "ACTIVE",
+      "listing_effective_utc": "2026-01-05T14:30:00+00:00",
+      "security_type": "COMMON_STOCK"
+    }
+  ],
+  "security_types": [
+    "ADR",
+    "COMMON_STOCK"
+  ],
+  "snapshot_id": "pit_20260105T143000Z_710e7a0bbc55",
+  "snapshot_sha256": "710e7a0bbc55fddeced97933354a7c90f310ef88d7206ebf775ba7e4e657eb2d",
+  "universe_version": "2.0.0"
+}

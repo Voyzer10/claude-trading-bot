@@ -1,0 +1,17 @@
+[Unit]
+Description=Trader ML Shadow scoring worker (Cohort 1 US 5m, shadow-only -> trader/live/ml/; no trade path)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/opt/trader
+EnvironmentFile=/etc/trader/trader.env
+ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow --loop
+Restart=always
+RestartSec=15
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
+

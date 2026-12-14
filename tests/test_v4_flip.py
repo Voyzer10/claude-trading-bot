@@ -94,7 +94,11 @@ if __name__ == "__main__":
                 over += 1
             if t.get("latest_bos"):
                 stacked += 1
-                if not live_then or any(t["bos"] <= u.get("bos", u["i"]) for u in live_then):
+                # an open secondary (OB / FVG) has no BOS of its own: it counts its primary's BOS (prim_bos),
+                # as the replace and latest-BOS rules do
+                if not live_then or any(
+                        t["bos"] <= (u["bos"] if u.get("bos") is not None else u.get("prim_bos", u["i"]))
+                        for u in live_then):
                     ok_lb = False
                     print("   bad latest", t["i"], t["bos"], [(u["i"], u.get("bos")) for u in live_then])
         if any(t.get("latest_bos") for t in V4.sequence(rows, day_of, intraday=True, latest_bos=False)):
@@ -150,6 +154,7 @@ if __name__ == "__main__":
         P.book_of(led, "NSE")["cash"] = 48000.0
         P.save_json(P.LEDGER, led)
         P.fetch_price = lambda m, t: (995.0, datetime.now(timezone.utc))
+        P.fetch_minutes = lambda m, t, days: []   # offline: no 1-minute candle download (default CI has no network)
         P.session = lambda m, n: "open"
         P.past_flat_by = lambda m, acc, n: False
         s = {"setup": "v4_primary_short", "side": "short", "scanner": "v4", "name": "v4 primary short",

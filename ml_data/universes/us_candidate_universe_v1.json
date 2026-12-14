@@ -1,0 +1,1441 @@
+{
+  "exclusions": [
+    {
+      "rationale": "Block, Inc. changed ticker from SQ to XYZ in Jan 2025; excluded from v1 continuous-symbol 95-name set pending corporate-action mapping approval.",
+      "reason_code": "TICKER_CHANGE_CONTINUITY",
+      "symbol": "SQ"
+    }
+  ],
+  "member_count": 95,
+  "members": [
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AAPL#67004d96eaeaf24f2a7aa16221464a2c",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AAPL",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AAPL"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:MSFT#3e53db159cf3439f5c1faa7834249b0c",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MSFT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MSFT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:NVDA#c03f87206fe1486ba5d9bac01720b6e3",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "NVDA",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "NVDA"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AMZN#feec97a980c148d176c5064f7f0cb7eb",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AMZN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AMZN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:GOOGL#74305cffe2805de51b90e5c8fa10ffd4",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "GOOGL",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "GOOGL"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:META#b41433c47385751f3ceac4a5a2a75e0a",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "META",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "META"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:TSLA#5bd509f9de5fad6df03a70078297ee0f",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "TSLA",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "TSLA"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AVGO#e4c1b1c7159598e84ff03eecd904ed63",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AVGO",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AVGO"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:JPM#3fbeab70ed1c93fb59e70d7e396a5f3d",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "JPM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "JPM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:V#3ef5f9b1748005bcabac8f9ed4177294",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "V",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "V"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:MA#c1652996e7ee90e1f04c9e0f77eca4b0",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MA",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MA"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:UNH#2fb80d4c56b4abc80101a72030258c9b",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "UNH",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "UNH"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:HD#2a3d2204be68aefa9facfc8e140e74a1",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "HD",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "HD"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:PG#15dd874f293fbebcef1ad7ef8230d502",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PG",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PG"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:COST#259e63da480801e17d68d7db3690ee01",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "COST",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "COST"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:JNJ#1cdbf3a9a352c1c990fa3e890643113d",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "JNJ",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "JNJ"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:XOM#c082af06008b1b8568df4e63dcb9dfd5",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "XOM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "XOM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:CVX#e3f1b18e5407046db7f2fb47dc1666fc",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CVX",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CVX"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:ABBV#8985e4e43af6c4aa0d8267b295739c65",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ABBV",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ABBV"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:MRK#0124a04f1ccb7af86c9ec5283fa6f332",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MRK",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MRK"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:PEP#0d386212941c4dbcec187758faf76122",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PEP",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PEP"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:KO#3d6f781298f7f7fe244cd6b0acc94317",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "KO",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "KO"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:WMT#aa0b7427891f35dbc9939ff857f65588",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "WMT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "WMT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:BAC#f642c657fc8a035dd6936c5cd9ef05f6",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "BAC",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "BAC"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:WFC#bdccab9a05ba6d304f8549d90b494725",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "WFC",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "WFC"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:CSCO#fac27b0abfd550bb599c03084fb63e98",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CSCO",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CSCO"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:ORCL#b5fa668eb8d40c3dd6784ca83dd1bad2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ORCL",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ORCL"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:CRM#8ad56bc06325628c9ddcdfb337af7025",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CRM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CRM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:ADBE#0938d1039288a38e3a6939fa68b103b3",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ADBE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ADBE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AMD#15b5f0e4ba21c9466cd2735a5324cdac",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AMD",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AMD"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:INTC#949e379b03ca0854895e94500e3de9b9",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "INTC",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "INTC"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:QCOM#eb1c49292490bc1ee690117877efa7e1",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "QCOM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "QCOM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:TXN#732363c3fbcdbc7bd7fd2cd4187171a0",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "TXN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "TXN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AMAT#100d6891e7f0d8ab588653d05162597a",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AMAT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AMAT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:MU#f90e46c29ab50eaf70a914625aa0b2b8",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MU",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MU"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:NFLX#b8fcc3c5a380319b8836130e8e3c9da5",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "NFLX",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "NFLX"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:DIS#cafaafe892e272c87decf4db6cc92262",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "DIS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "DIS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:NKE#8aa291977b02b1e3d83e0320bb9ed415",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "NKE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "NKE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:MCD#ba5406e7b7d67bbd10ee3b426c74ac72",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MCD",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MCD"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:SBUX#174709cfd3a18677ee87f261a8a0b7c9",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SBUX",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SBUX"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:MAR#2af3d93d02cc0bc4f3d4aeff23a6b627",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MAR",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MAR"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:HLT#fff4cab05131177aaf204869d4f6f28e",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "HLT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "HLT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:BKNG#8c74150d4cd8386a368523f94629dd37",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "BKNG",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "BKNG"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:ABNB#e744e85405fffaa2650e3ed242f95e63",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ABNB",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ABNB"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:UBER#48dacdc12e07b420c15aace6fe327157",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "UBER",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "UBER"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:LYFT#37f60f3909e99c6c5318c30293c4bb49",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "LYFT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "LYFT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:CAT#3810e9594c7565ff63c0e8d59394988f",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CAT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CAT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:DE#18543db69c579ad0c967b1e1d9938521",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "DE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "DE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:BA#3fa158d57e69f8bb12c1a1184c824de2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "BA",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "BA"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:GE#48e92cdcca6280252aeb091e100494d0",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "GE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "GE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:HON#d924d2492ea328dd6aa2bd9e84d97fc2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "HON",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "HON"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:LMT#bbe643365f1eea69cf718a508ce52738",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "LMT",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "LMT"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:RTX#3602b6cbf59df600057f117044fa21ea",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "RTX",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "RTX"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:UPS#8ab599fe05d8e6e98e1b5643d5eb7710",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "UPS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "UPS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:FDX#e0a698676e25cc3e3b633f004ee63057",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "FDX",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "FDX"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:GS#f10e8582b344320cb3a0c2d69718b7a9",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "GS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "GS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:MS#d0918ecd2dcdfb8a3776d45d2c189fc8",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:C#24eb347fd6705cfc58be67155778c165",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "C",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "C"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:AXP#af847038bbe3b0eb4808c8b3eb7384fb",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AXP",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AXP"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:BLK#153f69852910f76ee1d4d53864e1820e",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "BLK",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "BLK"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:SCHW#5ceb5b40cc73d2124cd927d941b3d825",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SCHW",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SCHW"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:PYPL#36f7370d20e8b6028a4b487641a7031d",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PYPL",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PYPL"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:SHOP#37958d32cd9e137dd648af6430a002f2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SHOP",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SHOP"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:COIN#6117ba2bdaeedd84271854fcffb23c28",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "COIN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "COIN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:PLTR#c229c39140dd8827812d6a28fe9c18ff",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PLTR",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PLTR"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:SNOW#a21f259c5766a5063f9660a9e83be72b",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SNOW",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SNOW"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:CRWD#ecd63e5df3e1b04858f295ca6c9c4015",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CRWD",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CRWD"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:PANW#09cd6c076deb6601fa7857d73ff60832",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PANW",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PANW"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:NOW#d4e51127898046e59cdfb7eb526c9fe3",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "NOW",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "NOW"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:INTU#2bfb2c7264442ab7ec33e82663f2bf35",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "INTU",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "INTU"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:ISRG#a5d821d1016fa6170f0e677e6ed872c0",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ISRG",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ISRG"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:LLY#e6bee68b5c77b215d5c4623f15bb34cb",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "LLY",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "LLY"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:PFE#cfa0ccb525fd4577685c2e81cdecf680",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "PFE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "PFE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:TMO#e2e86d0c9e4aa006b1398dc12db07e73",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "TMO",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "TMO"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:DHR#c8b4025b12b00d51afea5d39d8f59c08",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "DHR",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "DHR"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:AMGN#b11cae370d8fc46cb150fceb520059e2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "AMGN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "AMGN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:GILD#a80abce137148fe997c1bc644abc5325",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "GILD",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "GILD"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:CVS#346b40bf9c033224551614c205c75818",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CVS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CVS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:CI#168611a7da3f695d84bb6dcb9524e738",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CI",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CI"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:T#5f92dbdf9fabd600d24b95aaebf26bfb",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "T",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "T"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:VZ#881f4d9c2947130b7f7e51e856313c55",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "VZ",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "VZ"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:TMUS#3ebe15157c9d7fcc7c9b87287501e788",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "TMUS",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "TMUS"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:CMCSA#d034408868a16c4cf2ed4d793ab233d2",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CMCSA",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CMCSA"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:CHTR#117f307c12eea968584380e5cec6f01e",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CHTR",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CHTR"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:SPGI#857e9f159721ba0dc4605900b588f503",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SPGI",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SPGI"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:ICE#143f141b50217c45f51ad6c3eaed7a39",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "ICE",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "ICE"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:CME#f50cd1f3d884925dc8b7a91e32045732",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "CME",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "CME"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:MMM#699e616eda47168380efd73601bb7bda",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "MMM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "MMM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:DOW#7337c3ad1711857727cfc87fdfeee563",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "DOW",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "DOW"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:LIN#bcbd811e5edc905b01a071a6f82d67aa",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "LIN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "LIN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:F#1449826da8fed287ade3a7200fd8b16a",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "F",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "F"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NYSE",
+      "instrument_id": "US:NYSE:EQUITY:GM#602d6249c956505f249b44b09c2f293d",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "GM",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "GM"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "EQUITY",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:EQUITY:RIVN#20818a37c4d6ee58f8b80f8d31a89ebb",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "RIVN",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "RIVN"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "ETF",
+      "currency": "USD",
+      "exchange": "ARCA",
+      "instrument_id": "US:ARCA:ETF:SPY#698003058a1615f530659233d93ea6f8",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "SPY",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "SPY"
+    },
+    {
+      "active_status": "ACTIVE",
+      "asset_type": "ETF",
+      "currency": "USD",
+      "exchange": "NASDAQ",
+      "instrument_id": "US:NASDAQ:ETF:QQQ#0f49f21cbdb6857464f9f609a1894186",
+      "mapping_history": [
+        {
+          "provider": "alpaca",
+          "provider_symbol": "QQQ",
+          "segment": "US_EQUITY"
+        }
+      ],
+      "symbol": "QQQ"
+    }
+  ],
+  "source_legacy_count": 96,
+  "universe_id": "us_candidate_universe",
+  "universe_sha256": "cac69f2b33e16748bb4bf0a2b96eb87edc69ee7383afdc874947f7f69a454b66",
+  "universe_version": "1.0.0"
+}

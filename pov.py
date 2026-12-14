@@ -103,7 +103,8 @@ def charts():
         pass
     try:
         import scan_crypto
-        out += [("CRYPTO:" + s, "CRYPTO", s) for s in scan_crypto.universe()]
+        syms, _ = scan_crypto.universe()
+        out += [("CRYPTO:" + s, "CRYPTO", s) for s in syms]
     except Exception:
         pass
     try:

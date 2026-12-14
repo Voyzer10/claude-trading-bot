@@ -228,7 +228,8 @@ def crypto_cycle(state, a):
 def cycle(state, a, markets):
     now = now_ist()
     today = now.date().isoformat()
-    state.setdefault("markets", {})
+    if not isinstance(state.get("markets"), dict):
+        state["markets"] = {}
     state["errors"] = []
     for m in markets:
         if m == "CRYPTO":
@@ -449,6 +450,8 @@ def active_markets(markets, control):
 
 def positions_only(state):
     """Paused, or every started market switched off: still watch open paper positions (stops must work)."""
+    if not isinstance(state.get("markets"), dict):
+        state["markets"] = {}
     state["errors"] = []
     snap = paper_snapshot()
     if snap is not None:
@@ -575,6 +578,8 @@ def main(argv=None):
     stocks = [m for m in markets if m in S.SUFFIX]
     always = [m for m in markets if m in ("CRYPTO", "US", "FNO")]
     state = load_state()
+    if not isinstance(state.get("markets"), dict):
+        state["markets"] = {}
     state.update({"status": "running", "markets_scanned": markets, "pid": os.getpid()})
     stag = _scanner_tag(markets)
     log("live.py started: %s%s, every %d s in the session%s. Ctrl+C to stop."
@@ -636,8 +641,9 @@ def main(argv=None):
                     save_state(state)
                     if not now_scan:
                         continue
-                    if (state["markets"].get("CRYPTO") or {}).get("intraday"):
-                        state["markets"]["CRYPTO"]["intraday"]["as_of"] = None  # rescan the last candle
+                    crypto_state = (state.get("markets") or {}).get("CRYPTO")
+                    if isinstance(crypto_state, dict) and isinstance(crypto_state.get("intraday"), dict):
+                        crypto_state["intraday"]["as_of"] = None  # rescan the last candle
                     break
     except Restart:
         state["status"] = "restarting (dashboard)"

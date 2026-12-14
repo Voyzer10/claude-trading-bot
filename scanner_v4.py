@@ -746,14 +746,18 @@ def _flip(opens, sides, srcs, day, carry_day, k, intraday, p):
     return None
 
 
+def _open_bos(tr):
+    bos = tr.get("bos") if tr.get("bos") is not None else tr.get("prim_bos")
+    return tr["i"] if bos is None else bos
+
+
 def _replace(opens, sides, srcs, day, k, intraday, p):
     """The replace rule (owner, 17 Nov 2026): a setup of either side whose BOS is newer than every open trade's BOS
     (a secondary counts its primary's BOS) triggers: the open trades are closed at this candle's close and the newest
     such setup is taken. (side, trigger, fill, trades to close) or None; fill None = the live, pending case."""
     if any(k <= tr["i"] for tr in opens):
         return None
-    ref = max(tr.get("bos", tr.get("prim_bos")) if tr.get("bos", tr.get("prim_bos")) is not None else tr["i"]
-              for tr in opens)
+    ref = max(_open_bos(tr) for tr in opens)
     best = None
     for s in (0, 1):
         for t in sides[s].trig:
@@ -774,7 +778,7 @@ def _latest(opens, sides, srcs, day, k, intraday, p):
     None; the oldest of the newer setups first."""
     if not p.get("latest_bos") or len(opens) >= int(p.get("max_open") or 1):
         return None
-    newest = max(tr.get("bos", tr["i"]) for tr in opens)
+    newest = max(_open_bos(tr) for tr in opens)
     best = None
     for s in (0, 1):
         for t in sides[s].trig:

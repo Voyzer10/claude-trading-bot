@@ -1,0 +1,7 @@
+# OPTIONAL experiment-tracking extra (MLflow local tracking server). Not needed by the core Phase 1 pipeline or core CI.
+# Install on top of the core set, with the lock file for your platform as constraints:
+#   Windows / Python 3.11 (developer .venv):
+#     python -m pip install -r ml_data/requirements.txt -r ml_data/requirements-mlflow.txt -c ml_data/requirements-mlflow.lock.txt
+#   Linux / Python 3.12 (CI job ml_data_mlflow):
+#     python -m pip install -r ml_data/requirements.txt -r ml_data/requirements-mlflow.txt -c ml_data/requirements-mlflow.lock.linux-py312.txt
+mlflow==3.18.0

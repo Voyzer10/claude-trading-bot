@@ -9,14 +9,29 @@ Fixture configuration is test-only (IR-3 / OQ-15): tick size 0.01 unless a test 
     python tests/scanner_v6/test_candlesticks.py   (or: python -m pytest tests/scanner_v6)
 """
 import hashlib
+import importlib.util
 import os
 import random
 import sys
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction as F
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _util import raises, run_main  # noqa: E402
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+
+def _load_util():
+    spec = importlib.util.spec_from_file_location("_util_candlesticks", os.path.join(_HERE, "_util.py"))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_UTIL = _load_util()
+raises = _UTIL.raises
+run_main = _UTIL.run_main
 
 from scanner_v6.data.candle_models import CandleError, CandleSeries  # noqa: E402
 from scanner_v6.data.market_config import MarketDataConfig  # noqa: E402
@@ -25,8 +40,8 @@ from scanner_v6.entry.candlesticks import (  # noqa: E402
     ENGULFING, EVENING_STAR, GRAVESTONE_DOJI, HAMMER, HAMMER_HANGING_MAN, HANGING_MAN, INVERTED_HAMMER,
     LONG_LEGGED_DOJI, MISSING_TICK_SIZE, MORNING_STAR, NEUTRAL, PATTERN_TYPES, SCORED, SHOOTING_STAR, SIDEWAYS,
     UNCLASSIFIED_SHAPE, UNDETERMINED, UNKNOWN, UNSCORABLE, UPTREND, ZERO_RANGE, ZERO_RANGE_IN_WINDOW,
-    CandlestickConfig, CandlestickConfigError, CandlestickStream, PatternEvent, detect_candlestick_patterns,
-    pattern_id)
+    CandlestickConfig, CandlestickConfigError, CandlestickStream, PatternEvent, TrendContext,
+    detect_candlestick_patterns, pattern_id)
 
 T0 = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
 INS, TF = "TEST-SYN", "5m"
@@ -41,6 +56,11 @@ def series(rows):
 
 def run(rows, market=CFG, config=None):
     return detect_candlestick_patterns(series(rows), INS, TF, market, config)
+
+
+def _trend(p: PatternEvent) -> TrendContext:
+    assert p.trend is not None, f"expected trend context on {p}"
+    return p.trend
 
 
 def r2(x):
@@ -129,7 +149,7 @@ def test_single_candle_fixtures_unknown_context():
             e2 |= swap.get(x, {x})
         rep = run([cndl])
         assert at(rep, 0) == e2, (name, at(rep, 0), e2)
-        assert all(p.trend.context == UNKNOWN for p in rep.patterns)
+        assert all(_trend(p).context == UNKNOWN for p in rep.patterns)
 
 
 MIRROR = {CL: CL, LL: LL, GR: DF, DF: GR,
@@ -238,10 +258,12 @@ def test_trend_context_labels_and_mapping():
     for kind, ctxv, direction in (("UP", UPTREND, "BULLISH"), ("DOWN", DOWNTREND, "BEARISH"),
                                   ("SIDE", SIDEWAYS, "NEUTRAL")):
         p = [x for x in run(ctx(kind) + [shape]).patterns if x.pattern_type == HAMMER_HANGING_MAN][0]
-        assert (p.trend.context, p.trend.direction) == (ctxv, direction)
-        assert p.trend.candles == tuple(range(10)) and p.trend.threshold == 2 * 0.01
+        tr = _trend(p)
+        assert (tr.context, tr.direction) == (ctxv, direction)
+        assert tr.candles == tuple(range(10)) and tr.threshold == 2 * 0.01
     p = [x for x in run(ctx("UP")[1:] + [shape]).patterns if x.pattern_type == HAMMER_HANGING_MAN][0]
-    assert (p.trend.context, p.trend.direction, p.trend.reason) == (UNKNOWN, "UNKNOWN", "INSUFFICIENT_HISTORY")
+    tr = _trend(p)
+    assert (tr.context, tr.direction, tr.reason) == (UNKNOWN, "UNKNOWN", "INSUFFICIENT_HISTORY")
 
 
 def test_trend_threshold_boundary_exact_binary_tick():
@@ -251,7 +273,7 @@ def test_trend_threshold_boundary_exact_binary_tick():
     for recent, exp in ((100.5, SIDEWAYS), (100.75, UPTREND), (99.5, SIDEWAYS), (99.25, DOWNTREND)):
         rows = [(100.0, 100.25, 99.75, 100.0)] * 5 + [(recent, recent + 0.25, recent - 0.25, recent)] * 5 + [shape]
         p = [x for x in run(rows, m).patterns if x.pattern_type == HAMMER_HANGING_MAN][0]
-        assert p.trend.context == exp, (recent, p.trend)
+        assert _trend(p).context == exp, (recent, p.trend)
 
 
 def test_trend_threshold_boundary_decimal_tick():
@@ -262,7 +284,7 @@ def test_trend_threshold_boundary_decimal_tick():
                         (100.01, SIDEWAYS)):
         rows = [(100.0, 100.1, 99.9, 100.0)] * 5 + [(recent, r2(recent + 0.1), r2(recent - 0.1), recent)] * 5 + [shape]
         p = [x for x in run(rows).patterns if x.pattern_type == HAMMER_HANGING_MAN][0]
-        assert p.trend.context == exp, (recent, p.trend)
+        assert _trend(p).context == exp, (recent, p.trend)
 
 
 def test_pattern_candles_excluded_from_context():
@@ -270,10 +292,12 @@ def test_pattern_candles_excluded_from_context():
     window ending at 12 bearish-to-bullish different."""
     rep = star((100.2, 101.0, 100.1, 100.9), kind="SIDE")
     p = [x for x in rep.patterns if x.pattern_type == MORNING_STAR][0]
-    assert p.trend.candles == tuple(range(10)) and p.trend.context == SIDEWAYS and p.trend.d == 0.0
+    pt = _trend(p)
+    assert pt.candles == tuple(range(10)) and pt.context == SIDEWAYS and pt.d == 0.0
     e = [x for x in run(ctx("UP") + [(100.8, 101.0, 100.0, 100.2), (100.1, 101.0, 100.0, 100.9)]).patterns
          if x.pattern_type == ENGULFING][0]
-    assert e.trend.candles == tuple(range(10)) and e.trend.context == UPTREND
+    et = _trend(e)
+    assert et.candles == tuple(range(10)) and et.context == UPTREND
 
 
 # ---------------------------------------------------------------- geometry, UNSCORABLE, invalid input
@@ -281,8 +305,11 @@ def test_geometry_values_and_zero_cases():
     rep = run([(100.2, 101.0, 100.0, 100.8), (100.5, 100.5, 100.5, 100.5), (100.5, 100.5, 100.0, 100.5),
                (100.0, 101.0, 100.0, 101.0)])
     g = rep.geometry
-    assert abs(g[0].body_ratio - 0.6) < 1e-12 and abs(g[0].upper_ratio - 0.2) < 1e-12 and \
-        abs(g[0].lower_ratio - 0.2) < 1e-12 and abs(g[0].close_location - 0.8) < 1e-12 and g[0].status == SCORED
+    g0 = g[0]
+    assert (g0.status == SCORED and g0.body_ratio is not None and g0.upper_ratio is not None
+            and g0.lower_ratio is not None and g0.close_location is not None)
+    assert abs(g0.body_ratio - 0.6) < 1e-12 and abs(g0.upper_ratio - 0.2) < 1e-12 and \
+        abs(g0.lower_ratio - 0.2) < 1e-12 and abs(g0.close_location - 0.8) < 1e-12
     assert (g[1].status, g[1].reason, g[1].body_ratio, g[1].range) == (UNSCORABLE, ZERO_RANGE, None, 0.0)   # R = 0
     assert g[2].body == 0.0 and g[2].body_ratio == 0.0 and g[2].upper_wick == 0.0                # zero body, zero UW
     assert g[3].upper_wick == 0.0 and g[3].lower_wick == 0.0 and g[3].body_ratio == 1.0           # marubozu: no wicks
@@ -403,7 +430,7 @@ def test_normal_range_and_normal_wick_exact():
     for name, cndl, kind, expected in cases:
         rows = ctx(kind) + [cndl]
         rep = run(rows)
-        got = {(p.pattern_type, p.pattern_label, p.bias, p.trend.context, p.context_qualified)
+        got = {(p.pattern_type, p.pattern_label, p.bias, _trend(p).context, p.context_qualified)
                for p in rep.patterns if p.end_candle == 10}
         assert got == expected, (name, got)
         assert all(p.status == DETECTED for p in rep.patterns)
@@ -451,20 +478,20 @@ def test_missing_tick_size_is_unscorable_with_no_fallback():
 
 
 def test_invalid_ohlc_and_bad_inputs_rejected():
-    raises(CandleError, series, [(100.0, 99.0, 100.5, 100.0)])           # high < low
-    raises(CandleError, series, [(100.0, 101.0, 100.0, 102.0)])          # close above high
-    raises(CandleError, series, [(float("nan"), 101.0, 100.0, 100.5)])
+    assert raises(CandleError, series, [(100.0, 99.0, 100.5, 100.0)])           # high < low
+    assert raises(CandleError, series, [(100.0, 101.0, 100.0, 102.0)])          # close above high
+    assert raises(CandleError, series, [(float("nan"), 101.0, 100.0, 100.5)])
     st = CandlestickStream(INS, TF, CFG)
     s = series([(100.0, 101.0, 99.0, 100.5), (100.0, 101.0, 99.0, 100.5)])
-    raises(ValueError, st.on_candle, s[1])                                  # out of order
-    raises(TypeError, st.on_candle, (100.0, 101.0, 99.0, 100.5))
-    raises(CandlestickConfigError, CandlestickStream, "", TF, CFG)
-    raises(CandlestickConfigError, CandlestickStream, "A:B", TF, CFG)
-    raises(CandlestickConfigError, CandlestickStream, INS, TF, {"tick_size": 0.01})
-    raises(CandlestickConfigError, CandlestickConfig, doji_body_max=-0.1)
-    raises(CandlestickConfigError, CandlestickConfig, recent_window=0)
-    raises(ValueError, pattern_id, INS, TF, 3, "HAMMER")                    # a label is never a pattern type
-    raises(ValueError, pattern_id, INS, TF, 3, UNCLASSIFIED_SHAPE)
+    assert raises(ValueError, st.on_candle, s[1])                                  # out of order
+    assert raises(TypeError, st.on_candle, (100.0, 101.0, 99.0, 100.5))
+    assert raises(CandlestickConfigError, CandlestickStream, "", TF, CFG)
+    assert raises(CandlestickConfigError, CandlestickStream, "A:B", TF, CFG)
+    assert raises(CandlestickConfigError, CandlestickStream, INS, TF, {"tick_size": 0.01})
+    assert raises(CandlestickConfigError, CandlestickConfig, doji_body_max=-0.1)
+    assert raises(CandlestickConfigError, CandlestickConfig, recent_window=0)
+    assert raises(ValueError, pattern_id, INS, TF, 3, "HAMMER")                    # a label is never a pattern type
+    assert raises(ValueError, pattern_id, INS, TF, 3, UNCLASSIFIED_SHAPE)
 
 
 def test_thresholds_configurable_per_instrument():
@@ -490,8 +517,8 @@ def test_overlap_no_suppression_and_ids():
     assert (h.stamp.index, h.stamp.confirmed_index, h.stamp.ts) == (10, 10, T0 + timedelta(minutes=50))
     assert (h.instrument, h.timeframe, h.start_candle, h.end_candle, h.evaluation_status) == (INS, TF, 10, 10, SCORED)
     assert h.geometry[0].index == 10 and h.reasons[0] == "16.D.6"
-    raises(Exception, PatternEvent, "pattern:X:5m:1:CLASSIC_DOJI", h.stamp, instrument="X", timeframe="5m",
-           pattern_type=CLASSIC_DOJI, start_candle=1, end_candle=1, status="CONFIRMED")         # DETECTED only
+    assert raises(Exception, PatternEvent, "pattern:X:5m:1:CLASSIC_DOJI", h.stamp, instrument="X", timeframe="5m",
+                  pattern_type=CLASSIC_DOJI, start_candle=1, end_candle=1, status="CONFIRMED")         # DETECTED only
 
 
 def test_no_buy_sell_or_confirmation_fields():
@@ -631,7 +658,7 @@ def test_randomized_against_exact_rational_oracle():
     for seed in range(40):
         rc = rand_rows(seed, 250)
         rep = run(as_prices(rc))
-        got = {(p.start_candle, p.end_candle, p.pattern_type, p.pattern_label, p.bias, p.trend.context)
+        got = {(p.start_candle, p.end_candle, p.pattern_type, p.pattern_label, p.bias, _trend(p).context)
                for p in rep.patterns}
         exp = _oracle(rc, 1)
         assert got == exp, (seed, sorted(got - exp)[:5], sorted(exp - got)[:5])

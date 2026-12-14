@@ -15,8 +15,10 @@ Every decision record (trader/live/decisions.jsonl) keeps its step 5. Four kinds
 They are normalised to one shape here; anything else stays in "raw".
 """
 import json
+import math
 import os
 from collections import Counter
+from typing import Any
 
 from fastapi import APIRouter
 
@@ -31,9 +33,20 @@ def _f(x):
         return None
 
 
+def _pos_int(x):
+    """A recorded candle count -> a positive int, or None when it is missing, malformed, non-finite or <= 0."""
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return int(v) if math.isfinite(v) and v >= 1 else None
+
+
 def normalise(tm):
     """One step-5 dict -> the common fields (None where that engine did not report it)."""
-    out = {"engine": "other", "gate": None, "p_target": None, "p_stop": None, "p_neither": None, "avg_r": None,
+    out: dict[str, Any] = {"engine": "other", "gate": None, "p_target": None, "p_stop": None, "p_neither": None, "avg_r": None,
            "paths": None, "bars": None, "hist_trades": None, "hist_win": None, "hist_avg_r": None, "hist_days": None,
            "verdict": tm.get("verdict") if isinstance(tm.get("verdict"), str) else None}
     if isinstance(tm.get("replay"), dict) and "gate" in tm:                  # v4 (timemachine_v4.py)
@@ -171,7 +184,14 @@ def chart_timemachine(time: str, symbol: str, show: int = 60):
     target = float("%.6g" % target) if target is not None else None
     market, sym = symbol.split(":", 1) if ":" in symbol else ("US", symbol)
     m2, s2, chart, _box = CH.chart_of({"key": symbol, "market": market, "symbol": sym})
-    bar = CH._ts(sc.get("bar_end")) or CH._ts(rec["time"])
+    # the decision candle's close time: bar_end, else the decision's own time. Never invented: a decision with
+    # neither (missing or malformed) cannot be placed on a chart.
+    bar = CH._ts(sc.get("bar_end"))
+    if bar is None:
+        bar = CH._ts(rec.get("time"))
+    if bar is None:
+        raise HTTPException(422, "no valid candle time recorded for this decision (bar_end %r, time %r)"
+                            % (str(sc.get("bar_end"))[:40], str(rec.get("time"))[:40]))
     try:
         hist = _history_rows(m2, s2, bar + 300)
         cs = CH.candles(m2, s2, datetime.fromtimestamp(bar, _tz.utc))
@@ -179,14 +199,16 @@ def chart_timemachine(time: str, symbol: str, show: int = 60):
         raise HTTPException(502, "candles for %s: %s" % (chart, str(e)[:200]))
     day_of, intraday = _day_fn(market if m2 != "INDEX" else "NSE")
     show = max(0, min(int(show), 200))
-    redraw, bars = None, None
+    redraw: dict[str, Any] | None = None
+    bars: int | None = None
     if len(hist) >= 50:
-        bars = n["bars"] or TM.bars_left(hist, day_of, intraday)
+        # the run's recorded candle count when it is a usable number, else the same count the engine derives
+        bars = _pos_int(n["bars"]) or TM.bars_left(hist, day_of, intraday)
         seed = tm.get("seed")
         if seed is None:      # an older run saved no seed: a fixed one per run, so the chart is the same every time
             import zlib
             seed = zlib.crc32(("%s|%s" % (symbol, time)).encode())
-        redraw = TM.replay(hist, side, entry, stop, target, int(bars), TM.PATHS, seed, keep=show)
+        redraw = TM.replay(hist, side, entry, stop, target, bars, TM.PATHS, seed, keep=show)
     start = (hist[-1][0].timestamp() if hist else bar) + 300     # the replays start after the last closed candle
     marks, _ = CH.setup_markers(rec)
     marks.append({"t": bar, "kind": "entry" if str(rec.get("result", "")).startswith("PAPER") else "skip",

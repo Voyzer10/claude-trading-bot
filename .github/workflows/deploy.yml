@@ -67,4 +67,4 @@ jobs:
         if: steps.cfg.outputs.skip != 'true'
         run: |
           ssh -i ~/.ssh/deploy_key -o BatchMode=yes "${USER_NAME:-root}@$HOST" \
-            "for s in trader-runner trader-api trader-web; do printf '%-14s %s\n' \$s \$(systemctl is-active \$s); systemctl is-active --quiet \$s || exit 1; done"
+            "for s in trader-runner trader-api trader-web trader-ml-shadow; do printf '%-18s %s\n' \$s \$(systemctl is-active \$s); systemctl is-active --quiet \$s || exit 1; done"

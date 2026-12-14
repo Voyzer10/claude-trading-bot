@@ -63,6 +63,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -170,7 +171,10 @@ def parse_now(text):
         raise RiskError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
     if dt.tzinfo is None:
         return eastern_to_utc(dt)
-    return (dt - dt.utcoffset()).replace(tzinfo=None)
+    off = dt.utcoffset()
+    if off is None:
+        return eastern_to_utc(dt.replace(tzinfo=None))
+    return (dt - off).replace(tzinfo=None)
 
 
 def parse_utc(text):
@@ -181,7 +185,10 @@ def parse_utc(text):
     except ValueError:
         return None
     if dt.tzinfo is not None:
-        dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+        off = dt.utcoffset()
+        if off is None:
+            return None
+        dt = (dt - off).replace(tzinfo=None)
     return dt
 
 
@@ -277,9 +284,28 @@ def fingerprint(order):
 
 def _f(x):
     try:
-        return float(x)
+        v = float(x)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None
+
+
+def _cfg_float(c, key, default=0.0):
+    v = c.get(key)
+    if isinstance(v, (int, float, str)) and not isinstance(v, bool):
+        fv = _f(v)
+        if fv is not None:
+            return fv
+    return default
+
+
+def _cfg_int(c, key, default=0):
+    v = c.get(key)
+    if isinstance(v, (int, float, str)) and not isinstance(v, bool):
+        fv = _f(v)
+        if fv is not None:
+            return int(fv)
+    return default
 
 
 def money(x):
@@ -377,12 +403,19 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
-    prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
+    clean_prices = {}
+    for k, raw_v in (prices or {}).items():
+        fv = _f(raw_v)
+        if fv and fv > 0:
+            clean_prices[str(k).upper()] = fv
+    prices = clean_prices
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
     today = today or now_et.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
-    blocked = {str(b).upper() for b in c.get("blocked") or []}
+    raw_blocked = c.get("blocked")
+    blocked_items = raw_blocked if isinstance(raw_blocked, (list, tuple, set)) else ()
+    blocked = {str(b).upper() for b in blocked_items}
     done_today = placed_today(state, today)
     count_today = len(done_today)
     entries_today = [r for r in done_today if rec_is_entry(r)]
@@ -423,6 +456,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         typ = str(o.get("type", "market")).strip().lower()
         tif = str(o.get("time_in_force", "day")).strip().lower()
         qty, notional = o.get("qty"), o.get("notional")
+        q = _f(qty)
         plan = o.get("plan") if isinstance(o.get("plan"), dict) else {}
         oc = str(o.get("order_class") or "").strip().lower()
         legs = o.get("take_profit_limit_price") is not None or o.get("stop_loss_stop_price") is not None
@@ -461,7 +495,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if bracket:
             if notional is not None:
                 reasons.append("format: a bracket order needs a whole-share qty, not a notional amount")
-            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
+            elif q is not None and abs(q - round(q)) > 1e-9:
                 reasons.append("format: a bracket order takes whole shares only, got qty %r" % qty)
             if tif not in ("day", "gtc"):
                 reasons.append("format: a bracket order needs time_in_force day or gtc, got %r" % tif)
@@ -504,7 +538,6 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if plan_entry and live is None and sym in prices and price_times is not None and typ == "market":
             warns.append("the %s price in trader/prices.json is older than %d minutes: not used"
                          % (sym, FRESH_MINUTES))
-        q = _f(qty)
         if notional is not None and _f(notional):
             value = _f(notional)
         elif q:
@@ -523,25 +556,33 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         elif side == "buy" and held < -1e-9 and q is not None:
             exiting = q <= -held + 1e-9
         kind = "exit" if exiting else "entry"
-        if kind == "entry" and value is None and q:
-            later.append("price: no price for %s to size a %s-share order; add it to "
-                         "trader/prices.json (trader-alerts: alerts.py quote %s --write)" % (sym, qty, sym))
+        if kind == "entry" and not ref:
+            if value is None and q:
+                later.append("price: no price for %s to size a %s-share order; add it to "
+                             "trader/prices.json (trader-alerts: alerts.py quote %s --write)" % (sym, qty, sym))
+            elif notional is not None:
+                later.append("price: no reference price for %s to validate risk on a %s notional order; "
+                             "add it to trader/prices.json (trader-alerts: alerts.py quote %s --write)"
+                             % (sym, money(_f(notional) or 0), sym))
 
         # blocked list and size
         if sym in blocked:
             later.append("blocked: %s is on your blocked list" % sym)
         if value is not None:
-            if value < float(c.get("min_order_usd") or 0) - CENT:
+            min_ord = _cfg_float(c, "min_order_usd", 0.0)
+            max_ord = _cfg_float(c, "max_order_usd", 0.0)
+            if value < min_ord - CENT:
                 later.append("size: %s is under your %s minimum order"
-                             % (money(value), money(c["min_order_usd"])))
-            if c.get("max_order_usd") and value > float(c["max_order_usd"]) + CENT:
+                             % (money(value), money(min_ord)))
+            if max_ord and value > max_ord + CENT:
                 later.append("size: %s is over your %s max order"
-                             % (money(value), money(c["max_order_usd"])))
+                             % (money(value), money(max_ord)))
 
         # account effects, simulated in order
         cash = acct["cash"]
         total = cash + sum(acct["values"].values())
-        buffer_usd = total * float(c.get("cash_buffer_pct") or 0) / 100.0
+        buf_pct = _cfg_float(c, "cash_buffer_pct", 0.0)
+        buffer_usd = total * buf_pct / 100.0
         if value is not None and side == "buy" and kind == "entry":
             after_cash = cash - value
             if after_cash < -CENT and not c.get("allow_margin"):
@@ -549,13 +590,14 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                              % (money(value), money(cash)))
             elif after_cash < buffer_usd - CENT:
                 later.append("cash: leaves %s cash, under your %s%% buffer of %s"
-                             % (money(max(after_cash, 0)), _pct(c["cash_buffer_pct"]), money(buffer_usd)))
+                             % (money(max(after_cash, 0)), _pct(buf_pct), money(buffer_usd)))
             pos_after = held_value + value
-            limit = total * float(c.get("max_position_pct") or 100) / 100.0
+            max_pos_pct = _cfg_float(c, "max_position_pct", 100.0) or 100.0
+            limit = total * max_pos_pct / 100.0
             if total > 0 and pos_after > limit + CENT:
                 later.append("position: %s would be %s, %.1f%% of the %s account, over your %s%% cap"
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
-                                _pct(c["max_position_pct"])))
+                                _pct(max_pos_pct)))
         if side == "sell" and sym and kind == "entry":
             if q is not None:
                 over = q > held + 1e-9
@@ -591,7 +633,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     later.append("stop: the stop %s must be %s the entry %s for a %s"
                                  % (_p(stop), "below" if long else "above", _p(ref), side))
                 else:
-                    risk_c = int(round(abs(ref - stop) * 100))
+                    risk_c = round(abs(ref - stop) * 100)
                     risk_ps = risk_c / 100.0
                     shares = q if q is not None else ((value or 0) / ref)
                     max_loss = round(shares * risk_ps, 2)
@@ -605,7 +647,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             later.append("target: the target %s must be %s the entry %s"
                                          % (_p(target), "above" if long else "below", _p(ref)))
                         else:
-                            rr = round(int(round(abs(target - ref) * 100)) / float(risk_c), 2)
+                            rr = round(round(abs(target - ref) * 100) / float(risk_c), 2)
                             if min_rr and rr < min_rr - 1e-9:
                                 later.append("reward:risk: %.2f (target %s, entry %s, stop %s) is under your "
                                              "minimum %s" % (rr, _p(target), _p(ref), _p(stop), _num(min_rr)))
@@ -613,13 +655,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                         later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
                                      % _num(min_rr))
             daily = _f(c.get("max_daily_loss_usd"))
-            if daily and max_loss is not None:
+            if daily:
                 used = loss_today + batch_loss
-                if used + max_loss > daily + CENT:
-                    later.append("daily loss: %s already at risk today plus %s for this one = %s, over your %s "
-                                 "daily loss limit" % (money(used), money(max_loss), money(used + max_loss),
-                                                       money(daily)))
-            cap_t = int(c.get("max_trades_per_day") or 0)
+                if max_loss is not None:
+                    if used + max_loss > daily + CENT:
+                        later.append("daily loss: %s already at risk today plus %s for this one = %s, over your %s "
+                                     "daily loss limit" % (money(used), money(max_loss), money(used + max_loss),
+                                                           money(daily)))
+                elif used >= daily - CENT:
+                    later.append("daily loss: %s already at risk today, at or over your %s daily loss limit"
+                                 % (money(used), money(daily)))
+            cap_t = _cfg_int(c, "max_trades_per_day", 0)
             if cap_t and len(entries_today) + batch_entries >= cap_t:
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
@@ -629,8 +675,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                              "pattern-day-trader rule your broker applies (\"pdt_guard\": true)"
                              % (pdt_n, ", ".join(pdt_list)))
             if stop and ref and risk_ps:
+                ref_word = (REF_WORDS.get(ref_from, ref_from) if ref_from else None) or "unknown"
                 info.append("entry %s (%s), stop %s, target %s: risk %s a share"
-                            % (_p(ref), REF_WORDS.get(ref_from, ref_from), _p(stop),
+                            % (_p(ref), ref_word, _p(stop),
                                _p(target) if target else "none", _p(risk_ps)))
                 info.append("max loss %s%s, reward:risk %s%s"
                             % (money(max_loss), (" (limit %s)" % money(c["max_loss_per_trade_usd"]))
@@ -649,7 +696,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if key in placed_keys:
             later.append("duplicate: a %s %s was already placed today" % (side, sym))
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
-        cap_n = int(c.get("max_orders_per_day") or 0)
+        cap_n = _cfg_int(c, "max_orders_per_day", 0)
         if cap_n and count_today + passed_so_far >= cap_n:
             later.append("daily limit: %d placed today plus %d passed earlier in this batch, "
                          "your limit is %d a day" % (count_today, passed_so_far, cap_n))

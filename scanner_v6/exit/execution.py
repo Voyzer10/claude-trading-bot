@@ -83,17 +83,17 @@ from __future__ import annotations
 
 import bisect
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from zoneinfo import ZoneInfo
 
 from ..data.candle_models import Candle, CandleSeries
-from ..data.market_config import MarketDataConfig, SessionKind
+from ..data.market_config import MarketDataConfig, SessionCalendar, SessionKind
 from ..entry import confirmation as D
 from ..entry.candlesticks import CandlestickConfig
 from ..models import Event, EventStamp
-from .execution_config import ExecutionConfig, dec
+from .execution_config import ExecutionConfig, FeeSchedule, dec
 from .sizing import RISK_FRACTION, Costs, largest_quantity, margin_quantity, required_margin
 from .stop_loss import BUY, SELL, stop_fill, structural_sl, to_grid
 from .targets import PoolView, select_target_pool, target_price, tie_info
@@ -251,16 +251,41 @@ def _advance(rec: TradeRecord, status: str, k: int, ts: datetime, cause: Optiona
                    detail=detail if detail is not None else rec.detail, data_state=data_state, **changes)
 
 
+@dataclass(frozen=True)
+class _ReadyConfig:
+    """Narrowed view of a complete ExecutionConfig + MarketDataConfig (after `self.missing == ()`)."""
+    session: SessionCalendar
+    timeframe: timedelta
+    tick_size: float
+    starting_equity: Decimal
+    entry_ticks: int
+    stop_exit_ticks: int
+    max_gap_ticks: int
+    sl_buffer_ticks: int
+    tp_offset_ticks: int
+    contract_multiplier: Decimal
+    quantity_step: Decimal
+    min_quantity: Decimal
+    fee_schedule: FeeSchedule
+    price_rounding_mode: str
+    initial_margin_rate: Decimal
+    trading_day_start: Optional[time]
+
+
 @dataclass
 class _Account:
     cash: Decimal
     position: Optional[str] = None
     cash_events: List[Tuple[datetime, bool, Decimal]] = field(default_factory=list)   # (time, is_entry, delta)
-    intervals: List[list] = field(default_factory=list)                              # [entry ts, end ts or None, setup id]
+    intervals: List[Tuple[datetime, Optional[datetime], str]] = field(default_factory=list)
     latched_days: Dict[str, int] = field(default_factory=dict)                       # day key -> index latched
     unscorable_days: Dict[str, Tuple[int, str]] = field(default_factory=dict)        # day key -> (index, reason)
     sod: Dict[str, Tuple[str, Optional[Decimal], Optional[str]]] = field(default_factory=dict)   # day -> snapshot
     position_session_close: Optional[datetime] = None                                # ME-6: actual close of the entry session
+
+
+def _as_dec(v: object, name: str) -> Decimal:
+    return v if isinstance(v, Decimal) else dec(v, name)
 
 
 class ExecutionStream:
@@ -268,7 +293,8 @@ class ExecutionStream:
     that changed at c, in order. Uses only candles 0..c.index; analyze_execution is exactly this stream."""
 
     def __init__(self, instrument: str, timeframe: str, market: MarketDataConfig, config: ExecutionConfig,
-                 candlestick_config: Optional[CandlestickConfig] = None):
+                 candlestick_config: Optional[CandlestickConfig] = None,
+                 entry_gate: Optional[Callable[[TradeRecord], Tuple[Optional[str], Optional[str]]]] = None):
         if not isinstance(config, ExecutionConfig):
             raise TypeError("config must be an ExecutionConfig")
         self.market, self.cfg = market, config
@@ -279,14 +305,40 @@ class ExecutionStream:
         self.pending: List[str] = []                       # setup ids awaiting the open of C+1
         self.intake_diagnostics: List[IntakeDiagnostic] = []
         self.missing = config.missing(market)
-        self.account = _Account(cash=config.starting_equity if config.starting_equity is not None else Decimal(0))
+        eq0 = config.starting_equity
+        self.account = _Account(cash=_as_dec(eq0, "starting_equity") if eq0 is not None else Decimal(0))
         self.snapshots: List[tuple] = []
         self.mtm_log: List[Tuple[int, str, Optional[Decimal], Optional[str], Optional[Decimal], Optional[str]]] = []
+        self._entry_gate = entry_gate
 
     # ------------------------------------------------------------ helpers
     @property
     def tick(self) -> Decimal:
         return dec(self.market.tick_size, "tick_size")
+
+    def _ready(self) -> _ReadyConfig:
+        cfg, mkt = self.cfg, self.market
+        sess, tf, ts = mkt.session, mkt.timeframe, mkt.tick_size
+        eq0 = cfg.starting_equity
+        et, st, mg, slb, tpo = (cfg.entry_ticks, cfg.stop_exit_ticks, cfg.max_gap_ticks,
+                                cfg.sl_buffer_ticks, cfg.tp_offset_ticks)
+        mult, qstep, qmin, rate = cfg.contract_multiplier, cfg.quantity_step, cfg.min_quantity, cfg.initial_margin_rate
+        fs, mode = cfg.fee_schedule, cfg.price_rounding_mode
+        if (sess is None or tf is None or ts is None or eq0 is None or et is None or st is None
+                or mg is None or slb is None or tpo is None or mult is None or qstep is None
+                or qmin is None or rate is None or fs is None or mode is None or self.missing):
+            raise LifecycleError("incomplete execution configuration: " + ",".join(self.missing or ("config",)))
+        return _ReadyConfig(
+            session=sess, timeframe=tf, tick_size=ts,
+            starting_equity=_as_dec(eq0, "starting_equity"),
+            entry_ticks=et, stop_exit_ticks=st, max_gap_ticks=mg, sl_buffer_ticks=slb, tp_offset_ticks=tpo,
+            contract_multiplier=_as_dec(mult, "contract_multiplier"),
+            quantity_step=_as_dec(qstep, "quantity_step"),
+            min_quantity=_as_dec(qmin, "min_quantity"),
+            fee_schedule=fs, price_rounding_mode=mode,
+            initial_margin_rate=_as_dec(rate, "initial_margin_rate"),
+            trading_day_start=cfg.trading_day_start,
+        )
 
     def record(self, setup_id: str) -> TradeRecord:
         return self.records[self._pos[setup_id]]
@@ -296,30 +348,39 @@ class ExecutionStream:
         return rec
 
     # ------------------------------------------------------------ OQ-13 mark-to-market
-    def estimate_exit(self, rec: TradeRecord, mark: Optional[Decimal],
-                      at: Optional[datetime] = None) -> Tuple[str, Optional[tuple], Optional[str]]:
+    def estimate_exit(
+        self, rec: TradeRecord, mark: Optional[Decimal], at: Optional[datetime] = None,
+    ) -> Tuple[str, Optional[Tuple[Decimal, Decimal, Decimal, Decimal]], Optional[str]]:
         """(OK, (mark, est_exit_fill, unrealized, est_exit_fee), None) or (UNSCORABLE, None, reason) for an open
         position at `mark` (OQ-13). Nothing is defaulted."""
         cfg = self.cfg
-        miss = [n for n, v in (("mark", mark), ("tick_size", self.market.tick_size),
-                               ("mtm_exit_slippage_ticks", cfg.mtm_exit_slippage_ticks),
-                               ("fee_schedule", cfg.fee_schedule), ("price_rounding_mode", cfg.price_rounding_mode),
-                               ("contract_multiplier", cfg.contract_multiplier)) if v is None]
-        if miss:
+        slip = cfg.mtm_exit_slippage_ticks
+        fee_sched = cfg.fee_schedule
+        mode = cfg.price_rounding_mode
+        mult = cfg.contract_multiplier
+        if (mark is None or self.market.tick_size is None or slip is None
+                or fee_sched is None or mode is None or mult is None):
+            miss = [n for n, v in (("mark", mark), ("tick_size", self.market.tick_size),
+                                   ("mtm_exit_slippage_ticks", slip),
+                                   ("fee_schedule", fee_sched), ("price_rounding_mode", mode),
+                                   ("contract_multiplier", mult)) if v is None]
             return UNSCORABLE, None, "MTM needs " + ",".join(miss)
-        T, slip = self.tick, cfg.mtm_exit_slippage_ticks
-        est = to_grid(mark - slip * T if rec.side == BUY else mark + slip * T, T, cfg.price_rounding_mode)
-        M, q = cfg.contract_multiplier, rec.quantity
-        unreal = (est - rec.entry_fill if rec.side == BUY else rec.entry_fill - est) * q * M
+        entry_fill, q = rec.entry_fill, rec.quantity
+        if rec.status in (CONFIRMED, NO_TRADE, EXPIRED, INVALIDATED) or entry_fill is None or q is None:
+            return UNSCORABLE, None, "MTM requires an entered TradeRecord with entry_fill and quantity"
+        T = self.tick
+        est = to_grid(mark - slip * T if rec.side == BUY else mark + slip * T, T, mode)
+        M = _as_dec(mult, "contract_multiplier")
+        unreal = (est - entry_fill if rec.side == BUY else entry_fill - est) * q * M
         when = at if at is not None else (self.candles[-1].ts if self.candles else None)
-        xfee = cfg.fee_schedule.fee(est, q, M, fill_side=SELL if rec.side == BUY else BUY, at=when)   # ME-5
+        xfee = fee_sched.fee(est, q, M, fill_side=SELL if rec.side == BUY else BUY, at=when)   # ME-5
         return "OK", (mark, est, unreal, xfee), None
 
     def _equity(self, cash: Decimal, open_ids: Sequence[str], mark: Optional[Decimal]) -> Tuple[str, Optional[Decimal], Optional[str]]:
         eq = cash
         for sid in open_ids:
             st, est, why = self.estimate_exit(self.record(sid), mark)
-            if st != "OK":
+            if st != "OK" or est is None:
                 return UNSCORABLE, None, why
             eq += est[2] - est[3]
         return "OK", eq, None
@@ -358,12 +419,17 @@ class ExecutionStream:
     # ------------------------------------------------------------ sessions and trading days (OQ-6, OQ-7, ME-2)
     def _day(self, t: datetime) -> Optional[Tuple[str, datetime]]:
         cal = self.market.session
+        if cal is None:
+            return None
         tz = ZoneInfo(cal.timezone)
         if cal.kind is SessionKind.CONTINUOUS:
+            day_start = self.cfg.trading_day_start
+            if day_start is None:
+                return None
             loc = t.astimezone(tz)
-            start = datetime.combine(loc.date(), self.cfg.trading_day_start, tzinfo=tz)
+            start = datetime.combine(loc.date(), day_start, tzinfo=tz)
             if loc < start:
-                start = datetime.combine(loc.date() - timedelta(days=1), self.cfg.trading_day_start, tzinfo=tz)
+                start = datetime.combine(loc.date() - timedelta(days=1), day_start, tzinfo=tz)
             return start.date().isoformat(), start.astimezone(UTC)
         opens = [o for o, _ in cal.sessions]
         j = bisect.bisect_right(opens, t) - 1
@@ -376,13 +442,18 @@ class ExecutionStream:
 
     def _session_ok(self, t_conf: datetime, t_next: datetime, tf: timedelta) -> bool:
         cal = self.market.session
+        if cal is None:
+            return False
         if cal.kind is SessionKind.CONTINUOUS:
             return True
         j = cal.session_index(t_conf)
         return j is not None and cal.session_index(t_next) == j and t_next + tf <= cal.sessions[j][1]
 
     def _cash_at(self, t: datetime) -> Decimal:
-        c = self.cfg.starting_equity
+        eq0 = self.cfg.starting_equity
+        if eq0 is None:
+            raise LifecycleError("incomplete execution configuration: starting_equity")
+        c = _as_dec(eq0, "starting_equity")
         for when, is_entry, delta in self.account.cash_events:
             if (when < t) if is_entry else (when <= t):
                 c += delta
@@ -394,6 +465,8 @@ class ExecutionStream:
         if key in self.account.sod:
             return self.account.sod[key]
         tf = self.market.timeframe
+        if tf is None:
+            return UNSCORABLE, None, "MTM needs timeframe"
         open_ids, res = [], None
         for e, end, sid in self.account.intervals:
             if e < start and (end is None or end > start):
@@ -416,12 +489,14 @@ class ExecutionStream:
         if key in self.account.latched_days:
             return "REACHED", "latched at %d" % self.account.latched_days[key]
         s_st, sod, s_why = self._sod(key, start)
-        if s_st != "OK":
-            self.account.unscorable_days.setdefault(key, (k, s_why))
-            return UNSCORABLE, s_why
-        if eq_status != "OK":
-            self.account.unscorable_days.setdefault(key, (k, why))
-            return UNSCORABLE, why
+        if s_st != "OK" or sod is None:
+            reason = s_why or "start-of-day equity is UNSCORABLE"
+            self.account.unscorable_days.setdefault(key, (k, reason))
+            return UNSCORABLE, reason
+        if eq_status != "OK" or eq is None:
+            reason = why or "equity measurement is UNSCORABLE"
+            self.account.unscorable_days.setdefault(key, (k, reason))
+            return UNSCORABLE, reason
         loss = sod - eq
         if loss >= DAILY_LOSS_FRACTION * sod:
             self.account.latched_days[key] = k
@@ -434,38 +509,43 @@ class ExecutionStream:
         """(M) MTM and daily loss at this completed close (OQ-6 / OQ-13)."""
         if self.missing:                    # no entry is possible (EXECUTION_CONFIG_INCOMPLETE); nothing to measure
             return
-        tf = self.market.timeframe
-        day = self._day(c.ts + tf)
+        r = self._ready()
+        day = self._day(c.ts + r.timeframe)
         if day is None:
             return
         pos = self.account.position
         st, eq, why = self._equity(self.account.cash, [pos] if pos else [], dec(c.close))
         res, _ = self._measure(day[0], day[1], c.index, st, eq, why)
-        self.mtm_log.append((c.index, st, eq, day[0], None if self.account.sod[day[0]][1] is None or eq is None
-                             else self.account.sod[day[0]][1] - eq, res))
+        sod_entry = self.account.sod.get(day[0])
+        sod_eq = sod_entry[1] if sod_entry is not None else None
+        self.mtm_log.append((c.index, st, eq, day[0], None if sod_eq is None or eq is None else sod_eq - eq, res))
 
     def _daily_loss(self, t_entry: datetime, k: int) -> Tuple[str, Optional[str]]:
         """('OK'|'REACHED'|UNSCORABLE, detail) for the trading day of t_entry; the account is flat here (the position
         limit is checked first, ME-1), so current MTM equity = cash."""
-        key, start = self._day(t_entry)
+        day = self._day(t_entry)
+        if day is None:
+            return UNSCORABLE, "trading day unavailable for %s" % t_entry.isoformat()
+        key, start = day
         return self._measure(key, start, k, "OK", self.account.cash, None)
 
     # ------------------------------------------------------------ intake (A)
     def intake(self, rec: D.SetupRecord, k: int) -> Optional[TradeRecord]:
         code = None
+        sid, pat_id, conf_id = rec.setup_id, rec.confirmed_pattern_id, rec.confirmation_id
         if rec.status != CONFIRMED:
             code = INTAKE_NOT_CONFIRMED
-        elif not rec.setup_id or not rec.confirmed_pattern_id or not rec.confirmation_id:
+        elif not sid or not pat_id or not conf_id:
             code = INTAKE_MISSING_SETUP_ID
-        elif rec.setup_id in self._pos:
+        elif sid in self._pos:
             code = INTAKE_DUPLICATE_SETUP
         elif rec.history[-1].status != CONFIRMED or rec.history[-1].index != k:
             code = INTAKE_CONFIRMATION_NOT_CURRENT
-        if code is not None:
-            self.intake_diagnostics.append(IntakeDiagnostic(k, code, rec.key, rec.setup_id))
+        if code is not None or not sid or not pat_id or not conf_id:
+            self.intake_diagnostics.append(IntakeDiagnostic(k, code or INTAKE_MISSING_SETUP_ID, rec.key, sid))
             return None
-        tr = TradeRecord(rec.setup_id, rec.key, rec.setup_side, rec.group_id, rec.confirmed_pattern_id,
-                         rec.confirmation_id, rec.sweep_index, k, CONFIRMED, rec.history, data_state=rec.data_state)
+        tr = TradeRecord(sid, rec.key, rec.setup_side, rec.group_id, pat_id, conf_id,
+                         rec.sweep_index, k, CONFIRMED, rec.history, data_state=rec.data_state)
         self._pos[tr.setup_id] = len(self.records)
         self.records.append(tr)
         return tr
@@ -475,8 +555,10 @@ class ExecutionStream:
                 **changes) -> TradeRecord:
         if outcome in CK13_PRIORITY:
             st, kw = NO_TRADE, dict(reason_code=outcome)
-        else:
+        elif outcome in DISPOSITION_STATUS:
             st, kw = DISPOSITION_STATUS[outcome], dict(disposition_reason=outcome)
+        else:
+            st, kw = NO_TRADE, dict(disposition_reason=outcome)
         kw.update(changes)
         return self._set(_advance(rec, st, k, ts, None, detail or outcome, self.d.data_state, result=st, **kw))
 
@@ -486,7 +568,8 @@ class ExecutionStream:
             return self._reject(rec, EXECUTION_CONFIG_INCOMPLETE, k, ts, "missing: " + ",".join(self.missing))
         if rec.side == SELL and self.cfg.shorts_enabled is False:                    # ME-7: never takes the position
             return self._reject(rec, SHORT_SIDE_DISABLED, k, ts, "short side disabled by configuration")
-        tf = self.market.timeframe
+        ready = self._ready()
+        tf = ready.timeframe
         t_next = ts + tf
         if self._day(t_next) is None:                                               # calendar does not cover t_next
             return self._reject(rec, EXECUTION_CONFIG_INCOMPLETE, k, ts, "missing: session_calendar_coverage")
@@ -499,19 +582,20 @@ class ExecutionStream:
             return self._set(replace(rec, result=UNSCORABLE, blocked_by=(OQ13,), detail=why))   # entries suspended
         if not self._session_ok(ts, t_next, tf):                                    # OQ-7 (ME-1 #4)
             return self._reject(rec, SESSION_CLOSED, k, ts)
-        if self.cfg.entry_cutoff_buffer is not None:                                 # ME-6
+        cutoff = self.cfg.entry_cutoff_buffer
+        if cutoff is not None:                                                      # ME-6
             close = self._session_close(t_next)
-            if close is not None and t_next >= close - self.cfg.entry_cutoff_buffer:
+            if close is not None and t_next >= close - cutoff:
                 return self._reject(rec, AFTER_ENTRY_CUTOFF, k, ts,
                                     "entry %s at/after cutoff %s" % (t_next.isoformat(),
-                                                                     (close - self.cfg.entry_cutoff_buffer).isoformat()))
-        T, cfg = self.tick, self.cfg
+                                                                     (close - cutoff).isoformat()))
+        T = self.tick
         sw = self.candles[rec.sweep_index]
-        sl = structural_sl(rec.side, dec(sw.low), dec(sw.high), cfg.sl_buffer_ticks, T, cfg.price_rounding_mode)
+        sl = structural_sl(rec.side, dec(sw.low), dec(sw.high), ready.sl_buffer_ticks, T, ready.price_rounding_mode)
         cc = dec(c.close)
         prd = abs(cc - sl)
         rec = self._set(replace(rec, sl=sl, confirmation_close=cc, planned_risk_distance=prd,
-                                max_adverse_gap=min(cfg.max_gap_ticks * T, GAP_RISK_FRACTION * prd),
+                                max_adverse_gap=min(ready.max_gap_ticks * T, GAP_RISK_FRACTION * prd),
                                 expected_entry_ts=t_next))
         self.pending.append(rec.setup_id)
         return rec
@@ -519,93 +603,142 @@ class ExecutionStream:
     # ------------------------------------------------------------ phase 2 at the open of C+1 (A)
     def _pools(self) -> List[PoolView]:
         lq = self.d.setup_stream.liquidity
-        return [PoolView(p.id, "BSL" if p.side.value == "above" else "SSL", dec(p.price), p.stamp.confirmed_index,
-                         lq.state[p.id]) for p in lq.pools]
+        out: List[PoolView] = []
+        for p in lq.pools:
+            ci = p.stamp.confirmed_index
+            if ci is None:
+                raise LifecycleError("liquidity pool %s missing confirmed_index" % p.id)
+            out.append(PoolView(p.id, "BSL" if p.side.value == "above" else "SSL", dec(p.price), ci, lq.state[p.id]))
+        return out
 
     def _phase2(self, sid: str, c: Candle) -> TradeRecord:
         rec = self.record(sid)
-        k, ts, cfg, T, mode = c.index, c.ts, self.cfg, self.tick, self.cfg.price_rounding_mode
+        k, ts, cfg, T = c.index, c.ts, self.cfg, self.tick
+        ready = self._ready()
+        mode = ready.price_rounding_mode
         if self.account.position is not None:                                       # second setup on the same open
             return self._reject(rec, POSITION_LIMIT_REACHED, k, ts, "open position %s" % self.account.position)
-        if c.index != rec.confirmation_index + 1 or c.ts != rec.expected_entry_ts:   # CK-19 / OQ-2
+        exp_ts = rec.expected_entry_ts
+        if exp_ts is None:
+            raise LifecycleError("setup %s missing expected_entry_ts before phase 2" % rec.setup_id)
+        if c.index != rec.confirmation_index + 1 or ts != exp_ts:                  # CK-19 / OQ-2
             return self._reject(rec, NEXT_CANDLE_UNAVAILABLE, k, ts,
-                                "expected %s, got %s" % (rec.expected_entry_ts.isoformat(), ts.isoformat()))
+                                "expected %s, got %s" % (exp_ts.isoformat(), ts.isoformat()))
+        sl, conf_close, max_gap = rec.sl, rec.confirmation_close, rec.max_adverse_gap
+        if sl is None or conf_close is None or max_gap is None:
+            raise LifecycleError("setup %s missing phase-1 SL or gap levels" % rec.setup_id)
         side, o = rec.side, dec(c.open)
-        fill = to_grid(o + cfg.entry_ticks * T if side == BUY else o - cfg.entry_ticks * T, T, mode)
+        fill = to_grid(o + ready.entry_ticks * T if side == BUY else o - ready.entry_ticks * T, T, mode)
         pools = self._pools()
         pool = select_target_pool(side, fill, pools)
-        sfill = stop_fill(side, rec.sl, cfg.stop_exit_ticks, T, mode)
-        gap = o - rec.confirmation_close if side == BUY else rec.confirmation_close - o
-        base = dict(entry_index=k, entry_open=o, entry_fill=fill, adverse_gap=gap, planned_stop_fill=sfill)
+        sfill = stop_fill(side, sl, ready.stop_exit_ticks, T, mode)
+        gap = o - conf_close if side == BUY else conf_close - o
+        cand = replace(rec, entry_index=k, entry_open=o, entry_fill=fill, adverse_gap=gap, planned_stop_fill=sfill)
         if pool is None:                                                            # CK-16 / OQ-2 (ME-1 #6)
-            return self._reject(rec, NO_ELIGIBLE_OPPOSING_POOL, k, ts, **base)
-        tp = target_price(side, pool.price, cfg.tp_offset_ticks, T, mode)
-        base.update(tp_pool_id=pool.pool_id, tp_pool_price=pool.price, tp=tp, tp_tied_pools=tie_info(side, fill, pools))
-        if (o <= rec.sl) if side == BUY else (o >= rec.sl):                         # CK-13 #2
-            return self._reject(rec, ENTRY_AT_OR_BEYOND_SL, k, ts, **base)
-        if gap > rec.max_adverse_gap:                                               # CK-13 #3 (OQ-1)
-            return self._reject(rec, ENTRY_GAP_EXCEEDED, k, ts, **base)
-        costs = Costs(side, fill, sfill, tp, cfg.contract_multiplier, cfg.fee_schedule, at=ts)
-        step, min_q, rate = cfg.quantity_step, cfg.min_quantity, cfg.initial_margin_rate
+            return self._reject(cand, NO_ELIGIBLE_OPPOSING_POOL, k, ts)
+        tp = target_price(side, pool.price, ready.tp_offset_ticks, T, mode)
+        cand = replace(cand, tp_pool_id=pool.pool_id, tp_pool_price=pool.price, tp=tp,
+                       tp_tied_pools=tie_info(side, fill, pools))
+        if (o <= sl) if side == BUY else (o >= sl):                                 # CK-13 #2
+            return self._reject(cand, ENTRY_AT_OR_BEYOND_SL, k, ts)
+        if gap > max_gap:                                                           # CK-13 #3 (OQ-1)
+            return self._reject(cand, ENTRY_GAP_EXCEEDED, k, ts)
+        costs = Costs(side, fill, sfill, tp, ready.contract_multiplier, ready.fee_schedule, at=ts)
+        step, min_q, rate = ready.quantity_step, ready.min_quantity, ready.initial_margin_rate
         if side == SELL:                                                            # ME-7
-            step = cfg.short_quantity_step if cfg.short_quantity_step is not None else step
-            min_q = cfg.short_min_quantity if cfg.short_min_quantity is not None else min_q
-            rate = cfg.short_margin_rate if cfg.short_margin_rate is not None else rate
+            if cfg.short_quantity_step is not None:
+                step = _as_dec(cfg.short_quantity_step, "short_quantity_step")
+            if cfg.short_min_quantity is not None:
+                min_q = _as_dec(cfg.short_min_quantity, "short_min_quantity")
+            if cfg.short_margin_rate is not None:
+                rate = _as_dec(cfg.short_margin_rate, "short_margin_rate")
         equity = self.account.cash                                                  # flat: MTM = cash (OQ-6)
         budget = RISK_FRACTION * equity
         q_risk = largest_quantity(costs, budget, step, min_q)
         q_rr = q_risk if q_risk is not None else min_q
-        base.update(equity_at_decision=equity, risk_budget=budget, risk_quantity=q_risk, net_rr=costs.net_rr(q_rr))
+        cand = replace(cand, equity_at_decision=equity, risk_budget=budget, risk_quantity=q_risk, net_rr=costs.net_rr(q_rr))
         if not costs.rr_ok(q_rr):                                                   # CK-13 #4
-            return self._reject(rec, NET_RR_BELOW_MINIMUM, k, ts, **base)
+            return self._reject(cand, NET_RR_BELOW_MINIMUM, k, ts)
         if q_risk is None:                                                          # CK-13 #5
-            return self._reject(rec, MIN_QTY_EXCEEDS_RISK_BUDGET, k, ts, loss_estimate=costs.loss(min_q), **base)
+            return self._reject(replace(cand, loss_estimate=costs.loss(min_q)), MIN_QTY_EXCEEDS_RISK_BUDGET, k, ts)
         diags: Tuple[str, ...] = ()
         q = q_risk
-        if required_margin(fill, q, cfg.contract_multiplier, rate) > equity:                     # CK-14 (ME-3)
-            q = margin_quantity(costs, q_risk, step, min_q, rate, equity)
-            if q is None:                                                           # CK-13 #6
-                return self._reject(rec, INSUFFICIENT_MARGIN, k, ts, **base)
+        if required_margin(fill, q, ready.contract_multiplier, rate) > equity:      # CK-14 (ME-3)
+            q_margin = margin_quantity(costs, q_risk, step, min_q, rate, equity)
+            if q_margin is None:                                                    # CK-13 #6
+                return self._reject(cand, INSUFFICIENT_MARGIN, k, ts)
+            q = q_margin
             diags = ("QUANTITY_REDUCED_FOR_MARGIN",)
         if fill < dec(c.low) or fill > dec(c.high):
             diags += ("FILL_OUTSIDE_CANDLE_RANGE",)
-        fee = cfg.fee_schedule.fee(fill, q, cfg.contract_multiplier, fill_side=side, at=ts)        # ME-5
-        base.update(quantity=q, loss_estimate=costs.loss(q), net_rr=costs.net_rr(q), entry_fee=fee,
-                    required_margin=required_margin(fill, q, cfg.contract_multiplier, rate),
-                    diagnostics=rec.diagnostics + diags)
+        fee = ready.fee_schedule.fee(fill, q, ready.contract_multiplier, fill_side=side, at=ts)   # ME-5
+        loss_est = costs.loss(q)
+        net_rr_val = costs.net_rr(q)
+        req_margin = required_margin(fill, q, ready.contract_multiplier, rate)
+        full_diags = rec.diagnostics + diags
+        if self._entry_gate is not None:
+            gate_cand = replace(
+                cand, quantity=q, loss_estimate=loss_est, net_rr=net_rr_val, entry_fee=fee,
+                required_margin=req_margin, diagnostics=full_diags,
+                history=rec.history + (D.Transition(ENTERED, k, ts, rec.confirmation_id, None, self.d.data_state),),
+            )
+            gate_outcome, gate_detail = self._entry_gate(gate_cand)
+            if gate_outcome is not None:
+                return self._reject(rec, gate_outcome, k, ts, gate_detail,
+                                    equity_at_decision=equity, risk_budget=budget, risk_quantity=q_risk,
+                                    loss_estimate=loss_est, net_rr=net_rr_val,
+                                    required_margin=req_margin, diagnostics=full_diags)
         self.account.cash -= fee                                                    # entry cost enters cash once
         self.account.cash_events.append((ts, True, -fee))
-        self.account.intervals.append([ts, None, sid])
+        self.account.intervals.append((ts, None, sid))
         self.account.position = sid
         self.account.position_session_close = self._session_close(ts)               # ME-6
-        return self._set(_advance(rec, ENTERED, k, ts, rec.confirmation_id, None, self.d.data_state, result=ENTERED,
-                                  **base))
+        return self._set(_advance(
+            cand, ENTERED, k, ts, rec.confirmation_id, None, self.d.data_state, result=ENTERED,
+            quantity=q, loss_estimate=loss_est, net_rr=net_rr_val, entry_fee=fee,
+            required_margin=req_margin, diagnostics=full_diags,
+        ))
 
     # ------------------------------------------------------------ exits (B)
     def _exit(self, c: Candle) -> Optional[TradeRecord]:
         sid = self.account.position
+        if sid is None:
+            return None
         rec = self.record(sid)
         cfg = self.cfg
-        ex = evaluate_exit(rec.side, dec(c.open), dec(c.high), dec(c.low), rec.sl, rec.tp, cfg.stop_exit_ticks, self.tick,
-                           cfg.price_rounding_mode, entry_candle=(c.index == rec.entry_index))
+        stop_ticks, mode, tf = cfg.stop_exit_ticks, cfg.price_rounding_mode, self.market.timeframe
+        if stop_ticks is None or mode is None or tf is None:
+            raise LifecycleError("open position %s exit missing stop_exit_ticks, price_rounding_mode, or timeframe"
+                                 % rec.setup_id)
+        if rec.sl is None or rec.tp is None:
+            raise LifecycleError("open position %s missing SL/TP" % rec.setup_id)
+        ex = evaluate_exit(rec.side, dec(c.open), dec(c.high), dec(c.low), rec.sl, rec.tp,
+                           stop_ticks, self.tick, mode,
+                           entry_candle=(c.index == rec.entry_index))
         if ex is None:
             return None
-        return self._close(rec, c, ex.status, ex.fill, ex.gap, c.ts + self.market.timeframe, None, ex.diagnostics)
+        return self._close(rec, c, ex.status, ex.fill, ex.gap, c.ts + tf, None, ex.diagnostics)
 
     def _close(self, rec: TradeRecord, c: Candle, status: str, fill: Decimal, gap: bool, end: datetime,
                detail: Optional[str], diags: Tuple[str, ...]) -> TradeRecord:
         cfg = self.cfg
-        M, q = cfg.contract_multiplier, rec.quantity
-        fee = cfg.fee_schedule.fee(fill, q, M, fill_side=SELL if rec.side == BUY else BUY, at=c.ts)   # ME-5
-        gross = (fill - rec.entry_fill if rec.side == BUY else rec.entry_fill - fill) * q * M
+        mult, fee_sched = cfg.contract_multiplier, cfg.fee_schedule
+        if mult is None or fee_sched is None:
+            raise LifecycleError("open position %s close missing contract_multiplier or fee_schedule" % rec.setup_id)
+        q, entry_fill, entry_fee = rec.quantity, rec.entry_fill, rec.entry_fee
+        if q is None or entry_fill is None or entry_fee is None:
+            raise LifecycleError("open position %s missing entry fill, quantity, or fee" % rec.setup_id)
+        M = _as_dec(mult, "contract_multiplier")
+        fee = fee_sched.fee(fill, q, M, fill_side=SELL if rec.side == BUY else BUY, at=c.ts)   # ME-5
+        gross = (fill - entry_fill if rec.side == BUY else entry_fill - fill) * q * M
         self.account.cash += gross - fee                                            # exit cost enters cash once
         self.account.cash_events.append((end, False, gross - fee))
-        self.account.intervals[-1][1] = end
+        self.account.intervals[-1] = (self.account.intervals[-1][0], end, self.account.intervals[-1][2])
         self.account.position = None
         self.account.position_session_close = None
         return self._set(_advance(rec, status, c.index, c.ts, None, detail, self.d.data_state, result=status,
                                   exit_index=c.index, exit_fill=fill, exit_gap=gap, exit_fee=fee, gross_pnl=gross,
-                                  realized_pnl=gross - rec.entry_fee - fee, diagnostics=rec.diagnostics + diags))
+                                  realized_pnl=gross - entry_fee - fee, diagnostics=rec.diagnostics + diags))
 
     # ------------------------------------------------------------ ME-6 intraday flattening
     def _session_close(self, t: datetime) -> Optional[datetime]:
@@ -617,27 +750,32 @@ class ExecutionStream:
 
     def _flat_fill(self, side: str, px: Decimal) -> Decimal:
         T = self.tick
-        n = self.cfg.stop_exit_ticks
-        return to_grid(px - n * T if side == BUY else px + n * T, T, self.cfg.price_rounding_mode)
+        n, mode = self.cfg.stop_exit_ticks, self.cfg.price_rounding_mode
+        if n is None or mode is None:
+            raise LifecycleError("flatten exit missing stop_exit_ticks or price_rounding_mode")
+        return to_grid(px - n * T if side == BUY else px + n * T, T, mode)
 
     def _eod_missed(self, c: Candle) -> Optional[TradeRecord]:
         """The position's session closed before any candle reached its flatten time (missing / interrupted data):
         exit at this later candle's OPEN (adverse stop_exit_ticks), EOD_FLATTEN / EOD_DATA_MISSING."""
-        close = self.account.position_session_close
-        if self.cfg.eod_flatten_buffer is None or close is None or c.ts < close:
+        close, sid = self.account.position_session_close, self.account.position
+        if self.cfg.eod_flatten_buffer is None or close is None or sid is None or c.ts < close:
             return None
-        rec = self.record(self.account.position)
+        rec = self.record(sid)
         return self._close(rec, c, EOD_FLATTEN, self._flat_fill(rec.side, dec(c.open)), True, c.ts, EOD_DATA_MISSING,
                            ("EOD_DATA_MISSING",))
 
     def _eod(self, c: Candle) -> Optional[TradeRecord]:
         """First candle ending at/after (actual close - eod_flatten_buffer): exit at its close (adverse ticks)."""
-        close = self.account.position_session_close
+        close, sid = self.account.position_session_close, self.account.position
         buf = self.cfg.eod_flatten_buffer
-        end = c.ts + self.market.timeframe
-        if buf is None or close is None or end < close - buf:
+        tf = self.market.timeframe
+        if buf is None or close is None or sid is None or tf is None:
             return None
-        rec = self.record(self.account.position)
+        end = c.ts + tf
+        if end < close - buf:
+            return None
+        rec = self.record(sid)
         late = c.ts >= close - buf                      # starts at/after the flatten time: the scheduled candle never came
         return self._close(rec, c, EOD_FLATTEN, self._flat_fill(rec.side, dec(c.close)), False, end,
                            "EOD_FLATTEN_LATE" if late else None, ("EOD_FLATTEN_LATE",) if late else ())
@@ -680,10 +818,15 @@ class ExecutionStream:
                                       history=rec.history + (D.Transition(OPEN_UNRESOLVED, last.index, last.ts, None,
                                                                           "END_OF_DATA", self.d.data_state),)))
         closed = [r for r in self.records if r.status in EXIT_STATUSES]
+        total_pnl = Decimal(0)
+        for r in closed:
+            if r.realized_pnl is None:
+                raise LifecycleError("closed trade %s (%s) is missing realized_pnl" % (r.setup_id, r.status))
+            total_pnl += r.realized_pnl
         return EndOfData(last.index if last else None, last.ts if last else None, dec(last.close) if last else None,
                          tuple(unresolved), tuple(self.pending), len(closed),
                          sum(r.status == TARGET_HIT for r in closed), sum(r.status == STOPPED_OUT for r in closed),
-                         sum((r.realized_pnl for r in closed), Decimal(0)), self.account.cash)
+                         total_pnl, self.account.cash)
 
 
 @dataclass(frozen=True)
