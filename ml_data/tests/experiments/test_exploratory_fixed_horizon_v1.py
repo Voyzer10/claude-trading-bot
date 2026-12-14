@@ -4,12 +4,19 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import importlib.util
 import json
 import math
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
 
 import pytest
+
+HAS_MLFLOW = importlib.util.find_spec("mlflow") is not None
+needs_mlflow = pytest.mark.skipif(
+    not HAS_MLFLOW,
+    reason="optional MLflow extra not installed (ml_data/requirements-mlflow.txt)",
+)
 
 from ml_data.experiments.exploratory_fixed_horizon_v1 import (
     COHORT1_SYMBOLS,
@@ -715,6 +722,7 @@ def test_08_numpy_roc_pr_auc_and_softmax_equivalence() -> None:
         assert math.isclose(b_a, b_b, rel_tol=0.0, abs_tol=1e-12)
 
 
+@needs_mlflow
 def test_09_mlflow_run_dir_logger_validates_loopback_metrics_and_idempotence(tmp_path: Path) -> None:
     from types import SimpleNamespace
     from ml_data.experiments.exploratory_fixed_horizon_v1 import _CLS_TO_IDX
@@ -785,6 +793,7 @@ def test_09_mlflow_run_dir_logger_validates_loopback_metrics_and_idempotence(tmp
     assert ids_2 == ids_1
 
 
+@needs_mlflow
 def test_10_tracing_config_redaction_and_no_new_experiment_creation() -> None:
     from types import SimpleNamespace
     from ml_data.experiments.exploratory_fixed_horizon_v1 import _redact_exploratory_span
