@@ -10,6 +10,7 @@ import Operations, { useCommands } from "@/components/Operations";
 import Backtest from "@/components/Backtest";
 import Alerts from "@/components/Alerts";
 import Agents from "@/components/Agents";
+import MlShadowPanel from "@/components/MlShadowPanel";
 import TimeMachine from "@/components/TimeMachine";
 import SymbolIcon from "@/components/SymbolIcon";
 import PovChips from "@/components/Pov";
@@ -97,10 +98,11 @@ export default function Dashboard() {
           {snap && <div className="home-full"><LedgerSection snap={snap} onChange={changed} live={live} part="open" /></div>}
         </div>
 
-        {/* Bot: control, the agents, time machine, the runner */}
+        {/* Bot: control, ML model, the agents, time machine, the runner */}
         <div className="pane" hidden={nav.tab !== "bot"}>
-          <Seg value={nav.sub.bot} onChange={(v) => nav.go("bot", v)} items={[["control", "Control"], ["agents", "Agents"], ["timemachine", "Time machine"], ["runner", "Runner"]]} label="Bot" />
+          <Seg value={nav.sub.bot} onChange={(v) => nav.go("bot", v)} items={[["control", "Control"], ["ml", "ML Model"], ["agents", "Agents"], ["timemachine", "Time machine"], ["runner", "Runner"]]} label="Bot" />
           <div className="pane" hidden={nav.sub.bot !== "control"}>{snap && <ControlPanel />}</div>
+          <div className="pane" hidden={nav.sub.bot !== "ml"}>{data && <MlShadowPanel refreshKey={refreshKey} />}</div>
           <div className="pane" hidden={nav.sub.bot !== "agents"}>{snap && <Agents refreshKey={refreshKey} />}</div>
           <div className="pane" hidden={nav.sub.bot !== "timemachine"}>{snap && <TimeMachine refreshKey={refreshKey} />}</div>
           <div className="pane" hidden={nav.sub.bot !== "runner"}>
@@ -173,7 +175,7 @@ const MORE: [string, string, string][] = [
 // the old one-page anchors (#control, #logs ...) and the Zerodha login redirect still land in the right place
 const LEGACY: Record<string, [TabKey, string?]> = {
   performance: ["home"], ledger: ["home"], positions: ["home"], control: ["bot", "control"], runner: ["bot", "runner"],
-  agents: ["bot", "agents"], timemachine: ["bot", "timemachine"], v6: ["bot", "agents"], operations: ["more", "data"], coins: ["markets", "crypto"], zerodha: ["markets"], reasons: ["trades", "skipped"],
+  agents: ["bot", "agents"], ml: ["bot", "ml"], "ml-model": ["bot", "ml"], timemachine: ["bot", "timemachine"], v6: ["bot", "agents"], operations: ["more", "data"], coins: ["markets", "crypto"], zerodha: ["markets"], reasons: ["trades", "skipped"],
   decisions: ["trades", "decisions"], logs: ["more", "log"], settings: ["more", "settings"], backtest: ["more", "backtest"], "chart-test": ["more", "chart-test"], charttest: ["more", "chart-test"],
   alerts: ["more", "alerts"],
 };

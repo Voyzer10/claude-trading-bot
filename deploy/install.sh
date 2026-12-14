@@ -98,14 +98,14 @@ chown root:trader "$ENVF"
 chmod 640 "$ENVF"
 
 say "Services"
-cp "$APP"/deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov}.service /etc/systemd/system/
+cp "$APP"/deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow}.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov >/dev/null 2>&1
-systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov
+systemctl enable --now trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow >/dev/null 2>&1
+systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow
 
 say "Firewall"
 # keep SSH open on whatever port sshd really listens on, before the firewall is switched on
-SSH_PORT="$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')"
+SSH_PORT="$((sshd -T 2>/dev/null || true) | awk '/^port /{print $2; exit}')"
 SSH_PORT="${SSH_PORT:-22}"
 ufw allow "$SSH_PORT"/tcp >/dev/null
 echo "SSH stays open on port $SSH_PORT"
@@ -140,7 +140,7 @@ sudo -u trader "$APP/.venv/bin/python" "$APP/deploy/check_data.py" || true
 
 sleep 3
 say "Status"
-for s in trader-runner trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-pov; do printf '  %-21s %s\n' "$s" "$(systemctl is-active $s)"; done
+for s in trader-runner trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
 IP="$(curl -fsS https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 echo
 case "$MODE" in

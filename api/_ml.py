@@ -1,0 +1,303 @@
+"""Read/control FastAPI router for the Shadow-Only ML monitoring dashboard (/api/py/ml/*)."""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, HTTPException, Request
+
+ROOT = Path(__file__).resolve().parent.parent
+HEARTBEAT_STALE_SEC = 600
+router = APIRouter(prefix="/api/py/ml")
+
+_DEFAULT_MODELS = ["exploratory_v1_10bps", "exploratory_v1_15bps"]
+_FORBIDDEN_KEYS = frozenset({
+    "trade", "auto_trade", "auto_buy", "paper_trade", "live_trade", "allow_trade",
+    "enable_trading", "order_execution",
+})
+
+
+def _ml_dir() -> Path:
+    env = os.environ.get("ML_SHADOW_DIR", "").strip()
+    if env:
+        return Path(env)
+    # Match api/_ops.py convention: cwd trader/live/ml when running from repo or smoke test workdir
+    cwd_ml = Path.cwd() / "trader" / "live" / "ml"
+    if (Path.cwd() / "trader").exists():
+        return cwd_ml
+    return ROOT / "trader" / "live" / "ml"
+
+
+def _read_json(path: Path, default: Any = None) -> Any:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+
+def _read_jsonl(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    if limit is not None and limit > 0 and len(rows) > limit:
+        return rows[-limit:]
+    return rows
+
+
+def _import_ml_shadow():
+    try:
+        import ml_shadow.config as ml_cfg
+        import ml_shadow.metrics as ml_met
+        import ml_shadow.registry as ml_reg
+        import ml_shadow.service as ml_svc
+        return ml_cfg, ml_met, ml_reg, ml_svc
+    except Exception:
+        return None, None, None, None
+
+
+def _parse_iso(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _registry_info(selected_model_id: str) -> tuple[List[Dict[str, Any]], Dict[str, Any], List[str]]:
+    _, _, ml_reg, _ = _import_ml_shadow()
+    if ml_reg is not None:
+        try:
+            cards = ml_reg.list_registry_models()
+            ids = ml_reg.available_model_ids()
+            active_card = next((c for c in cards if c.get("model_id") == selected_model_id), cards[0] if cards else {})
+            return cards, active_card, ids or _DEFAULT_MODELS
+        except Exception:
+            pass
+    return [], {}, list(_DEFAULT_MODELS)
+
+
+@router.get("/status")
+def ml_status() -> Dict[str, Any]:
+    """Complete dashboard snapshot for Bot -> ML Model tab (health, predictions, scorecard, drift, control, model card)."""
+    ml_dir = _ml_dir()
+    ml_cfg, ml_met, ml_reg, _ = _import_ml_shadow()
+
+    state = _read_json(ml_dir / "ml_state.json") or {}
+    raw_ctl = _read_json(ml_dir / "ml_control.json") or {}
+    available_cards, active_card, model_ids = _registry_info(str(raw_ctl.get("model_id") or state.get("model", {}).get("model_id") or "exploratory_v1_10bps"))
+
+    if ml_cfg is not None:
+        control = ml_cfg.load_control(ml_dir, available_models=model_ids)
+    else:
+        control = {
+            "paused": bool(raw_ctl.get("paused", False)),
+            "kill_switch": bool(raw_ctl.get("kill_switch", False)),
+            "model_id": raw_ctl.get("model_id") or "exploratory_v1_10bps",
+            "enabled_symbols": raw_ctl.get("enabled_symbols") or [],
+            "score_now": bool(raw_ctl.get("score_now", False)),
+            "shadow_only": True,
+            "updated_at": raw_ctl.get("updated_at"),
+            "updated_by": raw_ctl.get("updated_by") or "default",
+        }
+
+    # Re-resolve card cleanly against effective model_id
+    eff_mid = str(control.get("model_id") or "exploratory_v1_10bps")
+    active_card = next((c for c in available_cards if c.get("model_id") == eff_mid), active_card)
+
+    preds = _read_jsonl(ml_dir / "ml_predictions.jsonl", limit=1000)
+    outcomes = _read_jsonl(ml_dir / "ml_outcomes.jsonl", limit=1000)
+    audit = list(reversed(_read_jsonl(ml_dir / "ml_audit.jsonl", limit=60)))
+    alerts = list(reversed(_read_jsonl(ml_dir / "ml_alerts.jsonl", limit=50)))
+
+    now = datetime.now(timezone.utc)
+    hb_dt = _parse_iso(state.get("heartbeat_utc"))
+    hb_age_sec = max(0, int((now - hb_dt).total_seconds())) if hb_dt is not None else None
+    market_open = bool(state.get("market_open", False))
+    hb_stale = bool(market_open and (hb_age_sec is None or hb_age_sec > HEARTBEAT_STALE_SEC))
+
+    scorecard = state.get("scorecard_summary")
+    if scorecard is None and ml_met is not None:
+        scorecard = ml_met.compute_scorecard(preds, outcomes, model_card=active_card, now_utc=now)
+    elif scorecard is None:
+        scorecard = {"windows": {}, "total_predictions": 0, "pending_outcomes": 0, "settled_outcomes": 0, "expired_outcomes": 0}
+
+    drift = state.get("drift_summary")
+    if drift is None and ml_met is not None and ml_reg is not None:
+        try:
+            model = ml_reg.load_deployed_model(eff_mid)
+            drift = ml_met.compute_feature_drift_psi(preds, model)
+        except Exception:
+            drift = None
+
+    outcome_by_pid = {str(o.get("prediction_id")): o for o in outcomes if o.get("prediction_id")}
+
+    # Latest prediction row per symbol (merging live state + outcome resolution if settled)
+    latest_map = dict(state.get("latest_by_symbol") or {})
+    for row in latest_map.values():
+        pid = str(row.get("prediction_id") or "")
+        if pid and pid in outcome_by_pid:
+            row["outcome"] = outcome_by_pid[pid]
+
+    recent_predictions: List[Dict[str, Any]] = []
+    for p in reversed(preds[-60:]):
+        rec = dict(p)
+        pid = str(rec.get("prediction_id") or "")
+        if pid and pid in outcome_by_pid:
+            rec["outcome"] = outcome_by_pid[pid]
+        recent_predictions.append(rec)
+
+    health = {
+        "status": state.get("status") or ("STOPPED" if control.get("kill_switch") else "PAUSED" if control.get("paused") else "OFFLINE"),
+        "market_open": market_open,
+        "heartbeat_utc": state.get("heartbeat_utc"),
+        "heartbeat_age_sec": hb_age_sec,
+        "heartbeat_stale": hb_stale,
+        "last_prediction_utc": state.get("last_prediction_utc"),
+        "next_expected_utc": state.get("next_expected_utc"),
+        "max_feed_lag_sec": state.get("max_feed_lag_sec"),
+        "feed_stale": bool(state.get("feed_stale", False)),
+        "model": state.get("model") or {
+            "model_id": eff_mid,
+            "display_name": active_card.get("display_name") or eff_mid,
+            "run_tag": active_card.get("run_tag"),
+            "git_commit": active_card.get("git_commit"),
+            "training_date_utc": active_card.get("training_date_utc"),
+            "neutral_threshold_bps": (active_card.get("target") or {}).get("neutral_threshold_bps"),
+            "registered_as_production_model": False,
+        },
+        "error_count": int(state.get("error_count") or 0),
+        "cycle_error_count": int(state.get("cycle_error_count") or 0),
+        "consecutive_failures": int(state.get("consecutive_failures") or 0),
+        "recent_errors": state.get("recent_errors") or [],
+        "log_lines": state.get("log_lines") or [],
+        "confirmed_control": state.get("confirmed_control") or control,
+    }
+
+    return {
+        "shadow_only_locked": True,
+        "health": health,
+        "control": control,
+        "available_models": [
+            {
+                "model_id": c.get("model_id"),
+                "display_name": c.get("display_name"),
+                "neutral_threshold_bps": (c.get("target") or {}).get("neutral_threshold_bps"),
+                "run_tag": c.get("run_tag"),
+                "git_commit": c.get("git_commit"),
+            }
+            for c in available_cards
+        ],
+        "latest_by_symbol": latest_map,
+        "rejected_rows": state.get("rejected_rows") or [],
+        "recent_predictions": recent_predictions,
+        "gaps_by_symbol": state.get("gaps_by_symbol") or {},
+        "scorecard": scorecard,
+        "drift": drift or {"sample_size": 0, "summary": {"red": 0, "non_iex_red": 0, "amber": 0, "green": 0}, "features": []},
+        "model_card": active_card,
+        "audit": audit,
+        "alerts": alerts,
+    }
+
+
+@router.get("/predictions")
+def ml_predictions(limit: int = 100, symbol: Optional[str] = None) -> Dict[str, Any]:
+    """Recent shadow predictions paired with settled t+12 outcomes."""
+    ml_dir = _ml_dir()
+    lim = max(1, min(int(limit), 500))
+    preds = _read_jsonl(ml_dir / "ml_predictions.jsonl", limit=1000)
+    outcomes = _read_jsonl(ml_dir / "ml_outcomes.jsonl", limit=1000)
+    out_map = {str(o.get("prediction_id")): o for o in outcomes if o.get("prediction_id")}
+
+    sym_filter = symbol.strip().upper() if symbol else None
+    items: List[Dict[str, Any]] = []
+    for p in reversed(preds):
+        if sym_filter and str(p.get("symbol", "")).upper() != sym_filter:
+            continue
+        rec = dict(p)
+        pid = str(rec.get("prediction_id") or "")
+        if pid and pid in out_map:
+            rec["outcome"] = out_map[pid]
+        items.append(rec)
+        if len(items) >= lim:
+            break
+    return {"items": items, "count": len(items), "shadow_only_locked": True}
+
+
+@router.post("/control")
+async def ml_control_update(request: Request) -> Dict[str, Any]:
+    """Update ML shadow controls cleanly (pause/resume, kill_switch, model rollback, symbol subset) with audit log."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "body must be valid JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+
+    for k in body:
+        if str(k).lower() in _FORBIDDEN_KEYS:
+            raise HTTPException(403, f"Shadow-only lock active: {k!r} cannot be enabled from the dashboard.")
+    if "shadow_only" in body and body["shadow_only"] is not True:
+        raise HTTPException(403, "Shadow-only lock active: shadow_only cannot be set to false.")
+
+    ml_cfg, _, ml_reg, _ = _import_ml_shadow()
+    if ml_cfg is None or ml_reg is None:
+        raise HTTPException(503, "ml_shadow package is unavailable in this environment")
+
+    ml_dir = _ml_dir()
+    note = str(body.pop("note", "") or "")
+    actor = str(body.pop("actor", "dashboard") or "dashboard")[:64]
+
+    try:
+        updated, audit_entry = ml_cfg.apply_control_update(
+            ml_dir,
+            body,
+            available_models=ml_reg.available_model_ids(),
+            actor=actor,
+            note=note,
+        )
+    except ml_cfg.ShadowLockViolation as exc:
+        raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    return {"ok": True, "control": updated, "audit_entry": audit_entry, "shadow_only_locked": True}
+
+
+@router.post("/run-once")
+async def ml_run_once() -> Dict[str, Any]:
+    """Trigger one immediate shadow dry-run scoring cycle (useful when market is closed or testing wiring)."""
+    _, _, _, ml_svc = _import_ml_shadow()
+    if ml_svc is None:
+        raise HTTPException(503, "ml_shadow service unavailable")
+    svc = ml_svc.MlShadowService(ml_dir=_ml_dir())
+    st = svc.run_once(force_score=True)
+    return {
+        "ok": True,
+        "status": st.get("status"),
+        "heartbeat_utc": st.get("heartbeat_utc"),
+        "error_count": st.get("error_count"),
+        "shadow_only_locked": True,
+    }
+

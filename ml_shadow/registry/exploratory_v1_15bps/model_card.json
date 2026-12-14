@@ -1,0 +1,62 @@
+{
+  "model_id": "exploratory_v1_15bps",
+  "display_name": "Exploratory V1 Linear (15 bps sensitivity)",
+  "experiment_id": "exploratory-ml-v1-fixed-horizon-20stocks",
+  "run_tag": "v1_sens_15bps_20261213T104204Z",
+  "git_commit": "d2f28a9d2e46a057b29df3665d341ecea6753855",
+  "training_date_utc": "2026-12-13T10:42:04Z",
+  "training_period": "2020-01-01 to 2023-12-31 (1,079,541 5m bars)",
+  "validation_period": "2024-01-01 to 2024-12-31 (269,975 5m bars)",
+  "test_period": "2025-01-01 to 2025-12-31 (267,815 5m bars)",
+  "universe": "US Cohort 1 (20 NASDAQ/NYSE equities)",
+  "target": {
+    "method": "FIXED_HORIZON",
+    "horizon_bars": 12,
+    "horizon_minutes": 60,
+    "neutral_threshold_bps": 15.0,
+    "entry_convention": "t+1.open",
+    "exit_convention": "t+12.close",
+    "require_same_session": true
+  },
+  "registered_as_production_model": false,
+  "shadow_only_locked": true,
+  "known_limits": [
+    "Volatility/activity detector only (~0.653 moved-vs-neutral AUC in 2025 test); no standalone directional edge (~0.502 conditional UP-vs-DOWN AUC).",
+    "Combined top-5% high-confidence predictions produced -2.90 bps gross (-6.90 bps vs 4 bps hurdle) in 2025 out-of-sample test.",
+    "Trained on historical SIP consolidated volume; live Alpaca free feed uses IEX (~2-4% market share), causing expected drift on rel_volume_20 and vol_delta_ratio.",
+    "Stage A sensitivity research only; shadow-only locked in dashboard (no trading path)."
+  ],
+  "iex_vs_sip_mismatch_features": ["rel_volume_20", "vol_delta_ratio"],
+  "features": [
+    "ret_1", "ret_3", "ret_6", "ret_12", "hl_range_pct",
+    "body_ratio", "upper_wick_ratio", "lower_wick_ratio", "close_pos_in_bar",
+    "rel_volume_20", "vol_delta_ratio", "vwap_dev", "atr_14_pct", "realized_vol_12",
+    "bb_zscore_20", "bb_bandwidth_20", "ema_9_21_spread", "ema_21_50_spread",
+    "rsi_14", "macd_hist", "smc_bos_choch", "smc_liq_sweep", "smc_fvg"
+  ],
+  "backtest": {
+    "cost_hurdle_bps": 4.0,
+    "val_2024": {
+      "n_samples": 269975,
+      "accuracy": 0.4381109361977961,
+      "direction_auc_moved": 0.5064038556584101,
+      "moved_vs_flat_auc": 0.6485033856340383,
+      "top5_gross_bps": -0.3699307055907632,
+      "buy_hold_gross_bps": 0.2119272887037377
+    },
+    "test_2025": {
+      "n_samples": 267815,
+      "accuracy": 0.4183559546702014,
+      "direction_auc_moved": 0.5015228706571042,
+      "moved_vs_flat_auc": 0.6532659195768059,
+      "top5_gross_bps": -2.900943348176239,
+      "buy_hold_gross_bps": 0.3349128576379557,
+      "ece": 0.017601559026484522,
+      "calibration_bins": [
+        {"bin": [0.2, 0.4], "avg_conf": 0.368698, "avg_acc": 0.366795, "count": 136305},
+        {"bin": [0.4, 0.6], "avg_conf": 0.438357, "avg_acc": 0.471941, "count": 131368},
+        {"bin": [0.6, 0.8], "avg_conf": 0.638417, "avg_acc": 0.338028, "count": 142}
+      ]
+    }
+  }
+}

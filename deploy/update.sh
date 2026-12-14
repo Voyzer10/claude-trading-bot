@@ -28,11 +28,11 @@ if [ -f /etc/caddy/Caddyfile ] && grep -q '127\.0\.0\.1:8080' /etc/caddy/Caddyfi
   systemctl reload caddy || systemctl restart caddy || true
   echo "  caddy: proxies to 127.0.0.1:3000 again"
 fi
-cp deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov}.service /etc/systemd/system/ && systemctl daemon-reload
-systemctl enable trader-ticker trader-crypto-ticker trader-us-ticker trader-pov >/dev/null 2>&1 || true
-systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov
+cp deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow}.service /etc/systemd/system/ && systemctl daemon-reload
+systemctl enable trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow >/dev/null 2>&1 || true
+systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow
 sleep 3
-for s in trader-runner trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-pov; do printf '  %-21s %s\n' "$s" "$(systemctl is-active $s)"; done
+for s in trader-runner trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
 if command -v ss >/dev/null; then
   printf '  %-21s %s\n' "port 3000 (dashboard)" "$(ss -ltn 'sport = :3000' | grep -q LISTEN && echo listening || echo 'NOT listening')"
 fi

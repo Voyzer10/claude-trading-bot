@@ -504,3 +504,4 @@ if LOCAL:
     # rest of the API) still load. The required routers above are not wrapped: a failure there stops the app.
     _include_optional_router("v6", "api_v6.app")
     _include_optional_router("chart_test", "api._chart_test", "_chart_test")
+    _include_optional_router("ml", "api._ml", "_ml")
