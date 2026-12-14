@@ -75,7 +75,7 @@ mkdir -p /etc/trader
 if [ ! -f "$ENVF" ]; then
   PW="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
   cat > "$ENVF" <<EOF
-# Trader bot settings. After editing: sudo systemctl restart trader-runner trader-api trader-web
+# Trader bot settings. After editing: sudo systemctl restart trader-ml-shadow trader-api trader-web
 DASHBOARD_PASSWORD=$PW
 TRADER_SERVICE=1
 RUNNER_MARKETS=NSE,FNO,CRYPTO,US
@@ -100,8 +100,10 @@ chmod 640 "$ENVF"
 say "Services"
 cp "$APP"/deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow}.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow >/dev/null 2>&1
-systemctl restart trader-api trader-web trader-runner trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow
+# ML-only bot: the scanner/agent runner and the POV worker are installed but left off (see deploy/update.sh)
+systemctl disable --now trader-runner trader-pov >/dev/null 2>&1 || true
+systemctl enable --now trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow >/dev/null 2>&1
+systemctl restart trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow
 
 say "Firewall"
 # keep SSH open on whatever port sshd really listens on, before the firewall is switched on
@@ -140,7 +142,7 @@ sudo -u trader "$APP/.venv/bin/python" "$APP/deploy/check_data.py" || true
 
 sleep 3
 say "Status"
-for s in trader-runner trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-pov trader-ml-shadow; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
+for s in trader-ml-shadow trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
 IP="$(curl -fsS https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 echo
 case "$MODE" in
