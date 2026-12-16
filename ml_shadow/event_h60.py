@@ -333,6 +333,7 @@ class EventH60:
         self.delay = timedelta(minutes=delay_min)
         self.cal = LiteUSCalendar()
         self.log = log
+        self._ctx_retry_at: Optional[datetime] = None
 
     # ---- files
     def _state_path(self) -> Path:
@@ -360,40 +361,50 @@ class EventH60:
             out.update(self.fetcher(syms[j:j + SYMBOLS_PER_REQUEST], start, end, tf, adj))
         return out
 
+    def _beat(self, status: str, detail: str = "", now: Optional[datetime] = None) -> None:
+        now = now or datetime.now(UTC)
+        write_json_atomic(self.dir / "heartbeat.json", {"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": status,
+                                                         "detail": detail, "actions": []})
+
     def _context(self, today: date) -> Dict[str, Dict[str, Any]]:
+        """Per-symbol context for `today`, built in batches of SYMBOLS_PER_REQUEST so memory stays small:
+        daily bars (adjusted + raw) for 45 days and each of the previous 5 sessions' regular-hours 5m bars
+        (one request window per session, no pre/post-market). Cached on disk for the day."""
         p = self.dir / f"context_{today.isoformat()}.json"
         cached = read_json(p)
         if isinstance(cached, dict) and cached.get("symbols"):
             return cached["symbols"]
         start = datetime.combine(today - timedelta(days=45), datetime.min.time(), tzinfo=NY_TZ).astimezone(UTC)
         end = datetime.combine(today, datetime.min.time(), tzinfo=NY_TZ).astimezone(UTC)
-        adj = self._fetch(self.universe, start, end, "1Day", "all")
-        raw = self._fetch(self.universe, start, end, "1Day", "raw")
         prev_days, d = [], today
         while len(prev_days) < 5:
             d -= timedelta(days=1)
             if self.cal.is_trading_day(d):
                 prev_days.append(d)
-        s5 = self.cal.regular_bounds(prev_days[-1])[0].astimezone(UTC)
-        e5 = self.cal.regular_bounds(prev_days[0])[1].astimezone(UTC)
-        m5 = self._fetch(self.universe, s5, e5, "5Min", "raw")
+        prev_days.reverse()                                          # oldest first
+        windows = []
+        for pd_ in prev_days:
+            o, cl = self.cal.regular_bounds(pd_)
+            windows.append((pd_, o.astimezone(UTC), cl.astimezone(UTC), int((cl - o).total_seconds() // 60) // BAR_MIN))
         ctx: Dict[str, Dict[str, Any]] = {}
-        for s in self.universe:
-            c = daily_context(adj.get(s, []), raw.get(s, []), today)
-            spreads, lh = [], None
-            for pd_ in reversed(prev_days):                          # oldest first
-                o, cl = self.cal.regular_bounds(pd_)
-                n = int((cl - o).total_seconds() // 60) // BAR_MIN
-                g = day_grid([b for b in m5.get(s, []) if _ts(b["t"]).astimezone(NY_TZ).date() == pd_],
-                             o.astimezone(UTC), n)
-                sp = ar_spread(g)
-                if sp is not None:
-                    spreads.append(sp)
-                if pd_ == prev_days[0]:
-                    lh = last_hour(g)
-            c["spread_est"] = sum(spreads) / len(spreads) if spreads else None
-            c["prev_last_hour"] = lh
-            ctx[s] = c
+        for j in range(0, len(self.universe), SYMBOLS_PER_REQUEST):
+            batch = self.universe[j:j + SYMBOLS_PER_REQUEST]
+            adj = self.fetcher(batch, start, end, "1Day", "all")
+            raw = self.fetcher(batch, start, end, "1Day", "raw")
+            grids: Dict[str, List[Any]] = {s: [] for s in batch}
+            for pd_, o_utc, c_utc, n in windows:
+                bars = self.fetcher(batch, o_utc, c_utc, "5Min", "raw")
+                for s in batch:
+                    grids[s].append(day_grid(bars.get(s, []), o_utc, n))
+                del bars
+            for s in batch:
+                c = daily_context(adj.get(s, []), raw.get(s, []), today)
+                spreads = [x for x in (ar_spread(g) for g in grids[s]) if x is not None]
+                c["spread_est"] = sum(spreads) / len(spreads) if spreads else None
+                c["prev_last_hour"] = last_hour(grids[s][-1]) if grids[s] else None
+                ctx[s] = c
+            del adj, raw, grids
+            self._beat("BUILDING_CONTEXT", f"{min(j + SYMBOLS_PER_REQUEST, len(self.universe))}/{len(self.universe)}")
         write_json_atomic(p, {"date": today.isoformat(), "symbols": ctx})
         for old in self.dir.glob("context_*.json"):
             if old != p and old.stat().st_mtime < time.time() - 7 * 86400:
@@ -403,7 +414,11 @@ class EventH60:
     # ---- main step
     def step(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
         now = now_utc or datetime.now(UTC)
-        summary = self._step(now)
+        try:
+            summary = self._step(now)
+        except Exception as exc:
+            self._beat("ERROR", f"{type(exc).__name__}: {str(exc)[:200]}", now)
+            raise
         write_json_atomic(self.dir / "heartbeat.json", {"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                                                          "status": summary.get("status"),
                                                          "data_clock_utc": summary.get("data_clock_utc"),
@@ -425,7 +440,15 @@ class EventH60:
             return summary
         o_utc, c_utc = (b.astimezone(UTC) for b in bounds)
         if data_clock >= o_utc - timedelta(minutes=30):
-            ctx = self._context(today)                                # once a day, cached on disk
+            if self._ctx_retry_at and now < self._ctx_retry_at:
+                summary["status"] = "CONTEXT_RETRY_WAIT"
+                return summary
+            try:
+                ctx = self._context(today)                            # once a day, cached on disk
+            except Exception:
+                self._ctx_retry_at = now + timedelta(minutes=10)      # do not hammer Alpaca after a failure
+                raise
+            self._ctx_retry_at = None
         else:
             summary["status"] = "WAITING"
             return summary
