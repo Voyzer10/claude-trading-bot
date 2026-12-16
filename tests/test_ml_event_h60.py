@@ -139,3 +139,30 @@ def test_heartbeat_is_written_every_step(eng):
     eng.step(_at(-200))
     hb = json.loads((eng.dir / "heartbeat.json").read_text())
     assert hb["status"] == "WAITING" and hb["utc"].endswith("Z")
+
+
+def test_context_is_built_in_batches_with_regular_session_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(E, "SYMBOLS_PER_REQUEST", 10)
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+    f = FakeAlpaca()
+    eng = E.EventH60(tmp_path / "ml", fetcher=f, model_path=mp, delay_min=16, log=lambda s: None)
+    eng.step(_at(-20))
+    five = [c for c in f.calls if c[0] == "5Min"]
+    assert len(five) == 3 * 5 and max(c[1] for c in f.calls) == 10           # 3 batches x 5 sessions
+    assert all((c[3] - c[2]) <= timedelta(hours=6, minutes=30) for c in five)  # one regular session per request
+    ctx = json.loads((eng.dir / f"context_{TODAY.isoformat()}.json").read_text())["symbols"]
+    assert len(ctx) == 30 and ctx["S00"]["spread_est"] is not None and ctx["S00"]["prev_close_adj"]
+
+
+def test_context_failure_is_throttled_and_visible(tmp_path):
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+
+    def broken(*a):
+        raise RuntimeError("alpaca down")
+    eng = E.EventH60(tmp_path / "ml", fetcher=broken, model_path=mp, delay_min=16, log=lambda s: None)
+    with pytest.raises(RuntimeError):
+        eng.step(_at(-20))
+    assert json.loads((eng.dir / "heartbeat.json").read_text())["status"] == "ERROR"
+    assert eng.step(_at(-15))["status"] == "CONTEXT_RETRY_WAIT"                # no new requests for 10 minutes
