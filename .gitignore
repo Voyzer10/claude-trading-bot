@@ -71,3 +71,6 @@ data/
 **/ckpt_[0-9a-f]*.json
 **/*pagination_state*.json
 **/*.tmp
+
+# local MLflow file store created by research runs
+/mlruns/

@@ -117,7 +117,7 @@ def test_pilot_plan_structure_roster_and_cli_validation(tmp_path: Path) -> None:
         ["--max-rpm", "101", "--dry-run"],
         ["--budget", "59", "--dry-run"],
         ["--budget", "151", "--dry-run"],
-        ["--max-mb", "30", "--dry-run"],
+        ["--max-mb", "60", "--dry-run"],
         ["--output-dir", str(Path(__file__).resolve().parents[3]), "--dry-run"],
         ["--output-dir", str(Path(__file__).resolve().parents[3] / "o2-closeout-v1" / "sub"), "--dry-run"],
         ["--output-dir", str(tmp_path / "local_market_data" / "x"), "--dry-run"],

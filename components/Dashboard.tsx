@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import MlShadowPanel, { type MlTabKey } from "@/components/MlShadowPanel";
 import MlPaperPanel from "@/components/MlPaperPanel";
+import MlEventPanel from "@/components/MlEventPanel";
 import Alerts from "@/components/Alerts";
 import Icon from "@/components/Icon";
 
@@ -11,6 +12,7 @@ const POLL_MS = 30_000;
 const TABS: [MlTabKey, string][] = [
   ["overview", "Overview"],
   ["paper", "Paper Trades"],
+  ["event", "Event h60"],
   ["predictions", "Predictions"],
   ["performance", "Performance"],
   ["drift", "Drift & Data"],
@@ -27,6 +29,7 @@ const LEGACY_HASH: Record<string, MlTabKey> = {
   trades: "paper",
   paper: "paper",
   positions: "paper",
+  event: "event",
   performance: "performance",
   scorecard: "performance",
   drift: "drift",
@@ -67,6 +70,7 @@ function TabIcon({ k }: { k: MlTabKey }) {
   const d: Record<MlTabKey, string> = {
     overview: "M12 3v3M7 8h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3zM9 13h.01M15 13h.01M9 17h6",
     paper: "M3 7h18v12H3zM3 11h18M8 15h3M16 3l-2 4M8 3l2 4",
+    event: "M13 2 4 14h7l-1 8 9-12h-7l1-8z",
     predictions: "M4 6h16M4 12h16M4 18h10",
     performance: "M3 17l5-5 4 4 8-8M15 8h5v5",
     drift: "M4 19V9M10 19V5M16 19v-7M22 19H2",
@@ -158,6 +162,7 @@ export default function Dashboard() {
           alertsConfigNode={<Alerts />}
         />
         {nav.tab === "paper" && <MlPaperPanel refreshKey={refreshKey} />}
+        {nav.tab === "event" && <MlEventPanel refreshKey={refreshKey} />}
       </main>
     </div>
   );

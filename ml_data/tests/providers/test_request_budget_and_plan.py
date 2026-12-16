@@ -21,6 +21,7 @@ from ml_data.providers.request_budget import (
     RequestBudgetIntegrityError,
 )
 from ml_data.providers.request_plan import (
+    OBSERVED_MIN_BARS_PER_PAGE,
     PilotWindow,
     PlanError,
     PlanExceedsBudgetError,
@@ -87,14 +88,17 @@ def test_pilot_plan_matches_the_independent_calendar_counts_and_fits_the_budget(
     w2 = [c for c in plan.chunks if c.window.window_id == "W2_2017NOV"]
     assert {(c.sessions, c.expected_bars) for c in w1} == {(61, 4758)}
     assert {(c.sessions, c.expected_bars) for c in w2} == {(9, 666)}
-    # pages are sized from the extended-hours bound (04:00-20:00 ET): W1 <= 11,712 bars -> 2 pages, cap 3;
-    # W2 <= 1,692 bars (2017-11-24 post-market ends 17:00) -> 1 page, cap 2
-    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w1} == {(11712, 2, 3)}
-    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w2} == {(1692, 1, 2)}
-    assert plan.expected_requests == 12 and plan.worst_case_requests == 60
-    full = build_pilot_plan(["AAPL", "ABBV", "FB", "BLK", "AAA", "BBB"], phase2_4_pilot_windows(), calendar=CAL,
-                            calendar_id="XNYS")
-    assert full.worst_case_requests == 90 <= MAX_HTTP_REQUESTS
+    # pages are sized from the extended-hours bound (04:00-20:00 ET) at the observed minimum of 1,500 bars per page
+    # (v1.1.0; v1.0.0 assumed 10,000 and AAPL/FB 2016 Q1 failed closed at 3 pages in the owner's pilot run):
+    # W1 <= 11,712 bars -> 8 pages, cap 9; W2 <= 1,692 bars (2017-11-24 post-market ends 17:00) -> 2 pages, cap 3
+    assert OBSERVED_MIN_BARS_PER_PAGE == 1500
+    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w1} == {(11712, 8, 9)}
+    assert {(c.max_bars, c.expected_pages, c.page_cap) for c in w2} == {(1692, 2, 3)}
+    assert plan.expected_requests == 40 and plan.worst_case_requests == 144 <= MAX_HTTP_REQUESTS
+    # six symbols no longer fit the 150-request hard budget at the honest page sizing: refused, not truncated
+    with pytest.raises(PlanExceedsBudgetError):
+        build_pilot_plan(["AAPL", "ABBV", "FB", "BLK", "AAA", "BBB"], phase2_4_pilot_windows(), calendar=CAL,
+                         calendar_id="XNYS")
     for c in plan.chunks:
         r = c.bars_request(timeframe="5m", feed="sip", adjustment="raw")
         assert r.require_asof and r.asof == c.window.asof and r.symbols == (c.symbol,)

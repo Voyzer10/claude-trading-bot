@@ -69,7 +69,12 @@ PILOT_ADJUSTMENT = "raw"
 PILOT_CALENDAR_ID = "XNYS"
 PILOT_MAX_REQUESTS = MAX_HTTP_REQUESTS  # 150 hard cap
 PILOT_MAX_RPM = ACCOUNT_HARD_MAX_PER_MINUTE  # 100 RPM hard ceiling
-PILOT_MAX_BYTES = 25 * 1024 * 1024  # 25 MiB hard ceiling
+# Hard ceiling on the whole pilot output directory (raw envelopes + SQLite store + manifests, including any
+# superseded run kept in the same root). 25 MiB under v1.0.0 was below the real footprint: the owner's v1.1.0 re-run
+# stopped at 31.3 MB after W1_2016Q1:FB (AAPL/FB 2016 Q1 are ~9.6-9.9k bars each with extended hours). The full
+# pilot needs ~32 MB, so the ceiling is 48 MiB (about 1.5x).
+PILOT_MAX_MB = 48.0
+PILOT_MAX_BYTES = int(PILOT_MAX_MB * 1024 * 1024)
 STORAGE_FORMATS: Tuple[str, ...] = ("parquet", "sqlite_normalized", "json_raw_envelope")
 
 _PLACEHOLDER_REFS = frozenset({
@@ -88,7 +93,7 @@ class GovernanceBlockedError(LicenceError):
 
 
 class DownloadSizeLimitError(ProviderPolicyError):
-    """Raised when persistent pilot storage reaches or exceeds the 25 MiB safety cap."""
+    """Raised when persistent pilot storage reaches or exceeds the PILOT_MAX_MB (48 MiB) safety cap."""
 
 
 def _sanitize_terminal_text(text: str) -> str:
@@ -549,7 +554,8 @@ def run_pilot_o2_cli(
     parser.add_argument("--account-scope", default="default", help="Alpaca account rate-limiter scope label (default: default)")
     parser.add_argument("--max-rpm", type=int, default=PILOT_MAX_RPM, help=f"Internal account rate ceiling <= {PILOT_MAX_RPM} RPM")
     parser.add_argument("--budget", type=int, default=PILOT_MAX_REQUESTS, help=f"Hard HTTP request budget (worst-case min 60, max {PILOT_MAX_REQUESTS})")
-    parser.add_argument("--max-mb", type=float, default=25.0, help="Maximum cumulative download bytes in MiB (<= 25.0)")
+    parser.add_argument("--max-mb", type=float, default=PILOT_MAX_MB,
+                        help=f"Maximum pilot output directory size in MiB (<= {PILOT_MAX_MB})")
     parser.add_argument("--recheck", action="store_true", help="Re-fetch store chunks flagged recheck_required")
 
     args = parser.parse_args(argv)
@@ -570,8 +576,8 @@ def run_pilot_o2_cli(
             raise RequestValidationError(f"--max-rpm must be between 1 and {PILOT_MAX_RPM}")
         if isinstance(args.budget, bool) or not (1 <= int(args.budget) <= PILOT_MAX_REQUESTS):
             raise RequestValidationError(f"--budget must be between 1 and {PILOT_MAX_REQUESTS}")
-        if not (0 < float(args.max_mb) <= 25.0):
-            raise RequestValidationError("--max-mb must be in (0, 25.0]")
+        if not (0 < float(args.max_mb) <= PILOT_MAX_MB):
+            raise RequestValidationError(f"--max-mb must be in (0, {PILOT_MAX_MB}]")
         max_bytes = int(float(args.max_mb) * 1024 * 1024)
 
         output_dir = validate_destination_root(Path(args.output_dir))

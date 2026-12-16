@@ -260,6 +260,24 @@ def ml_paper(limit: int = 200) -> Dict[str, Any]:
     }
 
 
+@router.get("/event")
+def ml_event(limit: int = 100) -> Dict[str, Any]:
+    """Event-days h60 forward paper test (intraday v1.2, frozen): summary, today's state, recent trades and rounds."""
+    lim = max(1, min(int(limit), 500))
+    d = _ml_dir() / "event_h60"
+    summary = _read_json(d / "summary.json", {}) or {}
+    trades = _read_jsonl(d / "trades.jsonl", limit=lim)
+    decisions = _read_jsonl(d / "decisions.jsonl", limit=lim)
+    errors: List[str] = []
+    try:
+        errors = [x for x in (d / "errors.log").read_text(encoding="utf-8").splitlines() if x.strip()][-10:]
+    except OSError:
+        pass
+    summary.pop("recent", None)
+    return {"available": bool(summary), "summary": summary, "trades": trades, "decisions": decisions,
+            "errors": errors, "simulated": True, "broker_orders": False}
+
+
 @router.get("/predictions")
 def ml_predictions(limit: int = 100, symbol: Optional[str] = None) -> Dict[str, Any]:
     """Recent shadow predictions paired with settled t+12 outcomes."""
