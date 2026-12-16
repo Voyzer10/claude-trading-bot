@@ -11,8 +11,12 @@ Chunking rule (declared, deterministic)
 * Expected regular bars per chunk = sum over calendar sessions of (regular session length / timeframe) from the
   verified exchange calendar (early closes included). Alpaca also returns pre/post-market bars, so pages are sized
   from the extended-hours upper bound (``extended_hours_bounds``: 04:00-20:00 ET, early-close aware): expected pages =
-  ceil(max_bars / page_limit); page cap = expected pages + 1; reaching the cap is ``PaginationIncompleteError``
-  (fail closed), never a silent truncation.
+  ceil(max_bars / min(page_limit, OBSERVED_MIN_BARS_PER_PAGE)); page cap = expected pages + 1; reaching the cap is
+  ``PaginationIncompleteError`` (fail closed), never a silent truncation.
+* Plan v1.1.0 (owner pilot run 2026-12-15): Alpaca returned far fewer bars per page than ``limit=10000``
+  (ABBV 2016 Q1: 5,260 SIP 5m bars over 3 pages), so v1.0.0's 10,000-bars-per-page sizing capped AAPL and FB 2016 Q1
+  at 3 pages and both chunks failed closed with ``PAGINATION_INCOMPLETE``. Pages are now sized from a conservative
+  observed minimum of ``OBSERVED_MIN_BARS_PER_PAGE`` bars per page.
 * Worst case per chunk = page cap x (max_retries + 1) HTTP attempts. The plan is refused unless the sum of worst cases
   over all chunks fits the hard request budget (<= ``MAX_HTTP_REQUESTS`` = 150). The persistent budget still counts
   every real attempt; the plan proves the bound before the first request.
@@ -37,9 +41,12 @@ from .symbols import normalize_symbol
 
 UTC = timezone.utc
 _NY = ZoneInfo("America/New_York")
-REQUEST_PLAN_VERSION = "alpaca-pilot-request-plan-1.0.0"
+REQUEST_PLAN_VERSION = "alpaca-pilot-request-plan-1.1.0"
 PILOT_MAX_SYMBOLS = 6
 ALPACA_PAGE_LIMIT = 10_000
+# Conservative bars-per-page used for page sizing; the provider returns fewer than ``limit`` per page in practice
+# (owner pilot 2026-12-15: ABBV 2016 Q1, 5,260 bars over 3 pages, i.e. >= ~1,750 per full page).
+OBSERVED_MIN_BARS_PER_PAGE = 1_500
 _PLACEHOLDERS = ("UNFILLED", "OPEN", "TBD", "TODO", "NONE", "NULL")
 
 
@@ -203,7 +210,7 @@ def build_pilot_plan(symbols: Sequence[str], windows: Sequence[PilotWindow], *, 
         sessions, slots, ext = count_session_slots(calendar, w.start_utc, w.end_utc, step)
         if sessions == 0:
             raise PlanError(f"{w.window_id}: no trading sessions in the window")
-        pages = max(1, math.ceil(max(slots, ext) / page_limit))
+        pages = max(1, math.ceil(max(slots, ext) / min(page_limit, OBSERVED_MIN_BARS_PER_PAGE)))
         for s in sorted(syms):
             chunks.append(PlannedChunk(chunk_id=f"{w.window_id}:{s}", symbol=s, window=w, sessions=sessions,
                                        expected_bars=slots, max_bars=max(slots, ext), expected_pages=pages,

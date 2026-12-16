@@ -697,7 +697,9 @@ def test_25_real_repo_pending_o2_record_cannot_unlock_storage_when_present():
         base_dir = repo_root.parent / "claude-trading-bot"
     else:
         base_dir = repo_root
-    with pytest.raises(LicenceError, match="not approved"):
+    # At the frozen test clock (before any owner decision) the real record must never unlock storage: either it is
+    # still PENDING, or (after the owner signed it on a later date) its decision date lies in this clock's future.
+    with pytest.raises(LicenceError, match=r"not approved|owner_decision_date .* cannot be in the future"):
         alpaca_basic_descriptor(
             o2_authorization_path=auth_json,
             evidence_base_dir=base_dir,
