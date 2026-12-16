@@ -53,7 +53,18 @@ type Summary = {
   state?: { date?: string; events?: Record<string, number> | null; open?: unknown[]; pending?: unknown[]; missed_rounds?: number[] };
 };
 
-type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Round[]; errors: string[] };
+type Heartbeat = { utc?: string; status?: string; data_clock_utc?: string; age_sec?: number | null };
+type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Round[]; errors: string[]; heartbeat?: Heartbeat };
+
+function HeartbeatLine({ hb }: { hb?: Heartbeat }) {
+  if (!hb || !hb.utc) return <p className="neg">Service heartbeat: none yet (trader-ml-event has not written one).</p>;
+  const stale = (hb.age_sec ?? 9999) > 180;
+  return (
+    <p className={stale ? "neg" : "muted"}>
+      Service heartbeat {timeIST(hb.utc, true)} ({hb.age_sec ?? "?"} s ago{stale ? ", STALE" : ""}) · status {hb.status ?? "—"}
+    </p>
+  );
+}
 
 function bps(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -93,7 +104,8 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
     return (
       <section className="panel">
         <h2>Event days h60</h2>
-        <p className="muted">No data yet: the trader-ml-event service writes its first summary at the first 10:00 ET round.</p>
+        <p className="muted">No trades yet: the first summary is written at the first 10:00 ET round.</p>
+        <HeartbeatLine hb={data.heartbeat} />
       </section>
     );
   }
@@ -119,6 +131,7 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
           </div>
           <span className="chip plain c-accent">SIMULATED · NO BROKER ORDERS</span>
         </div>
+        <HeartbeatLine hb={data.heartbeat} />
         {s.blocked && <div className="notice bad" role="status">No new entries: {s.blocked}</div>}
         <div className="ml-kpi-grid">
           <div className={`stat stripe ${s.net_bps_sum > 0 ? "s-good" : s.trades ? "s-bad" : ""}`}>

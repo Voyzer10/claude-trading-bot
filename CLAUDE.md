@@ -30,6 +30,8 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
 
 - Do not change files in `/opt/trader`: every deploy (`deploy/update.sh`) replaces them. Code changes go to
   GitHub (`Voyzer10/claude-trading-bot`): branch -> PR -> CI -> merge -> auto-deploy to the VPS.
+- Never merge into `main` yourself: push the branch, open the PR, get CI green and give the owner the link.
+  The owner merges (a merge to `main` auto-deploys to the VPS). Owner, 16 Dec 2026.
 - Strategy changes need a backtest first (`research.py`, or the dashboard's Backtest section). Report the
   out-of-sample numbers, not the in-sample ones. Do not loosen filters just to get more trades.
 - Paper trading only for now; going live needs the checklist in README ("Before real money").

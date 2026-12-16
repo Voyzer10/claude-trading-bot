@@ -111,7 +111,8 @@ def daily_context(panel) -> Dict[Tuple[str, date], Dict[str, float]]:
 
 # ------------------------------------------------------------------------------------------------------ per chunk
 
-def samples_from_bars(bars, ctx: Dict[Tuple[str, date], Dict[str, float]], *, horizon_min: int = 60):
+def samples_from_bars(bars, ctx: Dict[Tuple[str, date], Dict[str, float]], *, horizon_min: int = 60,
+                      decisions: Sequence[int] = DECISIONS_MIN):
     """bars: 5m bars of one chunk (any symbols, any days). Returns a frame of decision samples (vectorised)."""
     import pandas as pd
     b = bars[bars["session"] == "regular"]
@@ -154,7 +155,7 @@ def samples_from_bars(bars, ctx: Dict[Tuple[str, date], Dict[str, float]], *, ho
     entry_traded = sh(traded.astype(float), -1) > 0
     exit_c = sh(x["c"], -hb)                                   # bar ending at T + horizon (entry bar is i+1)
     exit_px = exit_c.where(exit_c.notna(), day_close)
-    is_dec = x["tod"].isin([m - BAR_MIN for m in DECISIONS_MIN]) & (x["tod"] + BAR_MIN < x["nbars"] * BAR_MIN)
+    is_dec = x["tod"].isin([m - BAR_MIN for m in decisions]) & (x["tod"] + BAR_MIN < x["nbars"] * BAR_MIN)
     sel = is_dec & entry_traded & x["c"].notna() & (n_traded >= 10)
     c = x["c"]
     d = pd.DataFrame({"symbol": x["symbol"], "date": x["day"], "tod_min": x["tod"] + BAR_MIN})

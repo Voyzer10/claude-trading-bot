@@ -403,6 +403,14 @@ class EventH60:
     # ---- main step
     def step(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
         now = now_utc or datetime.now(UTC)
+        summary = self._step(now)
+        write_json_atomic(self.dir / "heartbeat.json", {"utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                                                         "status": summary.get("status"),
+                                                         "data_clock_utc": summary.get("data_clock_utc"),
+                                                         "actions": summary.get("actions", [])[-5:]})
+        return summary
+
+    def _step(self, now: datetime) -> Dict[str, Any]:
         data_clock = now - self.delay
         today = data_clock.astimezone(NY_TZ).date()
         bounds = self.cal.regular_bounds(today)
