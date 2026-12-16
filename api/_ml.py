@@ -274,8 +274,11 @@ def ml_event(limit: int = 100) -> Dict[str, Any]:
     except OSError:
         pass
     summary.pop("recent", None)
+    hb = _read_json(d / "heartbeat.json", {}) or {}
+    hb_ts = _parse_iso(hb.get("utc"))
+    hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
     return {"available": bool(summary), "summary": summary, "trades": trades, "decisions": decisions,
-            "errors": errors, "simulated": True, "broker_orders": False}
+            "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
 
 
 @router.get("/predictions")

@@ -133,3 +133,9 @@ def test_refuses_non_paper_model(tmp_path):
     mp.write_text(json.dumps(d))
     with pytest.raises(ValueError):
         E.EventH60(tmp_path, fetcher=FakeAlpaca(), model_path=mp)
+
+
+def test_heartbeat_is_written_every_step(eng):
+    eng.step(_at(-200))
+    hb = json.loads((eng.dir / "heartbeat.json").read_text())
+    assert hb["status"] == "WAITING" and hb["utc"].endswith("Z")
