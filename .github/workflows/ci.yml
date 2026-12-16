@@ -117,7 +117,7 @@ jobs:
       - name: No daily trade-count limit on any paper account; the other guards still block (offline)
         run: python tests/test_no_daily_trade_cap.py
       - name: ML shadow service + internal paper simulator (closed bars, controls, limits, flatten, API; offline)
-        run: python -B -m pytest -q -p no:cacheprovider -rs tests/test_ml_paper.py tests/test_ml_shadow.py -k "not parity"
+        run: python -B -m pytest -q -p no:cacheprovider -rs tests/test_ml_paper.py tests/test_ml_shadow.py tests/test_ml_event_h60.py -k "not parity"
       - name: Offline network guard - no unexpected network access
         if: always()
         run: |

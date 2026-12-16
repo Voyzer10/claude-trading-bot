@@ -11,6 +11,11 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
 - ML-only since 15 Dec 2026: `trader-ml-shadow` (`ml_shadow/`) is the only thing that analyses and paper-trades
   (internal simulator, `trader/live/ml/`, no broker orders). `trader-runner` (live.py scanners/agents) and
   `trader-pov` are installed but disabled by `deploy/update.sh`.
+- `trader-ml-event` (`ml_shadow/event_h60.py`, since 16 Dec 2026): forward paper test of the frozen intraday v1.2
+  "event days h60" model (`ml_shadow/registry/event_h60_v1/model.json`, pure-Python scorer). Separate ledger in
+  `trader/live/ml/event_h60/`, dashboard tab "Event h60", API `/api/py/ml/event`. Simulated only; the ML kill switch
+  and pause stop its new entries too. Its offline dev result was FAIL (t 1.76 < 2.3), so this is a test, not a
+  strategy: do not retune it on the forward data.
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4

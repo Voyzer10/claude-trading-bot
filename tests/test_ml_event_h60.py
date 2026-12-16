@@ -1,0 +1,135 @@
+"""ml_shadow.event_h60: pure-Python forward paper test of intraday v1.2 h60 (no network, no numpy)."""
+from __future__ import annotations
+
+import json
+import random
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from ml_shadow import event_h60 as E
+
+UTC = timezone.utc
+TODAY = date(2026, 12, 16)                                   # a Wednesday, regular session 14:30-21:00 UTC
+OPEN = datetime(2026, 12, 16, 14, 30, tzinfo=UTC)
+SYMS = [f"S{i:02d}" for i in range(30)]
+GAPPERS = {"S00", "S01", "S02"}
+
+
+def _model_doc(margin=1.0):
+    tree = {"feature": [1, 0, 0], "threshold": [0.01, 0.0, 0.0], "missing_left": [1, 0, 0], "left": [1, 0, 0],
+            "right": [2, 0, 0], "leaf": [0, 1, 1], "value": [0.0, -0.0001, 0.01]}
+    return {"model_id": E.MODEL_ID, "paper_only": True, "sha256": "test",
+            "strategy": {"rounds_min_after_open": [30, 90, 150, 210, 270, 330], "horizon_min": 60, "k_per_side": 2,
+                         "margin": margin, "label_clip": 0.1,
+                         "event": {"gap_abs_min": 0.02, "relvol_x_median_min": 3.0, "decided_at_min_after_open": 30},
+                         "cost": {"floor_bps": 1.5, "default_bps": 3.0, "slippage_bps": 1.0, "half_spread": True,
+                                  "spread_cap": 0.005}},
+            "universe": {"symbols": SYMS},
+            "model": {"type": "hgb_regressor_trees", "baseline": 0.0, "features": ["tod_min", "gap"], "trees": [tree]}}
+
+
+def _bar(t, px, v=1000):
+    return {"t": t.strftime("%Y-%m-%dT%H:%M:%SZ"), "o": px, "h": px * 1.001, "l": px * 0.999, "c": px * 1.0005,
+            "v": v, "n": 10, "vw": px}
+
+
+class FakeAlpaca:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, symbols, start, end, tf, adj):
+        self.calls.append((tf, len(symbols), start, end))
+        out = {}
+        for s in symbols:
+            rows = []
+            if tf == "1Day":
+                d = start
+                while d < end:
+                    if d.weekday() < 5:
+                        rows.append({"t": d.strftime("%Y-%m-%dT05:00:00Z"), "c": 100.0 * (1 + 0.001 * (d.day % 3)),
+                                     "v": 1e6})
+                    d += timedelta(days=1)
+            else:
+                d0 = start
+                while d0 < end:
+                    day_open = d0.replace(hour=14, minute=30, second=0)
+                    base = 104.0 if (s in GAPPERS and day_open.date() == TODAY) else 100.2
+                    for k in range(78):
+                        t = day_open + timedelta(minutes=5 * k)
+                        if start <= t < end and day_open.weekday() < 5:
+                            rows.append(_bar(t, base * (1 + 0.0002 * k)))
+                    d0 = (day_open + timedelta(days=1)).replace(hour=14, minute=30)
+            out[s] = rows
+        return out
+
+
+@pytest.fixture
+def eng(tmp_path):
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+    return E.EventH60(tmp_path / "ml", fetcher=FakeAlpaca(), model_path=mp, delay_min=16, log=lambda s: None)
+
+
+def _at(minutes_after_open, delay=16):
+    return OPEN + timedelta(minutes=minutes_after_open + delay, seconds=5)
+
+
+def test_full_round_trip_and_summary(eng):
+    assert eng.step(_at(-40))["status"] == "WAITING"
+    assert eng.step(_at(20))["status"] == "IDLE"                  # context built, nothing due yet
+    s = eng.step(_at(30))
+    assert any(a.startswith("ROUND 30: 3 events, 2 trades") for a in s["actions"])
+    st = json.loads((eng.dir / "state.json").read_text())
+    assert {p["symbol"] for p in st["pending"]} <= GAPPERS and len(st["pending"]) == 2
+    s = eng.step(_at(35))
+    assert sum(a.startswith("ENTER") for a in s["actions"]) == 2
+    s = eng.step(_at(90))
+    assert sum(a.startswith("EXIT") for a in s["actions"]) == 2
+    trades = [json.loads(x) for x in (eng.dir / "trades.jsonl").read_text().splitlines()]
+    t = trades[0]
+    assert t["exit_reason"] == "HORIZON" and t["entry_slot"] == 6 and t["exit_slot"] == 17
+    assert t["net_bps"] == pytest.approx(t["gross_bps"] - 2 * t["cost_side"] * 1e4)
+    summ = json.loads((eng.dir / "summary.json").read_text())
+    assert summ["trades"] == 2 and summ["long_trades"] == 2 and TODAY.isoformat() in summ["by_day"]
+
+
+def test_kill_switch_blocks_new_entries(eng):
+    eng.step(_at(20))
+    (eng.ml_dir / "ml_control.json").write_text(json.dumps({"kill_switch": True}))
+    eng.step(_at(30))
+    eng.step(_at(35))
+    st = json.loads((eng.dir / "state.json").read_text())
+    assert st["pending"] == [] and st["open"] == []
+    rows = [json.loads(x) for x in (eng.dir / "decisions.jsonl").read_text().splitlines()]
+    assert any(r.get("decision") == "BLOCKED" for r in rows)
+
+
+def test_late_start_marks_rounds_missed_but_keeps_events(eng):
+    s = eng.step(_at(100))                                       # service started at 11:40 data clock
+    st = json.loads((eng.dir / "state.json").read_text())
+    assert st["missed_rounds"] == [30, 90] and st["events"] and not st["pending"]
+    assert not any(a.startswith("ROUND") for a in s["actions"])
+
+
+def test_requests_are_gated(eng):
+    f = eng.fetcher
+    eng.step(_at(20))
+    n = len(f.calls)
+    eng.step(_at(21))
+    eng.step(_at(25))
+    assert len(f.calls) == n                                      # nothing due -> no 5m fetch
+
+
+def test_coin_flip_is_deterministic():
+    assert E.coin_flip("x") == E.coin_flip("x") and {E.coin_flip(str(i)) for i in range(50)} == {1, -1}
+
+
+def test_refuses_non_paper_model(tmp_path):
+    d = _model_doc()
+    d["paper_only"] = False
+    mp = tmp_path / "m.json"
+    mp.write_text(json.dumps(d))
+    with pytest.raises(ValueError):
+        E.EventH60(tmp_path, fetcher=FakeAlpaca(), model_path=mp)

@@ -1,0 +1,17 @@
+[Unit]
+Description=Trader ML event-days h60 forward paper test (frozen intraday v1.2 -> trader/live/ml/event_h60/; no broker, no orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/opt/trader
+EnvironmentFile=/etc/trader/trader.env
+# Delayed consolidated SIP (Alpaca Basic: data older than 15 minutes), the same feed as the training data.
+ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow.event_h60 --loop
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
