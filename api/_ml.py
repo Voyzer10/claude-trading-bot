@@ -12,8 +12,10 @@ from fastapi import APIRouter, HTTPException, Request
 
 try:                                   # loaded as api._ml (repo root on sys.path) or _ml (api/ on sys.path)
     from . import _ml_trades as _trades
+    from . import _ml_compare as _compare
 except ImportError:                    # pragma: no cover
     import _ml_trades as _trades  # type: ignore[no-redef]
+    import _ml_compare as _compare  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parent.parent
 HEARTBEAT_STALE_SEC = 600
@@ -329,6 +331,12 @@ def ml_futures(limit: int = 100) -> Dict[str, Any]:
     hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
     return {"available": bool(summary), "summary": summary, "trades": trades, "decisions": decisions,
             "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
+
+
+@router.get("/compare")
+def ml_compare(days: int = 30) -> Dict[str, Any]:
+    """Linear paper bot vs Event h60 vs Futures 8:30: totals, edge vs each bot's coin flip, per-day table, cumulative."""
+    return _compare.compare(_ml_dir(), days=max(1, min(int(days), 365)))
 
 
 @router.get("/trade")

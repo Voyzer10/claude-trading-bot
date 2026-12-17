@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { errText, getJSON, postJSON } from "@/lib/api";
 import { ago, timeIST } from "@/lib/format";
 
-export type MlTabKey = "overview" | "paper" | "event" | "futures" | "predictions" | "performance" | "drift" | "model";
+export type MlTabKey = "overview" | "paper" | "event" | "futures" | "compare" | "predictions" | "performance" | "drift" | "model";
 
 type Driver = { feature: string; contribution: number };
 type Outcome = {
