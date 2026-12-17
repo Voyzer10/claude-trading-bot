@@ -1,0 +1,17 @@
+[Unit]
+Description=Trader US futures macro 08:30 forward paper test (futures_v2 macro_830, frozen -> trader/live/ml/futures_macro/; no broker, no orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/opt/trader
+# DATABENTO_API_KEY comes from here (historical market data reads only; without it the service idles as NO_API_KEY).
+EnvironmentFile=/etc/trader/trader.env
+ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow.futures_macro --loop
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

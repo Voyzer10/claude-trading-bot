@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import MlShadowPanel, { type MlTabKey } from "@/components/MlShadowPanel";
 import MlPaperPanel from "@/components/MlPaperPanel";
 import MlEventPanel from "@/components/MlEventPanel";
+import MlFuturesPanel from "@/components/MlFuturesPanel";
 import Alerts from "@/components/Alerts";
 import Icon from "@/components/Icon";
 
@@ -13,14 +14,15 @@ const TABS: [MlTabKey, string][] = [
   ["overview", "Overview"],
   ["paper", "Paper Trades"],
   ["event", "Event h60"],
+  ["futures", "Futures 8:30"],
   ["predictions", "Predictions"],
   ["performance", "Performance"],
   ["drift", "Drift & Data"],
   ["model", "Model & Alerts"],
 ];
-/** Labels for the phone tab bar (seven tabs share ~390 px). */
+/** Labels for the phone tab bar (eight tabs share ~390 px). */
 const SHORT: Record<MlTabKey, string> = {
-  overview: "Home", paper: "Paper", event: "Event", predictions: "Signals", performance: "Stats", drift: "Data", model: "Model",
+  overview: "Home", paper: "Paper", event: "Event", futures: "Fut", predictions: "Signals", performance: "Stats", drift: "Data", model: "Model",
 };
 
 /** Phones: every table in the dashboard turns into stacked cards (CSS .rtable) and each cell is labelled with its
@@ -63,6 +65,7 @@ const LEGACY_HASH: Record<string, MlTabKey> = {
   paper: "paper",
   positions: "paper",
   event: "event",
+  futures: "futures",
   performance: "performance",
   scorecard: "performance",
   drift: "drift",
@@ -104,6 +107,7 @@ function TabIcon({ k }: { k: MlTabKey }) {
     overview: "M12 3v3M7 8h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-6a3 3 0 0 1 3-3zM9 13h.01M15 13h.01M9 17h6",
     paper: "M3 7h18v12H3zM3 11h18M8 15h3M16 3l-2 4M8 3l2 4",
     event: "M13 2 4 14h7l-1 8 9-12h-7l1-8z",
+    futures: "M12 7v5l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z",
     predictions: "M4 6h16M4 12h16M4 18h10",
     performance: "M3 17l5-5 4 4 8-8M15 8h5v5",
     drift: "M4 19V9M10 19V5M16 19v-7M22 19H2",
@@ -202,6 +206,7 @@ export default function Dashboard() {
         />
         {nav.tab === "paper" && <MlPaperPanel refreshKey={refreshKey} />}
         {nav.tab === "event" && <MlEventPanel refreshKey={refreshKey} />}
+        {nav.tab === "futures" && <MlFuturesPanel refreshKey={refreshKey} />}
       </main>
     </div>
   );
