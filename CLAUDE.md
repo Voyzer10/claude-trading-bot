@@ -16,6 +16,12 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
   `trader/live/ml/event_h60/`, dashboard tab "Event h60", API `/api/py/ml/event`. Simulated only; the ML kill switch
   and pause stop its new entries too. Its offline dev result was FAIL (t 1.76 < 2.3), so this is a test, not a
   strategy: do not retune it on the forward data.
+- `trader-ml-futures` (`ml_shadow/futures_macro.py`, since 17 Dec 2026): forward paper test of the frozen futures v2
+  `macro_830` rule (ES/NQ/ZN, follow a >= 8x-usual 08:30-08:35 ET move until 09:30; dev FAIL t 1.09, so a test, not a
+  strategy). Data: Databento historical HTTP (GLBX.MDP3 1m), key `DATABENTO_API_KEY` in `/etc/trader/trader.env`
+  (owner adds it; never read or print it), each request priced first, $0.50/request and $5/month caps. Ledger
+  `trader/live/ml/futures_macro/`, tab "Futures 8:30", API `/api/py/ml/futures`. Paper only: Indian residents may not
+  trade foreign futures (LRS).
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4

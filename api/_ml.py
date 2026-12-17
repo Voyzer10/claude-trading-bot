@@ -311,6 +311,26 @@ def ml_event(limit: int = 100) -> Dict[str, Any]:
             "positions": positions, "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
 
 
+@router.get("/futures")
+def ml_futures(limit: int = 100) -> Dict[str, Any]:
+    """US futures macro 08:30 forward paper test (futures_v2 macro_830, frozen, k = 8): summary, trades, daily rows."""
+    lim = max(1, min(int(limit), 500))
+    d = _ml_dir() / "futures_macro"
+    summary = _read_json(d / "summary.json", {}) or {}
+    trades = _read_jsonl(d / "trades.jsonl", limit=lim)
+    decisions = _read_jsonl(d / "decisions.jsonl", limit=lim)
+    errors: List[str] = []
+    try:
+        errors = [x for x in (d / "errors.log").read_text(encoding="utf-8").splitlines() if x.strip()][-10:]
+    except OSError:
+        pass
+    hb = _read_json(d / "heartbeat.json", {}) or {}
+    hb_ts = _parse_iso(hb.get("utc"))
+    hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
+    return {"available": bool(summary), "summary": summary, "trades": trades, "decisions": decisions,
+            "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
+
+
 @router.get("/trade")
 def ml_trade(bot: str, trade_id: str) -> Dict[str, Any]:
     """One paper trade of either bot: the day's 5m candles (delayed SIP), signal / entry / exit times and prices,

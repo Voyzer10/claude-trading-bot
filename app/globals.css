@@ -658,7 +658,7 @@ a { text-underline-offset: 3px; }
 .ml-cal-svg { width: 100%; max-width: 440px; height: 150px; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 
 /* ---------------------------------------------------------------- phones (17 Dec 2026): ML dashboard */
-.tabbar { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.tabbar { grid-template-columns: repeat(8, minmax(0, 1fr)); }
 .tab-short { display: none; }
 @media (max-width: 899.98px) {
   .tabbar button { font-size: 11px; padding: 0 1px; min-width: 0; }
