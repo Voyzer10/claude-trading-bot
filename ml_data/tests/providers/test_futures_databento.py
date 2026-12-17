@@ -14,15 +14,26 @@ from ml_data.pipeline import futures_databento as F  # noqa: E402
 
 
 class FakeClient:
-    def __init__(self, cost=0.5):
+    def __init__(self, cost=0.5, first_year=2000, good_rolls=("v", "c", "n")):
         self.calls = []
         self.metadata = SimpleNamespace(get_cost=self._cost)
         self.timeseries = SimpleNamespace(get_range=self._range)
-        self.cost = cost
+        self.symbology = SimpleNamespace(resolve=self._resolve)
+        self.cost, self.first_year, self.good_rolls = cost, first_year, good_rolls
+
+    def _ok(self, sym, year):
+        return int(year) >= self.first_year and sym.split(".")[1] in self.good_rolls
 
     def _cost(self, **kw):
         self.calls.append(("cost", kw))
+        if not self._ok(kw["symbols"][0], kw["start"][:4]):
+            raise RuntimeError("422 symbology_invalid_request\nNone of the symbols could be resolved")
         return self.cost
+
+    def _resolve(self, **kw):
+        self.calls.append(("resolve", kw))
+        ok = self._ok(kw["symbols"][0], kw["start_date"][:4])
+        return {"result": {kw["symbols"][0]: [{"s": "1"}]} if ok else {}}
 
     def _range(self, **kw):
         self.calls.append(("range", kw))
@@ -103,3 +114,27 @@ def test_repo_path_is_refused(tmp_path):
     repo = Path(F.__file__).resolve().parents[2]
     with pytest.raises(Exception):
         F.main(["--root", str(repo / "x")], stdout=io.StringIO(), client=FakeClient())
+
+
+def test_unresolvable_years_are_reported_not_fatal_and_skipped(store):
+    c = FakeClient(first_year=2025)
+    out = io.StringIO()
+    F.main(["--root", str(store), "--roots", "ES", "--start-year", "2024", "--download", "--max-cost", "5"],
+           stdout=out, client=c)
+    assert "ES.v.0 2024: not resolvable" in out.getvalue() and "1/2 years" in out.getvalue()
+    ranges = [kw for k, kw in c.calls if k == "range"]
+    assert len(ranges) == 1 and ranges[0]["start"] == "2025-01-01"
+
+
+def test_probe_and_roll_option(store):
+    c = FakeClient(first_year=2017, good_rolls=("c",))
+    out = io.StringIO()
+    F.main(["--root", str(store), "--roots", "ES", "--start-year", "2016", "--end-year", "2018", "--probe"],
+           stdout=out, client=c)
+    txt = out.getvalue()
+    assert "ES.c.0    resolves: [2017, 2018]  fails: [2016]" in txt and "ES.v.0    resolves: -" in txt
+    assert not any(k in ("cost", "range") for k, _ in c.calls)
+    c2 = FakeClient()
+    F.main(["--root", str(store), "--roots", "ES", "--start-year", "2025", "--roll", "c"], stdout=io.StringIO(), client=c2)
+    assert c2.calls[0][1]["symbols"] == ["ES.c.0"]
+    F.ROLL = "v"

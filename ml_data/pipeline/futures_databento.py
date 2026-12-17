@@ -41,8 +41,11 @@ HOLDOUT_START = date(2026, 1, 1)
 VERSION = "futures-databento-1.0.0"
 
 
+ROLL = "v"            # v = most volume the previous day; c = calendar (nearest expiry); n = open interest
+
+
 def symbol_for(root: str) -> str:
-    return f"{root}.v.0"
+    return f"{root}.{ROLL}.0"
 
 
 def year_range(year: int) -> tuple:
@@ -68,15 +71,43 @@ def get_client(key: Optional[str] = None):
     return db.Historical(key)
 
 
-def estimate(client, roots: Sequence[str], years: Sequence[int]) -> Dict[str, Dict[int, float]]:
+def estimate(client, roots: Sequence[str], years: Sequence[int],
+             log: Callable[[str], None] = lambda s: None) -> Dict[str, Dict[int, float]]:
+    """Free cost check per root and year. A (root, year) Databento cannot resolve is reported and left out."""
     out: Dict[str, Dict[int, float]] = {}
     for r in roots:
         out[r] = {}
         for y in years:
             s, e = year_range(y)
-            out[r][y] = float(client.metadata.get_cost(dataset=DATASET, symbols=[symbol_for(r)], stype_in=STYPE_IN,
-                                                       schema=SCHEMA, start=s, end=e))
+            try:
+                out[r][y] = float(client.metadata.get_cost(dataset=DATASET, symbols=[symbol_for(r)], stype_in=STYPE_IN,
+                                                           schema=SCHEMA, start=s, end=e))
+            except Exception as exc:                                  # e.g. 422 symbology_invalid_request
+                log(f"[fut-dl] {symbol_for(r)} {y}: not resolvable ({_short(exc)})")
     return out
+
+
+def _short(exc: Exception) -> str:
+    msg = str(getattr(exc, "message", "") or exc).strip().splitlines()
+    return f"{type(exc).__name__}: {msg[0][:120] if msg else ''}"
+
+
+def probe(client, roots: Sequence[str], years: Sequence[int], rolls: Sequence[str] = ("v", "c", "n")) -> Dict[str, Any]:
+    """Free symbology check: which roll rule resolves for each root in each year (first two weeks of January)."""
+    res: Dict[str, Any] = {}
+    for r in roots:
+        for roll in rolls:
+            ok = []
+            for y in years:
+                year_range(y)
+                try:
+                    m = client.symbology.resolve(dataset=DATASET, symbols=[f"{r}.{roll}.0"], stype_in=STYPE_IN,
+                                                 stype_out="instrument_id", start_date=f"{y}-01-02", end_date=f"{y}-01-16")
+                    ok.append(y if (m or {}).get("result") else -y)
+                except Exception:
+                    ok.append(-y)
+            res[f"{r}.{roll}.0"] = {"resolved": [y for y in ok if y > 0], "failed": [-y for y in ok if y < 0]}
+    return res
 
 
 def to_bars(store):
@@ -105,6 +136,8 @@ def download(client, root_dir: Path, roots: Sequence[str], years: Sequence[int],
     done = skipped = 0
     for r in roots:
         for y in years:
+            if y not in costs.get(r, {}):
+                continue
             raw = base / "raw" / "1m" / r / f"{y}.dbn.zst"
             pq = base / "bars" / "1m" / r / f"{y}.parquet"
             man = base / "manifests" / "1m" / f"{r}_{y}.json"
@@ -121,6 +154,8 @@ def download(client, root_dir: Path, roots: Sequence[str], years: Sequence[int],
                                         start=s, end=e, path=str(tmp))
             tmp.replace(raw)
             bars = to_bars(_load_store(raw))
+            if bars.empty:
+                log(f"[fut-dl] {r} {y}: 0 bars returned")
             tpq = pq.with_name(pq.name + ".part")
             bars.to_parquet(tpq, compression="zstd")
             tpq.replace(pq)
@@ -160,6 +195,8 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
     ap.add_argument("--download", action="store_true", help="download after the cost check")
     ap.add_argument("--max-cost", type=float, default=0.0, help="refuse to download above this total (USD)")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--roll", choices=("v", "c", "n"), default="v", help="continuous roll rule (default v = volume)")
+    ap.add_argument("--probe", action="store_true", help="free check of which roll rules resolve per root and year")
     a = ap.parse_args(argv)
     from .pilot_o2_cli import validate_destination_root
     root_dir = validate_destination_root(Path(a.root))
@@ -170,11 +207,17 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
         raise SystemExit("--end-year must be <= 2025: 2026+ is the holdout")
     roots = [r.strip().upper() for r in a.roots.split(",") if r.strip()]
     years = list(range(a.start_year, a.end_year + 1))
+    global ROLL
+    ROLL = a.roll
     client = client or get_client()
-    costs = estimate(client, roots, years)
+    if a.probe:
+        for sym, v in probe(client, roots, years).items():
+            log(f"[fut-dl] {sym:9s} resolves: {v['resolved'] or '-'}  fails: {v['failed'] or '-'}")
+        return 0
+    costs = estimate(client, roots, years, log)
     total = sum(v for d in costs.values() for v in d.values())
     for r in roots:
-        log(f"[fut-dl] {r:4s} ({symbol_for(r)}): ${sum(costs[r].values()):.2f}")
+        log(f"[fut-dl] {r:4s} ({symbol_for(r)}): ${sum(costs[r].values()):.2f} for {len(costs[r])}/{len(years)} years")
     log(f"[fut-dl] total estimate for {len(roots)} roots x {len(years)} years ({SCHEMA}): ${total:.2f}")
     if not a.download:
         log("[fut-dl] estimate only. To download: add --download --max-cost <usd> (>= the total above)")
