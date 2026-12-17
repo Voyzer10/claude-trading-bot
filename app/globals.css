@@ -656,3 +656,68 @@ a { text-underline-offset: 3px; }
 .ml-split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
 @media (min-width: 960px) { .ml-split { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); } }
 .ml-cal-svg { width: 100%; max-width: 440px; height: 150px; display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+
+/* ---------------------------------------------------------------- phones (17 Dec 2026): ML dashboard */
+.tabbar { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.tab-short { display: none; }
+@media (max-width: 899.98px) {
+  .tabbar button { font-size: 11px; padding: 0 1px; min-width: 0; }
+  .tabbar button .tab-long { display: none; }
+  .tabbar button .tab-short { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .tabbar button[aria-current="page"]::before { left: 18%; right: 18%; }
+}
+.appbar { flex-wrap: nowrap; }
+.app-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.refresh-btn { flex: none; }
+@media (max-width: 639.98px) {
+  .app-sub > span:first-child, .app-sub .wide-sub { display: none; }
+  .refresh-btn { width: 40px; padding: 0; }
+  .refresh-label { display: none; }
+  .appbar { gap: 8px; }
+  .runpill { padding: 6px 8px; }
+  .panel-head { flex-wrap: wrap; }
+  .ml-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ml-kpi-grid .stat .value { font-size: 20px; }
+  .ml-kpi-grid .stat .sub { font-size: 11.5px; }
+}
+@media (max-width: 359.98px) { .ml-kpi-grid { grid-template-columns: minmax(0, 1fr); } }
+.exit-cell { display: inline-grid; gap: 1px; }
+.rtable td[data-label="Action"] .chart-btn { margin-left: 0; }
+
+/* trade view: chart + why (components/MlTradeView.tsx) */
+.trade-dialog { width: min(980px, calc(100vw - 16px)); }
+.trade-dialog h2 { font-size: 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }
+.trade-title { min-width: 0; flex: 1; }
+.trade-title p { margin: 4px 0 0; overflow-wrap: anywhere; }
+.trade-body { display: grid; gap: 8px; max-height: calc(94vh - 90px); overflow-y: auto; overscroll-behavior: contain; }
+.trade-chart-box { height: min(46vh, 420px); min-height: 240px; }
+.trade-legend { margin: 0; }
+.why { display: grid; gap: 8px; }
+.why-head p { margin: 0 0 4px; }
+.why-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.why-dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.why-dot.up, .why-fill.up { background: var(--good); }
+.why-dot.down, .why-fill.down { background: var(--bad); }
+.why-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.why-row { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(80px, 1fr) 88px; gap: 10px; align-items: center; font-size: 13px; }
+.why-label { min-width: 0; overflow-wrap: anywhere; }
+.why-bar { position: relative; height: 10px; background: var(--panel-2); border-radius: 3px; }
+.why-bar::after { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--line-2); }
+.why-fill { position: absolute; top: 0; bottom: 0; border-radius: 3px; }
+.why-num { text-align: right; white-space: nowrap; }
+.why-more summary { cursor: pointer; padding: 4px 0; }
+.why-more .why-list { margin-top: 6px; }
+@media (max-width: 640px) {
+  .trade-dialog { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; border-radius: 0; border: 0; padding: 10px 12px; }
+  .trade-body { max-height: calc(100dvh - 120px); }
+  .trade-chart-box { height: 42vh; }
+  .why-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "l n" "b b"; gap: 3px 8px; }
+  .why-label { grid-area: l; } .why-num { grid-area: n; } .why-bar { grid-area: b; }
+}
+@media (max-width: 819.98px) {
+  /* card lists inside a height-capped box scroll inside it instead of spilling over the next panel */
+  .tablewrap.scroll:has(> .rtable) { overflow-x: hidden; overflow-y: auto; max-height: min(70vh, 560px) !important; padding-right: 2px; }
+}
+@media (max-width: 819.98px) {
+  .rtable td[data-label="Message"], .rtable td[data-label="Note"], .rtable td[data-label="Detail"] { grid-column: 1 / -1; }
+}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import MlShadowPanel, { type MlTabKey } from "@/components/MlShadowPanel";
 import MlPaperPanel from "@/components/MlPaperPanel";
 import MlEventPanel from "@/components/MlEventPanel";
@@ -18,6 +18,39 @@ const TABS: [MlTabKey, string][] = [
   ["drift", "Drift & Data"],
   ["model", "Model & Alerts"],
 ];
+/** Labels for the phone tab bar (seven tabs share ~390 px). */
+const SHORT: Record<MlTabKey, string> = {
+  overview: "Home", paper: "Paper", event: "Event", predictions: "Signals", performance: "Stats", drift: "Data", model: "Model",
+};
+
+/** Phones: every table in the dashboard turns into stacked cards (CSS .rtable) and each cell is labelled with its
+ *  column header, so nothing scrolls sideways. Cells that already carry a data-label keep it. */
+function useCardTables(root: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const label = () => {
+      el.querySelectorAll("table").forEach((t) => {
+        if (t.closest(".chart-box")) return;              // the chart library lays out its canvases in a table
+        const heads = Array.from(t.querySelectorAll(":scope > thead th")).map((th) => (th.textContent || "").trim());
+        if (!heads.length) return;
+        if (!t.classList.contains("rtable")) t.classList.add("rtable");
+        t.querySelectorAll("tbody tr").forEach((tr) => {
+          let col = 0;
+          Array.from(tr.children).forEach((td) => {
+            const span = Number((td as HTMLTableCellElement).colSpan || 1);
+            if (span === 1 && !td.hasAttribute("data-label") && heads[col]) td.setAttribute("data-label", heads[col]);
+            col += span;
+          });
+        });
+      });
+    };
+    label();
+    const mo = new MutationObserver(() => label());
+    mo.observe(el, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, [root]);
+}
 
 const LEGACY_HASH: Record<string, MlTabKey> = {
   ml: "overview",
@@ -118,6 +151,8 @@ export default function Dashboard() {
   const nav = useMlNav();
   const [refreshKey, setRefreshKey] = useState(0);
   const [health, setHealth] = useState<{ status: string; stale: boolean; modelId: string } | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  useCardTables(mainRef);
 
   useEffect(() => {
     const id = setInterval(() => setRefreshKey((k) => k + 1), POLL_MS);
@@ -131,12 +166,15 @@ export default function Dashboard() {
       <header className="appbar">
         <div className="titleblock">
           <h1>ML Trader</h1>
-          <div className="muted small">
-            US 5m equities · {health?.modelId ?? "exploratory_v1_10bps"} · paper simulation, no broker orders · times in IST
+          <div className="muted small app-sub">
+            <span>US 5m equities · </span>{health?.modelId ?? "exploratory_v1_10bps"}<span className="wide-sub"> · paper simulation, no broker orders</span> · IST
           </div>
         </div>
-        <button className="btn small-btn" onClick={() => setRefreshKey((k) => k + 1)}>
-          Refresh
+        <button className="btn small-btn refresh-btn" onClick={() => setRefreshKey((k) => k + 1)} aria-label="Refresh">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7" />
+          </svg>
+          <span className="refresh-label">Refresh</span>
         </button>
         <span className={`runpill ${pill.cls}`} role="status">
           <span className="dot" aria-hidden="true" />
@@ -147,14 +185,15 @@ export default function Dashboard() {
 
       <nav className="tabbar" aria-label="Primary">
         {TABS.map(([k, label]) => (
-          <button key={k} aria-current={nav.tab === k ? "page" : undefined} onClick={() => nav.go(k)}>
+          <button key={k} aria-current={nav.tab === k ? "page" : undefined} aria-label={label} onClick={() => nav.go(k)}>
             <TabIcon k={k} />
-            <span>{label}</span>
+            <span className="tab-long">{label}</span>
+            <span className="tab-short">{SHORT[k]}</span>
           </button>
         ))}
       </nav>
 
-      <main className="wrap">
+      <main className="wrap" ref={mainRef}>
         <MlShadowPanel
           refreshKey={refreshKey}
           activeTab={nav.tab}

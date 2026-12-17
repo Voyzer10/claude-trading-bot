@@ -297,6 +297,10 @@ def process_cycle(
                 "signal_trading_date": day.isoformat(),
                 "signal_close": sig.get("bar_close"),
                 "baseline_side": baseline_side(sid),
+                # display only (dashboard "why"): the standardized and raw features the model scored
+                "z_scores": dict(sig.get("z_scores") or {}),
+                "features": {k: (round(float(v), 6) if isinstance(v, (int, float)) else v)
+                             for k, v in (sig.get("features") or {}).items()},
                 "status": "PENDING_ENTRY",
                 "opened_at": iso_utc(now_utc),
             })

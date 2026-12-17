@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { errText, getJSON, postJSON } from "@/lib/api";
 import { money, timeIST } from "@/lib/format";
+import { ChartButton, ExitCell, MarkCell, TradeDialog, useNow, type Mark } from "@/components/MlTradeView";
 
 type Policy = {
   enabled: boolean;
@@ -35,6 +36,8 @@ type Position = {
   entry_bar_ts?: string;
   entry_price?: number;
   model_id: string;
+  planned_exit_utc?: string;
+  mark?: Mark;
 };
 
 type Trade = Position & {
@@ -134,6 +137,8 @@ export default function MlPaperPanel({ refreshKey }: { refreshKey: number }) {
   const [notice, setNotice] = useState<{ text: string; bad?: boolean } | null>(null);
   const [confirmFlatten, setConfirmFlatten] = useState(false);
   const [showSkips, setShowSkips] = useState(false);
+  const [view, setView] = useState<string | null>(null);
+  const now = useNow();
 
   const load = useCallback(async () => {
     try {
@@ -311,21 +316,29 @@ export default function MlPaperPanel({ refreshKey }: { refreshKey: number }) {
       </section>
 
       <section className="panel" aria-labelledby="paper-open-h">
-        <div className="panel-head"><h2 id="paper-open-h">Open positions</h2></div>
+        <div className="panel-head">
+          <div>
+            <h2 id="paper-open-h">Open positions</h2>
+            <p>No target or stop: every trade exits on time, at the close of the bar 60 minutes after the signal (or at the
+              session end). &quot;Exit at&quot; is that bar&apos;s close; the bot sees prices 16 min late, so the countdown runs on its clock.
+              &quot;Now&quot; is the latest delayed price and the P&amp;L after the {form.cost_bps_round_trip} bps cost.</p>
+          </div>
+        </div>
         <div className="tablewrap">
-          <table>
-            <thead><tr><th>Symbol</th><th>Side</th><th>Status</th><th>Conf</th><th>Signal bar</th><th>Entry</th></tr></thead>
+          <table className="rtable">
+            <thead><tr><th>Symbol</th><th>Side</th><th>Conf</th><th>Entry</th><th>Now / P&amp;L</th><th>Exit at</th><th>Chart</th></tr></thead>
             <tbody>
               {s.open_positions.length === 0 ? (
-                <tr><td colSpan={6} className="muted">No open positions.</td></tr>
+                <tr><td colSpan={7} className="muted">No open positions.</td></tr>
               ) : s.open_positions.map((p) => (
                 <tr key={p.trade_id}>
-                  <td><b>{p.symbol}</b></td>
-                  <td className={p.side_label === "LONG" ? "pos" : "neg"}>{p.side_label}</td>
-                  <td>{p.status === "PENDING_ENTRY" ? "waiting for next bar" : "open"}</td>
-                  <td className="mono">{pct(p.confidence)}</td>
-                  <td className="mono">{timeIST(p.signal_bar_ts)}</td>
-                  <td className="mono">{p.entry_price ? `${p.entry_price.toFixed(2)} @ ${timeIST(p.entry_bar_ts)}` : "—"}</td>
+                  <td data-label="Symbol"><b>{p.symbol}</b>{p.status === "PENDING_ENTRY" && <span className="muted small"> · waiting for next bar</span>}</td>
+                  <td data-label="Side" className={p.side_label === "LONG" ? "pos" : "neg"}>{p.side_label}</td>
+                  <td data-label="Conf" className="mono">{pct(p.confidence)}</td>
+                  <td data-label="Entry" className="mono">{p.entry_price ? `${p.entry_price.toFixed(2)} @ ${timeIST(p.entry_bar_ts)}` : "—"}</td>
+                  <td data-label="Now / P&L"><MarkCell mark={p.mark} /></td>
+                  <td data-label="Exit at"><ExitCell iso={p.planned_exit_utc} now={now} /></td>
+                  <td data-label="Action"><ChartButton onClick={() => setView(p.trade_id)} label={`Chart and reasons for ${p.symbol}`} /></td>
                 </tr>
               ))}
             </tbody>
@@ -341,13 +354,13 @@ export default function MlPaperPanel({ refreshKey }: { refreshKey: number }) {
           </div>
         </div>
         <div className="tablewrap scroll" style={{ maxHeight: 460 }}>
-          <table>
+          <table className="rtable">
             <thead>
-              <tr><th>Exit (IST)</th><th>Symbol</th><th>Side</th><th>Conf</th><th>Entry → Exit</th><th>Gross</th><th>Net bps</th><th>$</th><th>Random</th><th>Reason</th></tr>
+              <tr><th>Exit (IST)</th><th>Symbol</th><th>Side</th><th>Conf</th><th>Entry → Exit</th><th>Gross</th><th>Net bps</th><th>$</th><th>Random</th><th>Reason</th><th>Chart</th></tr>
             </thead>
             <tbody>
               {closed.length === 0 ? (
-                <tr><td colSpan={10} className="muted">No closed trades yet.</td></tr>
+                <tr><td colSpan={11} className="muted">No closed trades yet.</td></tr>
               ) : closed.map((t) => (
                 <tr key={t.trade_id}>
                   <td className="mono">{timeIST(t.exit_bar_ts, true)}</td>
@@ -360,6 +373,7 @@ export default function MlPaperPanel({ refreshKey }: { refreshKey: number }) {
                   <td className={`mono ${cls(t.pnl_usd)}`}>{money(t.pnl_usd)}</td>
                   <td className={`mono ${cls(t.baseline_net_bps)}`}>{bps(t.baseline_net_bps)}</td>
                   <td className="muted">{t.exit_reason}</td>
+                  <td data-label="Action"><ChartButton onClick={() => setView(t.trade_id)} label={`Chart and reasons for ${t.symbol}`} /></td>
                 </tr>
               ))}
             </tbody>
@@ -398,6 +412,7 @@ export default function MlPaperPanel({ refreshKey }: { refreshKey: number }) {
           </table>
         </div>
       </section>
+      {view && <TradeDialog bot="paper" tradeId={view} onClose={() => setView(null)} />}
     </div>
   );
 }
