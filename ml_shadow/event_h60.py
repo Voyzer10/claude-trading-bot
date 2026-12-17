@@ -227,7 +227,12 @@ def daily_context(adj_bars: Sequence[Mapping[str, Any]], raw_bars: Sequence[Mapp
     """From daily bars strictly before `today`: previous adjusted close, 20-day mean share volume, 20-day std and sum
     of daily log returns (min 10 days), as in us_intraday_samples.daily_context."""
     adj = [(_ts(b["t"]).astimezone(NY_TZ).date(), _f(b.get("c"))) for b in adj_bars]
-    adj = [(d, c) for d, c in adj if d < today and c]
+    adj = [(d, c) for d, c in adj if d < today and c is not None]
+    if any(c <= 0 for _, c in adj):
+        # Alpaca's "all" adjustment gives some names (e.g. IP, JTAI) zero or negative adjusted prices. Such a series
+        # has no usable prices or log returns, so the symbol gets no daily context (gap/rel_vol features missing)
+        # instead of crashing the whole day's context build.
+        adj = []
     raw = [(_ts(b["t"]).astimezone(NY_TZ).date(), _f(b.get("v"))) for b in raw_bars]
     raw = [(d, v) for d, v in raw if d < today and v is not None]
     out: Dict[str, Optional[float]] = {"prev_close_adj": adj[-1][1] if adj else None, "adv20": None,
@@ -339,6 +344,13 @@ class EventH60:
     def _state_path(self) -> Path:
         return self.dir / "state.json"
 
+    def _log_error(self, msg: str) -> None:
+        try:
+            with open(self.dir / "errors.log", "a", encoding="utf-8") as fh:
+                fh.write(f"{datetime.now(UTC).isoformat()} {msg}\n")
+        except OSError:
+            pass
+
     def _append(self, name: str, row: Mapping[str, Any]) -> None:
         with open(self.dir / name, "a", encoding="utf-8", newline="\n") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
@@ -398,10 +410,15 @@ class EventH60:
                     grids[s].append(day_grid(bars.get(s, []), o_utc, n))
                 del bars
             for s in batch:
-                c = daily_context(adj.get(s, []), raw.get(s, []), today)
-                spreads = [x for x in (ar_spread(g) for g in grids[s]) if x is not None]
-                c["spread_est"] = sum(spreads) / len(spreads) if spreads else None
-                c["prev_last_hour"] = last_hour(grids[s][-1]) if grids[s] else None
+                try:
+                    c = daily_context(adj.get(s, []), raw.get(s, []), today)
+                    spreads = [x for x in (ar_spread(g) for g in grids[s]) if x is not None]
+                    c["spread_est"] = sum(spreads) / len(spreads) if spreads else None
+                    c["prev_last_hour"] = last_hour(grids[s][-1]) if grids[s] else None
+                except Exception as exc:                          # one bad symbol must not block the other 499
+                    self._log_error(f"context {s}: {type(exc).__name__}: {exc}")
+                    c = {"prev_close_adj": None, "adv20": None, "d_vol20": None, "d_mom20": None,
+                         "spread_est": None, "prev_last_hour": None}
                 ctx[s] = c
             del adj, raw, grids
             self._beat("BUILDING_CONTEXT", f"{min(j + SYMBOLS_PER_REQUEST, len(self.universe))}/{len(self.universe)}")
@@ -439,6 +456,9 @@ class EventH60:
             summary["status"] = "MARKET_CLOSED_DAY"
             return summary
         o_utc, c_utc = (b.astimezone(UTC) for b in bounds)
+        if data_clock >= c_utc and not (st["open"] or st["pending"]):
+            summary["status"] = "SESSION_CLOSED"                       # nothing left to do today
+            return summary
         if data_clock >= o_utc - timedelta(minutes=30):
             if self._ctx_retry_at and now < self._ctx_retry_at:
                 summary["status"] = "CONTEXT_RETRY_WAIT"
