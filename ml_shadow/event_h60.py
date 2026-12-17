@@ -31,6 +31,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .explain import tree_contributions
 from .config import get_ml_dir, read_json, write_json_atomic
 from .features_lite import NY_TZ, LiteUSCalendar
 
@@ -313,11 +314,21 @@ def decide(rows: Dict[str, Dict[str, Optional[float]]], events: Dict[str, float]
         pred = model.predict(feats)
         cost = cost_per_side(r.get("spread_est"), strat["cost"])
         if abs(pred) >= strat["margin"] * 2 * cost and pred != 0:
-            cands.append({"symbol": sym, "side": 1 if pred > 0 else -1, "pred": pred, "cost_side": cost})
+            cands.append({"symbol": sym, "side": 1 if pred > 0 else -1, "pred": pred, "cost_side": cost, "_feats": feats})
     out = []
     for side in (1, -1):
         cs_side = sorted((c for c in cands if c["side"] == side), key=lambda c: -abs(c["pred"]))
         out.extend(cs_side[: int(strat["k_per_side"])])
+    for c in out:                                   # display only: what the model saw and why (explain.py)
+        feats = c.pop("_feats")
+        c["features"] = {k: (round(v, 6) if isinstance(v, float) and v == v else None) for k, v in feats.items()
+                         if k in model.features}
+        try:
+            bias, contrib = tree_contributions(model.trees, model.features, model.baseline, feats)
+            c["why"] = {"bias_bps": round(bias * 1e4, 3),
+                        "top": [[f, round(v * 1e4, 3)] for f, v in sorted(contrib.items(), key=lambda kv: -abs(kv[1]))[:12]]}
+        except Exception:                           # never let the explanation block a trade
+            c["why"] = None
     return out
 
 
@@ -550,7 +561,8 @@ class EventH60:
                 st["pending"].append({"trade_id": f"{today.isoformat()}_{t_min}_{c['symbol']}", "date": today.isoformat(),
                                       "tod_min": t_min, "symbol": c["symbol"], "side": c["side"], "pred": c["pred"],
                                       "cost_side": c["cost_side"], "entry_slot": entry_slot, "exit_slot": exit_slot,
-                                      "model_sha": self.doc.get("sha256")})
+                                      "model_sha": self.doc.get("sha256"), "features": c.get("features"),
+                                      "why": c.get("why")})
             self._append("decisions.jsonl", {"date": today.isoformat(), "tod_min": t_min, "decision": "ROUND",
                                              "events": len(st["events"]),
                                              "scored": sum(1 for s in st["events"] if s in rows),

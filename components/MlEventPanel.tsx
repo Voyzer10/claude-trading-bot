@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { errText, getJSON } from "@/lib/api";
 import { money, timeIST } from "@/lib/format";
+import { ChartButton, ExitCell, MarkCell, TradeDialog, useNow, type Mark } from "@/components/MlTradeView";
 
 type Trade = {
   trade_id: string;
@@ -20,6 +21,21 @@ type Trade = {
   pnl_usd: number;
   exit_reason: string;
   closed_data_utc: string;
+};
+
+type Position = {
+  trade_id: string;
+  date: string;
+  tod_min: number;
+  symbol: string;
+  side: number;
+  pred: number;
+  cost_side: number;
+  entry_px?: number;
+  status: "OPEN" | "PENDING_ENTRY";
+  entry_utc?: string;
+  planned_exit_utc?: string;
+  mark?: Mark;
 };
 
 type Round = {
@@ -54,7 +70,7 @@ type Summary = {
 };
 
 type Heartbeat = { utc?: string; status?: string; data_clock_utc?: string; age_sec?: number | null };
-type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Round[]; errors: string[]; heartbeat?: Heartbeat };
+type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Round[]; errors: string[]; heartbeat?: Heartbeat; positions?: Position[] };
 
 function HeartbeatLine({ hb }: { hb?: Heartbeat }) {
   if (!hb || !hb.utc) return <p className="neg">Service heartbeat: none yet (trader-ml-event has not written one).</p>;
@@ -84,6 +100,8 @@ function etTime(tod: number): string {
 export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
   const [data, setData] = useState<Payload | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [view, setView] = useState<string | null>(null);
+  const now = useNow();
 
   const load = useCallback(async () => {
     try {
@@ -115,6 +133,7 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
   const trades = [...data.trades].reverse();
   const rounds = [...data.decisions].filter((d) => d.decision !== "SKIP").reverse().slice(0, 60);
   const ev = s.state?.events ? Object.keys(s.state.events).length : null;
+  const positions = data.positions ?? [];
 
   return (
     <div className="ml-wrap">
@@ -169,6 +188,37 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
         )}
       </section>
 
+      <section className="panel" aria-labelledby="ev-open-h">
+        <div className="panel-head">
+          <div>
+            <h2 id="ev-open-h">Open positions</h2>
+            <p>No target or stop: each trade is held 60 minutes and exits at the close of its last bar (or at 16:00 ET).
+              &quot;Exit at&quot; is that bar&apos;s close; the countdown runs on the bot&apos;s clock (prices 16 min late).
+              &quot;Now&quot; is the latest delayed price and the P&amp;L after this stock&apos;s cost.</p>
+          </div>
+        </div>
+        <div className="tablewrap">
+          <table className="rtable">
+            <thead><tr><th>Symbol</th><th>Side</th><th>Pred bps</th><th>Entry</th><th>Now / P&amp;L</th><th>Exit at</th><th>Chart</th></tr></thead>
+            <tbody>
+              {positions.length === 0 ? (
+                <tr><td colSpan={7} className="muted">No open positions.</td></tr>
+              ) : positions.map((p) => (
+                <tr key={p.trade_id}>
+                  <td data-label="Symbol"><b>{p.symbol}</b>{p.status === "PENDING_ENTRY" && <span className="muted small"> · waiting for entry bar</span>}</td>
+                  <td data-label="Side" className={p.side > 0 ? "pos" : "neg"}>{p.side > 0 ? "LONG" : "SHORT"}</td>
+                  <td data-label="Pred bps" className="mono">{(p.pred * 1e4).toFixed(1)}</td>
+                  <td data-label="Entry" className="mono">{p.entry_px ? `${p.entry_px.toFixed(2)} @ ${timeIST(p.entry_utc)}` : `at ${timeIST(p.entry_utc)}`}</td>
+                  <td data-label="Now / P&L"><MarkCell mark={p.mark} /></td>
+                  <td data-label="Exit at"><ExitCell iso={p.planned_exit_utc} now={now} /></td>
+                  <td data-label="Action"><ChartButton onClick={() => setView(p.trade_id)} label={`Chart and reasons for ${p.symbol}`} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <section className="panel" aria-labelledby="ev-days-h">
         <div className="panel-head"><div><h2 id="ev-days-h">By day</h2></div></div>
         <div className="tablewrap">
@@ -196,11 +246,11 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
         <div className="tablewrap scroll" style={{ maxHeight: 460 }}>
           <table>
             <thead>
-              <tr><th>Closed (IST)</th><th>Round</th><th>Symbol</th><th>Side</th><th>Pred bps</th><th>Entry → Exit</th><th>Gross</th><th>Cost</th><th>Net bps</th><th>$</th><th>Coin-flip</th><th>Reason</th></tr>
+              <tr><th>Closed (IST)</th><th>Round</th><th>Symbol</th><th>Side</th><th>Pred bps</th><th>Entry → Exit</th><th>Gross</th><th>Cost</th><th>Net bps</th><th>$</th><th>Coin-flip</th><th>Reason</th><th>Chart</th></tr>
             </thead>
             <tbody>
               {trades.length === 0 ? (
-                <tr><td colSpan={12} className="muted">No closed trades yet.</td></tr>
+                <tr><td colSpan={13} className="muted">No closed trades yet.</td></tr>
               ) : trades.map((t) => (
                 <tr key={t.trade_id}>
                   <td className="mono">{timeIST(t.closed_data_utc, true)}</td>
@@ -215,6 +265,7 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
                   <td className={`mono ${cls(t.pnl_usd)}`}>{money(t.pnl_usd)}</td>
                   <td className={`mono ${cls(t.random_net_bps)}`}>{bps(t.random_net_bps)}</td>
                   <td className="muted">{t.exit_reason}</td>
+                  <td data-label="Action"><ChartButton onClick={() => setView(t.trade_id)} label={`Chart and reasons for ${t.symbol}`} /></td>
                 </tr>
               ))}
             </tbody>
@@ -243,6 +294,7 @@ export default function MlEventPanel({ refreshKey }: { refreshKey: number }) {
           </table>
         </div>
       </section>
+      {view && <TradeDialog bot="event" tradeId={view} onClose={() => setView(null)} />}
     </div>
   );
 }

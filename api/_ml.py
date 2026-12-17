@@ -10,6 +10,11 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
+try:                                   # loaded as api._ml (repo root on sys.path) or _ml (api/ on sys.path)
+    from . import _ml_trades as _trades
+except ImportError:                    # pragma: no cover
+    import _ml_trades as _trades  # type: ignore[no-redef]
+
 ROOT = Path(__file__).resolve().parent.parent
 HEARTBEAT_STALE_SEC = 600
 router = APIRouter(prefix="/api/py/ml")
@@ -251,6 +256,15 @@ def ml_paper(limit: int = 200) -> Dict[str, Any]:
         decisions = _read_jsonl(ml_dir / ml_paper.PAPER_DECISIONS_FILE, limit=lim)
     except Exception as exc:
         raise HTTPException(503, f"ml_shadow paper simulator unavailable: {type(exc).__name__}")
+    opens = summary.get("open_positions") or []
+    marks = _trades.latest_marks([p.get("symbol") for p in opens]) if opens else {}
+    for p in opens:
+        p.update(_trades.paper_plan(p))
+        p.update(_trades.mark_position(p, entry_px=p.get("entry_price"), side=int(p.get("side") or 0),
+                                       cost_bps=float((p.get("policy") or {}).get("cost_bps_round_trip") or 0),
+                                       marks=marks))
+        for k in ("z_scores", "features", "policy"):      # large; the trade view loads them on demand
+            p.pop(k, None)
     return {
         "summary": summary,
         "trades": list(reversed(trades)),
@@ -277,8 +291,38 @@ def ml_event(limit: int = 100) -> Dict[str, Any]:
     hb = _read_json(d / "heartbeat.json", {}) or {}
     hb_ts = _parse_iso(hb.get("utc"))
     hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
+    st = _read_json(d / "state.json", {}) or {}
+    opens = [{**p, "status": "OPEN"} for p in st.get("open") or []] + \
+            [{**p, "status": "PENDING_ENTRY"} for p in st.get("pending") or []]
+    marks = _trades.latest_marks([p.get("symbol") for p in opens]) if opens else {}
+    positions = []
+    for p in opens:
+        row = {k: v for k, v in p.items() if k not in ("features", "why")}
+        row.update(_trades.event_plan(p))
+        row.update(_trades.mark_position(row, entry_px=p.get("entry_px"), side=int(p.get("side") or 0),
+                                         cost_bps=float(p.get("cost_side") or 0) * 2e4, marks=marks))
+        positions.append(row)
+    trades = [{k: v for k, v in t.items() if k not in ("features", "why")} for t in trades]
+    if isinstance(summary.get("state"), dict):
+        for k in ("open", "pending"):
+            summary["state"][k] = [{"trade_id": x.get("trade_id"), "symbol": x.get("symbol")}
+                                   for x in summary["state"].get(k) or []]
     return {"available": bool(summary), "summary": summary, "trades": trades, "decisions": decisions,
-            "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
+            "positions": positions, "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
+
+
+@router.get("/trade")
+def ml_trade(bot: str, trade_id: str) -> Dict[str, Any]:
+    """One paper trade of either bot: the day's 5m candles (delayed SIP), signal / entry / exit times and prices,
+    and the model's reasons (exact feature contributions). Display only."""
+    if bot not in ("paper", "event"):
+        raise HTTPException(400, "bot must be 'paper' or 'event'")
+    if not trade_id or len(trade_id) > 120:
+        raise HTTPException(400, "trade_id required")
+    out = _trades.trade_detail(bot, trade_id, _ml_dir())
+    if out is None:
+        raise HTTPException(404, "trade not found")
+    return out
 
 
 @router.get("/predictions")
