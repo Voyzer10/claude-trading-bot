@@ -166,3 +166,53 @@ def test_context_failure_is_throttled_and_visible(tmp_path):
         eng.step(_at(-20))
     assert json.loads((eng.dir / "heartbeat.json").read_text())["status"] == "ERROR"
     assert eng.step(_at(-15))["status"] == "CONTEXT_RETRY_WAIT"                # no new requests for 10 minutes
+
+
+def test_negative_adjusted_prices_do_not_break_the_context(tmp_path):
+    """Alpaca 'all' adjustment can give negative prices (IP, JTAI): 17 Dec 2026 the whole build failed on one name."""
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+    base = FakeAlpaca()
+
+    def fetch(symbols, start, end, tf, adj):
+        out = base(symbols, start, end, tf, adj)
+        if tf == "1Day" and adj == "all" and "S05" in out:
+            out["S05"] = [{**r, "c": -0.75 if k % 2 else 1.2} for k, r in enumerate(out["S05"])]
+        return out
+    eng = E.EventH60(tmp_path / "ml", fetcher=fetch, model_path=mp, delay_min=16, log=lambda s: None)
+    assert eng.step(_at(-20))["status"] in ("WAITING", "IDLE")
+    ctx = json.loads((eng.dir / f"context_{TODAY.isoformat()}.json").read_text())["symbols"]
+    assert ctx["S05"]["prev_close_adj"] is None and ctx["S05"]["d_vol20"] is None
+    assert ctx["S05"]["spread_est"] is not None and ctx["S06"]["prev_close_adj"]
+
+
+def test_one_bad_symbol_is_logged_and_skipped(tmp_path, monkeypatch):
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+    real = E.daily_context
+
+    def flaky(adj, raw, today):
+        if adj and adj[0].get("_sym") == "S07":
+            raise ValueError("boom")
+        return real(adj, raw, today)
+    base = FakeAlpaca()
+
+    def fetch(symbols, start, end, tf, adj):
+        out = base(symbols, start, end, tf, adj)
+        if tf == "1Day" and "S07" in out:
+            out["S07"] = [{**r, "_sym": "S07"} for r in out["S07"]]
+        return out
+    monkeypatch.setattr(E, "daily_context", flaky)
+    eng = E.EventH60(tmp_path / "ml", fetcher=fetch, model_path=mp, delay_min=16, log=lambda s: None)
+    eng.step(_at(-20))
+    ctx = json.loads((eng.dir / f"context_{TODAY.isoformat()}.json").read_text())["symbols"]
+    assert len(ctx) == 30 and ctx["S07"]["prev_close_adj"] is None and ctx["S08"]["prev_close_adj"]
+    assert "context S07: ValueError: boom" in (eng.dir / "errors.log").read_text()
+
+
+def test_no_context_build_after_the_close_when_flat(tmp_path):
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(_model_doc()))
+    f = FakeAlpaca()
+    eng = E.EventH60(tmp_path / "ml", fetcher=f, model_path=mp, delay_min=16, log=lambda s: None)
+    assert eng.step(_at(400))["status"] == "SESSION_CLOSED" and f.calls == []
