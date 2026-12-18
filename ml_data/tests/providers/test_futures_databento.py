@@ -138,3 +138,17 @@ def test_probe_and_roll_option(store):
     F.main(["--root", str(store), "--roots", "ES", "--start-year", "2025", "--roll", "c"], stdout=io.StringIO(), client=c2)
     assert c2.calls[0][1]["symbols"] == ["ES.c.0"]
     F.ROLL = "v"
+
+
+def test_daily_tf_uses_ohlcv_1d_28_roots_and_its_own_folders(store):
+    c = FakeClient()
+    out = io.StringIO()
+    F.main(["--root", str(store), "--tf", "1d", "--start-year", "2025"], stdout=out, client=c)
+    costs = [kw for k, kw in c.calls if k == "cost"]
+    assert len(costs) == len(F.ROOTS_1D) == 28 and all(kw["schema"] == "ohlcv-1d" for kw in costs)
+    F.main(["--root", str(store), "--tf", "1d", "--roots", "ZB", "--start-year", "2025", "--download", "--max-cost", "5"],
+           stdout=io.StringIO(), client=c)
+    assert (store / "futures" / "bars" / "1d" / "ZB" / "2025.parquet").exists()
+    assert (store / "futures" / "manifests" / "1d" / "ZB_2025.json").exists()
+    F.main(["--root", str(store), "--roots", "ES", "--start-year", "2025"], stdout=io.StringIO(), client=c)
+    assert c.calls[-1][1]["schema"] == "ohlcv-1m"                       # default stays 1m
