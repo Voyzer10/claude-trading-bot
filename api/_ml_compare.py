@@ -1,6 +1,6 @@
-"""Side-by-side view of the three paper bots (display only): linear ML paper bot, Event h60 and Futures 8:30.
+"""Side-by-side view of the paper bots (display only): linear ML paper bot, Event h60, Futures 8:30 and India ORB.
 
-Each bot's closed trades are reduced to (US trading date, net bps, coin-flip baseline net bps, gross bps). Sizing
+Each bot's closed trades are reduced to (trading date (IST for India ORB), net bps, coin-flip baseline net bps, gross bps). Sizing
 differs between the bots, so sums of trade bps are not portfolio returns; the fair comparison is each bot against
 its own coin-flip baseline (same trades, random side) and the average net per trade.
 """
@@ -15,6 +15,7 @@ BOTS = (
     ("paper", "Linear paper bot", "ml_paper_trades.jsonl", None),
     ("event", "Event h60", "event_h60/trades.jsonl", "event_h60/heartbeat.json"),
     ("futures", "Futures 8:30", "futures_macro/trades.jsonl", "futures_macro/heartbeat.json"),
+    ("india", "India ORB", "india_orb/trades.jsonl", "india_orb/heartbeat.json"),
 )
 
 

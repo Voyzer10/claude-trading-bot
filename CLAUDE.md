@@ -22,6 +22,11 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
   (owner adds it; never read or print it), each request priced first, $0.50/request and $5/month caps. Ledger
   `trader/live/ml/futures_macro/`, tab "Futures 8:30", API `/api/py/ml/futures`. Paper only: Indian residents may not
   trade foreign futures (LRS).
+- `trader-ml-india` (`ml_shadow/india_orb.py`, since 18 Dec 2026): forward paper test of the frozen India index v1 `orb`
+  rule (Nifty 50 / Bank Nifty 5m index bars from Kite, k = 0.25, follow the 09:15-09:30 range breakout until 15:20;
+  dev FAIL t -0.84, gross +4.8 bp < ~7 bp cost, so a test, not a strategy). Evaluated after 15:30 IST; needs the day's
+  Zerodha login on the dashboard (catches up 5 days). Ledger `trader/live/ml/india_orb/`, tab "India ORB",
+  API `/api/py/ml/india`, also in the Compare tab. Do not retune it on forward data.
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4

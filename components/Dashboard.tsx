@@ -5,6 +5,7 @@ import MlShadowPanel, { type MlTabKey } from "@/components/MlShadowPanel";
 import MlPaperPanel from "@/components/MlPaperPanel";
 import MlEventPanel from "@/components/MlEventPanel";
 import MlFuturesPanel from "@/components/MlFuturesPanel";
+import MlIndiaPanel from "@/components/MlIndiaPanel";
 import MlComparePanel from "@/components/MlComparePanel";
 import Alerts from "@/components/Alerts";
 import Icon from "@/components/Icon";
@@ -16,15 +17,16 @@ const TABS: [MlTabKey, string][] = [
   ["paper", "Paper Trades"],
   ["event", "Event h60"],
   ["futures", "Futures 8:30"],
+  ["india", "India ORB"],
   ["compare", "Compare"],
   ["predictions", "Predictions"],
   ["performance", "Performance"],
   ["drift", "Drift & Data"],
   ["model", "Model & Alerts"],
 ];
-/** Labels for the phone tab bar (nine tabs share ~390 px). */
+/** Labels for the phone tab bar (ten tabs share ~390 px). */
 const SHORT: Record<MlTabKey, string> = {
-  overview: "Home", paper: "Paper", event: "Event", futures: "Fut", compare: "Comp", predictions: "Signals", performance: "Stats", drift: "Data", model: "Model",
+  overview: "Home", paper: "Paper", event: "Event", futures: "Fut", india: "India", compare: "Comp", predictions: "Signals", performance: "Stats", drift: "Data", model: "Model",
 };
 
 /** Phones: every table in the dashboard turns into stacked cards (CSS .rtable) and each cell is labelled with its
@@ -68,6 +70,7 @@ const LEGACY_HASH: Record<string, MlTabKey> = {
   positions: "paper",
   event: "event",
   futures: "futures",
+  india: "india",
   compare: "compare",
   performance: "performance",
   scorecard: "performance",
@@ -111,6 +114,7 @@ function TabIcon({ k }: { k: MlTabKey }) {
     paper: "M3 7h18v12H3zM3 11h18M8 15h3M16 3l-2 4M8 3l2 4",
     event: "M13 2 4 14h7l-1 8 9-12h-7l1-8z",
     futures: "M12 7v5l3 3M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z",
+    india: "M4 4v16M4 5h12l-2 4 2 4H4",
     compare: "M4 20V10M10 20V4M16 20v-8M22 20H2M4 10l6-6 6 8 6-4",
     predictions: "M4 6h16M4 12h16M4 18h10",
     performance: "M3 17l5-5 4 4 8-8M15 8h5v5",
@@ -211,6 +215,7 @@ export default function Dashboard() {
         {nav.tab === "paper" && <MlPaperPanel refreshKey={refreshKey} />}
         {nav.tab === "event" && <MlEventPanel refreshKey={refreshKey} />}
         {nav.tab === "futures" && <MlFuturesPanel refreshKey={refreshKey} />}
+        {nav.tab === "india" && <MlIndiaPanel refreshKey={refreshKey} />}
         {nav.tab === "compare" && <MlComparePanel refreshKey={refreshKey} />}
       </main>
     </div>

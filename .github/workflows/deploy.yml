@@ -1,6 +1,7 @@
 # Deploys main to the VPS after CI passes: ssh in, git pull, deploy/update.sh (rebuild + restart services).
 # ML-only since 15 Dec 2026: the health check requires trader-ml-shadow, trader-ml-event (event-days h60 forward
-# paper test, 16 Dec 2026), trader-ml-futures (futures 08:30 paper test, 17 Dec 2026), trader-api and trader-web;
+# paper test, 16 Dec 2026), trader-ml-futures (futures 08:30 paper test, 17 Dec 2026),
+# trader-ml-india (India ORB paper test, 18 Dec 2026), trader-api and trader-web;
 # trader-runner and
 # trader-pov are disabled by update.sh and only reported.
 #
@@ -71,4 +72,4 @@ jobs:
         if: steps.cfg.outputs.skip != 'true'
         run: |
           ssh -i ~/.ssh/deploy_key -o BatchMode=yes "${USER_NAME:-root}@$HOST" \
-            "for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-api trader-web; do printf '%-18s %s\n' \$s \$(systemctl is-active \$s); systemctl is-active --quiet \$s || exit 1; done; for s in trader-runner trader-pov; do printf '%-18s %s (disabled: ML-only)\n' \$s \$(systemctl is-active \$s); done"
+            "for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-api trader-web; do printf '%-18s %s\n' \$s \$(systemctl is-active \$s); systemctl is-active --quiet \$s || exit 1; done; for s in trader-runner trader-pov; do printf '%-18s %s (disabled: ML-only)\n' \$s \$(systemctl is-active \$s); done"
