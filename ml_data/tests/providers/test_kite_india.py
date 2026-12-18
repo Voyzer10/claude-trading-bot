@@ -52,9 +52,10 @@ class FakeOpener:
         d = a
         while d <= b:
             if d.weekday() < 5:
-                if u.path.endswith("/minute"):
+                if u.path.endswith("minute"):
+                    step = 5 if u.path.endswith("/5minute") else 1
                     for m in (0, 1, 2):
-                        candles.append([f"{d}T09:{15 + m:02d}:00+0530", 100, 101, 99, 100.5, 0])
+                        candles.append([f"{d}T09:{15 + m * step:02d}:00+0530", 100, 101, 99, 100.5, 0])
                 else:
                     candles.append([f"{d}T00:00:00+0530", 100, 101, 99, 100.5, 10, 5])
             d += timedelta(days=1)
@@ -111,12 +112,13 @@ def test_download_writes_parquet_manifest_and_resumes(tmp_path):
     k = kite(op)
     out = io.StringIO()
     K.main(["--root", str(tmp_path), "--download", "--years", "2016"], kite=k, stdout=out)
-    p = tmp_path / "india" / "bars" / "1m" / "NIFTY" / "2016.parquet"
+    p = tmp_path / "india" / "bars" / "5m" / "NIFTY" / "2016.parquet"
     df = pd.read_parquet(p)
     assert len(df) == 3 * 261 and str(df["ts"].dt.tz) == "Asia/Kolkata"
     assert df["ts"].is_monotonic_increasing and df["ts"].dt.year.eq(2016).all()
-    minute_reqs = [r for r in op.reqs if r[1].endswith("/minute")]
-    assert len(minute_reqs) == 2 * 7          # 366 days / 60 -> 7 chunks, two symbols
+    five = [r for r in op.reqs if r[1].endswith("/5minute")]
+    assert len(five) == 2 * 4                 # 5m by default: 366 days / 100 -> 4 chunks, two symbols
+    assert not [r for r in op.reqs if r[1].endswith("/minute")]
     fut = pd.read_parquet(tmp_path / "india" / "bars" / "1d_fut" / "NIFTY.parquet")
     assert "oi" in fut.columns and fut["ts"].dt.year.min() == 2015 and fut["ts"].dt.year.max() == 2025
     day_reqs = [r for r in op.reqs if r[1].endswith("/day")]
@@ -144,3 +146,12 @@ def test_no_secret_printed(monkeypatch, tmp_path):
     k = K.connect(out, prompt=lambda msg: next(answers))
     assert k.access_token == "AT"
     assert "MYSECRET" not in out.getvalue() and "RT12345678" not in out.getvalue()
+
+
+def test_one_minute_still_available(tmp_path):
+    op = FakeOpener()
+    K.main(["--root", str(tmp_path), "--download", "--years", "2016", "--no-futures", "--symbols", "NIFTY",
+            "--tf", "1m"], kite=kite(op), stdout=io.StringIO())
+    assert len([r for r in op.reqs if r[1].endswith("/minute")]) == 7     # 60-day chunks
+    assert (tmp_path / "india" / "bars" / "1m" / "NIFTY" / "2016.parquet").exists()
+    assert K.verify(tmp_path) == {"files_ok": 1, "hash_mismatch": 0}

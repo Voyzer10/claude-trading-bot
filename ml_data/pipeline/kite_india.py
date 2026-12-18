@@ -9,17 +9,17 @@ Paper research only; nothing here can place an order: the client below can call 
 ``POST /session/token`` (login) and ``GET /instruments/historical/...`` / ``GET /instruments/NFO`` (data).
 
 What Kite gives (Zerodha forum / support, checked 18 Dec 2026):
-* index **spot** 1-minute candles from 2015 (no volume for an index): ``NIFTY 50`` (token 256265) and
+* index **spot** intraday candles (1/5-minute) from 2015 (no volume for an index): ``NIFTY 50`` (token 256265) and
   ``NIFTY BANK`` (260105). This is the intraday research data; futures are proxied by spot.
 * **continuous futures** day candles (expired contracts stitched), with open interest. Intraday data of expired
   futures and any expired option data are NOT available.
-* request limits: 60 days per minute request, 2000 days per day request, 3 requests a second.
+* request limits: 60 days per 1-minute request, 100 per 5-minute, 2000 per day request, 3 requests a second.
 
 Rules:
 * 2015-01-01 .. 2025-12-31 only. **2026+ is never requested** (the holdout).
 * API key / secret / access token come from hidden prompts (or ``KITE_API_KEY`` / ``KITE_API_SECRET`` /
   ``KITE_ACCESS_TOKEN`` in the environment); they are never printed, logged or written to disk.
-* Layout under ``<root>/india/``: ``bars/1m/<SYM>/<year>.parquet`` (ts IST, open, high, low, close, volume),
+* Layout under ``<root>/india/``: ``bars/<tf>/<SYM>/<year>.parquet`` (tf 5m by default, owner 18 Dec 2026; 1m optional) (ts IST, open, high, low, close, volume),
   ``bars/1d_fut/<SYM>.parquet`` (ts, OHLC, volume, oi) and ``manifests/...json`` (rows, sha256, request).
   Market data never goes into git and is never redistributed.
 """
@@ -47,11 +47,12 @@ SPOT = {"NIFTY": 256265, "BANKNIFTY": 260105}        # NSE: "NIFTY 50", "NIFTY B
 FUT_NAME = {"NIFTY": "NIFTY", "BANKNIFTY": "BANKNIFTY"}  # NFO instrument "name"
 START_YEAR, END_YEAR = 2015, 2025
 HOLDOUT_START = date(2026, 1, 1)
-MINUTE_CHUNK_DAYS = 60
+TF = {"5m": ("5minute", 100), "1m": ("minute", 60)}   # --tf -> (Kite interval, max days a request)
+DEFAULT_TF = "5m"
 DAY_CHUNK_DAYS = 2000
 PAUSE_S = 0.4                                      # < 3 requests a second
 
-ALLOWED = [("GET", r"/instruments/historical/\d+/(minute|day)"), ("GET", r"/instruments/NFO"),
+ALLOWED = [("GET", r"/instruments/historical/\d+/(minute|5minute|day)"), ("GET", r"/instruments/NFO"),
            ("POST", r"/session/token")]
 
 
@@ -175,11 +176,12 @@ def _write(df, path: Path, manifest: Path, request: Dict[str, Any]) -> Dict[str,
     return m
 
 
-def minute_year(kite: Kite, sym: str, year: int):
+def intraday_year(kite: Kite, sym: str, year: int, tf: str = DEFAULT_TF):
     import pandas as pd
+    interval, days = TF[tf]
     parts = []
-    for a, b in chunks(date(year, 1, 1), date(year, 12, 31), MINUTE_CHUNK_DAYS):
-        c = kite.candles(SPOT[sym], "minute", datetime(a.year, a.month, a.day, 9, 0),
+    for a, b in chunks(date(year, 1, 1), date(year, 12, 31), days):
+        c = kite.candles(SPOT[sym], interval, datetime(a.year, a.month, a.day, 9, 0),
                          datetime(b.year, b.month, b.day, 15, 30))
         if c:
             parts.append(to_frame(c))
@@ -207,14 +209,14 @@ def futures_daily(kite: Kite, sym: str, token: int):
     return pd.concat(parts).drop_duplicates("ts").sort_values("ts").reset_index(drop=True)
 
 
-def probe(kite: Kite, syms: Sequence[str], years: Sequence[int], out: TextIO) -> Dict[str, Any]:
-    """One week of minute candles at the start of each year: which years have data, and how many bars a day."""
+def probe(kite: Kite, syms: Sequence[str], years: Sequence[int], out: TextIO, tf: str = DEFAULT_TF) -> Dict[str, Any]:
+    """One week of intraday candles at the start of each year: which years have data, and how many bars a day."""
     res: Dict[str, Any] = {}
     for s in syms:
         for y in years:
             a = date(y, 1, 5)
             try:
-                c = kite.candles(SPOT[s], "minute", datetime(y, 1, 5, 9, 0), datetime(y, 1, 11, 15, 30))
+                c = kite.candles(SPOT[s], TF[tf][0], datetime(y, 1, 5, 9, 0), datetime(y, 1, 11, 15, 30))
                 days = len({x[0][:10] for x in c})
                 res[f"{s}_{y}"] = {"bars": len(c), "days": days, "first": c[0][0] if c else None}
             except KiteError as e:
@@ -224,19 +226,19 @@ def probe(kite: Kite, syms: Sequence[str], years: Sequence[int], out: TextIO) ->
 
 
 def download(kite: Kite, root: Path, syms: Sequence[str], years: Sequence[int], out: TextIO,
-             futures: bool = True, force: bool = False) -> Dict[str, Any]:
+             futures: bool = True, force: bool = False, tf: str = DEFAULT_TF) -> Dict[str, Any]:
     base = root / "india"
     done: Dict[str, Any] = {}
     for s in syms:
         for y in years:
-            path = base / "bars" / "1m" / s / f"{y}.parquet"
-            man = base / "manifests" / "1m" / f"{s}_{y}.json"
+            path = base / "bars" / tf / s / f"{y}.parquet"
+            man = base / "manifests" / tf / f"{s}_{y}.json"
             if path.exists() and man.exists() and not force:
                 print(f"  {s} {y}: already there, skipped", file=out)
                 continue
             t0 = time.time()
-            df = minute_year(kite, s, y)
-            m = _write(df, path, man, {"symbol": s, "token": SPOT[s], "interval": "minute", "year": y})
+            df = intraday_year(kite, s, y, tf)
+            m = _write(df, path, man, {"symbol": s, "token": SPOT[s], "interval": TF[tf][0], "year": y})
             done[f"{s}_{y}"] = m["rows"]
             print(f"  {s} {y}: {m['rows']} bars ({time.time() - t0:.0f}s)", file=out)
     if futures:
@@ -258,9 +260,9 @@ def verify(root: Path) -> Dict[str, int]:
         m = json.loads(man.read_text())
         sub = man.parent.name
         name = man.stem
-        if sub == "1m":
+        if sub in TF:
             sym, year = name.rsplit("_", 1)
-            p = root / "india" / "bars" / "1m" / sym / f"{year}.parquet"
+            p = root / "india" / "bars" / sub / sym / f"{year}.parquet"
         else:
             p = root / "india" / "bars" / sub / f"{name}.parquet"
         if p.exists() and sha256_file(p) == m["sha256"]:
@@ -302,6 +304,7 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
     g.add_argument("--verify", action="store_true")
     ap.add_argument("--no-futures", action="store_true")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--tf", choices=sorted(TF), default=DEFAULT_TF, help="intraday bar size (default 5m)")
     a = ap.parse_args(argv)
     syms = [s.strip().upper() for s in a.symbols.split(",") if s.strip()]
     for s in syms:
@@ -318,11 +321,11 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
         return 0
     kite = kite or connect(out)
     if a.probe:
-        probe(kite, syms, years, out)
+        probe(kite, syms, years, out, a.tf)
         print(f"[kite] probe done, {kite.requests} requests", file=out)
         return 0
     t0 = time.time()
-    download(kite, a.root, syms, years, out, futures=not a.no_futures, force=a.force)
+    download(kite, a.root, syms, years, out, futures=not a.no_futures, force=a.force, tf=a.tf)
     print(f"[kite] download done, {kite.requests} requests, {time.time() - t0:.0f}s. "
           f"Now run --verify.", file=out)
     return 0
