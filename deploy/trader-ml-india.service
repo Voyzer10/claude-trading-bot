@@ -1,0 +1,18 @@
+[Unit]
+Description=Trader India ORB forward paper test (india_index_v1 orb, frozen -> trader/live/ml/india_orb/; Kite data only, no broker, no orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/opt/trader
+# KITE_API_KEY / KITE_API_SECRET come from here; the day's Kite session comes from the dashboard's Zerodha login
+# (trader/live/kite_session.json). kite.py can only call read-only endpoints.
+EnvironmentFile=/etc/trader/trader.env
+ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow.india_orb --loop
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

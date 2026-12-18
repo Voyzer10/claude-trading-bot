@@ -38,4 +38,4 @@ def test_compare_totals_edge_days_and_cumulative(tmp_path):
 
 def test_compare_with_no_ledgers(tmp_path):
     r = C.compare(tmp_path / "none")
-    assert [x["trades"] for x in r["bots"]] == [0, 0, 0] and r["days"] == []
+    assert [x["trades"] for x in r["bots"]] == [0, 0, 0, 0] and r["days"] == []

@@ -333,9 +333,28 @@ def ml_futures(limit: int = 100) -> Dict[str, Any]:
             "errors": errors, "heartbeat": hb, "simulated": True, "broker_orders": False}
 
 
+@router.get("/india")
+def ml_india(limit: int = 100) -> Dict[str, Any]:
+    """Nifty / Bank Nifty ORB forward paper test (india_index_v1 orb, frozen, k = 0.25): summary, trades, days."""
+    lim = max(1, min(int(limit), 500))
+    d = _ml_dir() / "india_orb"
+    summary = _read_json(d / "summary.json", {}) or {}
+    errors: List[str] = []
+    try:
+        errors = [x for x in (d / "errors.log").read_text(encoding="utf-8").splitlines() if x.strip()][-10:]
+    except OSError:
+        pass
+    hb = _read_json(d / "heartbeat.json", {}) or {}
+    hb_ts = _parse_iso(hb.get("utc"))
+    hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
+    return {"available": bool(summary), "summary": summary, "trades": _read_jsonl(d / "trades.jsonl", limit=lim),
+            "decisions": _read_jsonl(d / "decisions.jsonl", limit=lim), "errors": errors, "heartbeat": hb,
+            "simulated": True, "broker_orders": False}
+
+
 @router.get("/compare")
 def ml_compare(days: int = 30) -> Dict[str, Any]:
-    """Linear paper bot vs Event h60 vs Futures 8:30: totals, edge vs each bot's coin flip, per-day table, cumulative."""
+    """Linear paper bot vs Event h60 vs Futures 8:30 vs India ORB: totals, edge vs each bot's coin flip, per-day table, cumulative."""
     return _compare.compare(_ml_dir(), days=max(1, min(int(days), 365)))
 
 

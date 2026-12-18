@@ -5,7 +5,7 @@ import { ColorType, LineSeries, createChart, type Time } from "lightweight-chart
 import { errText, getJSON } from "@/lib/api";
 
 type Bot = {
-  key: "paper" | "event" | "futures";
+  key: "paper" | "event" | "futures" | "india";
   name: string;
   trades: number;
   net_bps_sum: number;
@@ -23,8 +23,8 @@ type Cell = { net_bps: number; baseline_bps: number; trades: number };
 type DayRow = { date: string } & Partial<Record<Bot["key"], Cell>>;
 type Payload = { bots: Bot[]; days: DayRow[]; cumulative: Record<string, [string, number][]>; note: string };
 
-const COLORS: Record<Bot["key"], string> = { paper: "--accent", event: "--good", futures: "--info" };
-const FALLBACK: Record<Bot["key"], string> = { paper: "#f0b541", event: "#6fcf97", futures: "#7aa7ff" };
+const COLORS: Record<Bot["key"], string> = { paper: "--accent", event: "--good", futures: "--info", india: "--bad" };
+const FALLBACK: Record<Bot["key"], string> = { paper: "#f0b541", event: "#6fcf97", futures: "#7aa7ff", india: "#e57373" };
 
 function bps(v: number | null | undefined, d = 1): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -90,10 +90,10 @@ export default function MlComparePanel({ refreshKey }: { refreshKey: number }) {
       <section className="panel" aria-labelledby="cmp-h">
         <div className="panel-head">
           <div>
-            <h2 id="cmp-h">Compare the three paper bots</h2>
+            <h2 id="cmp-h">Compare the paper bots</h2>
             <p>
-              Linear paper bot (20 stocks, 5m signals), Event h60 (gap / volume days, 60-minute holds) and Futures 8:30
-              (ES / NQ / ZN after US data releases). Each bot sizes trades differently, so the fair comparison is each
+              Linear paper bot (20 stocks, 5m signals), Event h60 (gap / volume days, 60-minute holds), Futures 8:30
+              (ES / NQ / ZN after US data releases) and India ORB (Nifty / Bank Nifty opening-range breakout, IST dates). Each bot sizes trades differently, so the fair comparison is each
               bot <b>against its own coin-flip baseline</b> (same trades, random side) and its <b>net per trade</b>. A
               few days prove nothing: judge after weeks, not days.
             </p>
