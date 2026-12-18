@@ -200,6 +200,7 @@ NETWORK_ENTRY_POINTS = {
     "crypto/config.py": "LEGACY_NOT_COVERED",
     "futures/client.py": "LEGACY_NOT_COVERED",
     "india/config.py": "LEGACY_NOT_COVERED",
+    "pipeline/kite_india.py": "LEGACY_NOT_COVERED",             # owner-run Kite history CLI; own 0.4 s pacing
     "prospective_shadow/client.py": "LEGACY_NOT_COVERED",       # Alpaca websocket stream, not the REST budget
     "experiments/mlflow_tracking.py": "MLFLOW_TRACKING_URI",
     "phase2/final_audit.py": "MLFLOW_TRACKING_URI",
