@@ -33,9 +33,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO
 
 DATASET = "GLBX.MDP3"
-SCHEMA = "ohlcv-1m"
+SCHEMA = "ohlcv-1m"           # --tf 1d switches to ohlcv-1d (daily bars, for monthly / weekly strategies)
+TF = "1m"
 STYPE_IN = "continuous"
 ROOTS = ("ES", "NQ", "RTY", "YM", "ZN", "CL", "GC", "6E")
+# Daily universe (CME Group exchanges only) for the Quantpedia futures strategies (owner, 18 Dec 2026)
+ROOTS_1D = ("ES", "NQ", "RTY", "YM", "ZT", "ZF", "ZN", "ZB", "6E", "6J", "6B", "6A", "6C", "6S",
+            "CL", "NG", "RB", "HO", "GC", "SI", "HG", "ZC", "ZS", "ZW", "ZL", "ZM", "LE", "HE")
 START_YEAR, END_YEAR = 2016, 2025
 HOLDOUT_START = date(2026, 1, 1)
 VERSION = "futures-databento-1.0.0"
@@ -138,9 +142,9 @@ def download(client, root_dir: Path, roots: Sequence[str], years: Sequence[int],
         for y in years:
             if y not in costs.get(r, {}):
                 continue
-            raw = base / "raw" / "1m" / r / f"{y}.dbn.zst"
-            pq = base / "bars" / "1m" / r / f"{y}.parquet"
-            man = base / "manifests" / "1m" / f"{r}_{y}.json"
+            raw = base / "raw" / TF / r / f"{y}.dbn.zst"
+            pq = base / "bars" / TF / r / f"{y}.parquet"
+            man = base / "manifests" / TF / f"{r}_{y}.json"
             if man.exists() and pq.exists() and raw.exists():
                 m = json.loads(man.read_text(encoding="utf-8"))
                 if m.get("parquet_sha256") == sha256_file(pq):
@@ -174,7 +178,7 @@ def download(client, root_dir: Path, roots: Sequence[str], years: Sequence[int],
 
 def verify(root_dir: Path) -> Dict[str, Any]:
     bad, ok = [], 0
-    for man in sorted((root_dir / "futures" / "manifests" / "1m").glob("*.json")):
+    for man in sorted((root_dir / "futures" / "manifests" / TF).glob("*.json")):
         m = json.loads(man.read_text(encoding="utf-8"))
         for k in ("raw", "parquet"):
             p = root_dir / m[f"{k}_path"]
@@ -189,7 +193,8 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
     log = lambda s: (out.write(s + "\n"), out.flush())  # noqa: E731
     ap = argparse.ArgumentParser(prog="python -m ml_data.pipeline.futures_databento", description=__doc__.split("\n")[0])
     ap.add_argument("--root", required=True)
-    ap.add_argument("--roots", default=",".join(ROOTS))
+    ap.add_argument("--tf", choices=("1m", "1d"), default="1m", help="1m (default) or 1d daily bars")
+    ap.add_argument("--roots", default=None, help="comma list; default = the 8 intraday roots (1m) or 28 daily roots (1d)")
     ap.add_argument("--start-year", type=int, default=START_YEAR)
     ap.add_argument("--end-year", type=int, default=END_YEAR)
     ap.add_argument("--download", action="store_true", help="download after the cost check")
@@ -198,6 +203,9 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
     ap.add_argument("--roll", choices=("v", "c", "n"), default="v", help="continuous roll rule (default v = volume)")
     ap.add_argument("--probe", action="store_true", help="free check of which roll rules resolve per root and year")
     a = ap.parse_args(argv)
+    global SCHEMA, TF
+    TF = a.tf
+    SCHEMA = "ohlcv-1d" if TF == "1d" else "ohlcv-1m"
     from .pilot_o2_cli import validate_destination_root
     root_dir = validate_destination_root(Path(a.root))
     if a.verify:
@@ -205,7 +213,7 @@ def main(argv: Optional[Sequence[str]] = None, *, stdout: Optional[TextIO] = Non
         return 0
     if a.end_year >= HOLDOUT_START.year:
         raise SystemExit("--end-year must be <= 2025: 2026+ is the holdout")
-    roots = [r.strip().upper() for r in a.roots.split(",") if r.strip()]
+    roots = [r.strip().upper() for r in (a.roots or ",".join(ROOTS_1D if TF == "1d" else ROOTS)).split(",") if r.strip()]
     years = list(range(a.start_year, a.end_year + 1))
     global ROLL
     ROLL = a.roll
