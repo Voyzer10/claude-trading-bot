@@ -58,16 +58,32 @@ def urls_for(d: date) -> List[str]:
     return [udiff_url(d), old_url(d)] if d >= UDIFF_FROM else [old_url(d), udiff_url(d)]
 
 
-def http_get(url: str, timeout: float = 30.0) -> Optional[bytes]:
-    """Bytes, or None for a 404 (no file that day). Other errors raise."""
+RETRIES = 3
+
+
+def http_get(url: str, timeout: float = 30.0, sleep: Callable[[float], None] = time.sleep,
+             opener: Optional[Callable] = None) -> Optional[bytes]:
+    """Bytes, or None for a 404 (no file that day). A dropped connection or a server error is retried
+    RETRIES times (5, 10, 15 s apart); anything else raises."""
+    import http.client
+    import socket
     req = urllib.request.Request(url, headers=HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read()
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return None
-        raise
+    op = opener or urllib.request.urlopen
+    for attempt in range(RETRIES + 1):
+        try:
+            with op(req, timeout=timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            if e.code < 500 or attempt == RETRIES:
+                raise
+        except (http.client.IncompleteRead, ConnectionError, socket.timeout, TimeoutError,
+                urllib.error.URLError):
+            if attempt == RETRIES:
+                raise
+        sleep(5.0 * (attempt + 1))
+    return None
 
 
 def _num(v) -> Optional[float]:
