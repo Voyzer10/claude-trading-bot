@@ -42,7 +42,8 @@ type Summary = {
 };
 
 type Heartbeat = { utc?: string; status?: string; detail?: string; age_sec?: number | null };
-type Recorder = { heartbeat?: Heartbeat; summary?: { days_recorded?: number; snapshots_today?: number; disk_mb?: number; last_day?: string | null } };
+type TickRec = { heartbeat?: Heartbeat; summary?: { days_recorded?: number; ticks_today?: number; disk_mb?: number } };
+type Recorder = { heartbeat?: Heartbeat; summary?: { days_recorded?: number; snapshots_today?: number; disk_mb?: number; last_day?: string | null }; ticks?: TickRec };
 type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Day[]; errors: string[]; heartbeat?: Heartbeat; recorder?: Recorder };
 
 function RecorderLine({ r }: { r?: Recorder }) {
@@ -54,6 +55,19 @@ function RecorderLine({ r }: { r?: Recorder }) {
     <p className={bad ? "neg" : "muted"}>
       F&amp;O data recorder: {hb.status ?? "—"} · {s.snapshots_today ?? 0} option-chain snapshots today ·{" "}
       {s.days_recorded ?? 0} days recorded ({s.disk_mb ?? 0} MB){hb.detail ? ` · ${hb.detail}` : ""}
+    </p>
+  );
+}
+
+function TickLine({ r }: { r?: TickRec }) {
+  const hb = r?.heartbeat;
+  if (!hb || !hb.utc) return <p className="muted">Futures tick recorder: no heartbeat yet (trader-india-ticks).</p>;
+  const s = r?.summary ?? {};
+  const bad = (hb.age_sec ?? 9999) > 120 || ["NO_SESSION", "ERROR"].includes(hb.status ?? "");
+  return (
+    <p className={bad ? "neg" : "muted"}>
+      Futures tick recorder (order flow): {hb.status ?? "—"} · {(s.ticks_today ?? 0).toLocaleString()} ticks today ·{" "}
+      {s.days_recorded ?? 0} days ({s.disk_mb ?? 0} MB){hb.detail ? ` · ${hb.detail}` : ""}
     </p>
   );
 }
@@ -118,6 +132,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
         {intro}
         <HeartbeatLine hb={data.heartbeat} />
         <RecorderLine r={data.recorder} />
+        <TickLine r={data.recorder?.ticks} />
       </section>
       </div>
     );
@@ -139,6 +154,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
         </div>
         <HeartbeatLine hb={data.heartbeat} />
         <RecorderLine r={data.recorder} />
+        <TickLine r={data.recorder?.ticks} />
         {s.blocked && <div className="notice bad" role="status">No new trades: {s.blocked}</div>}
         <div className="ml-kpi-grid">
           <div className={`stat stripe ${s.net_bps_sum > 0 ? "s-good" : s.trades ? "s-bad" : ""}`}>

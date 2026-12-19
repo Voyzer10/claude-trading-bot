@@ -352,6 +352,11 @@ def ml_india(limit: int = 100) -> Dict[str, Any]:
     rts = _parse_iso(rec_hb.get("utc"))
     rec_hb["age_sec"] = int((datetime.now(timezone.utc) - rts).total_seconds()) if rts else None
     recorder = {"heartbeat": rec_hb, "summary": _read_json(rd / "summary.json", {}) or {}}
+    td = _ml_dir() / "india_ticks"
+    tick_hb = _read_json(td / "heartbeat.json", {}) or {}
+    tts = _parse_iso(tick_hb.get("utc"))
+    tick_hb["age_sec"] = int((datetime.now(timezone.utc) - tts).total_seconds()) if tts else None
+    recorder["ticks"] = {"heartbeat": tick_hb, "summary": _read_json(td / "summary.json", {}) or {}}
     return {"available": bool(summary), "summary": summary, "trades": _read_jsonl(d / "trades.jsonl", limit=lim),
             "decisions": _read_jsonl(d / "decisions.jsonl", limit=lim), "errors": errors, "heartbeat": hb,
             "recorder": recorder, "simulated": True, "broker_orders": False}
