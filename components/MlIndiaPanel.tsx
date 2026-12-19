@@ -41,7 +41,21 @@ type Summary = {
 };
 
 type Heartbeat = { utc?: string; status?: string; detail?: string; age_sec?: number | null };
-type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Day[]; errors: string[]; heartbeat?: Heartbeat };
+type Recorder = { heartbeat?: Heartbeat; summary?: { days_recorded?: number; snapshots_today?: number; disk_mb?: number; last_day?: string | null } };
+type Payload = { available: boolean; summary: Summary; trades: Trade[]; decisions: Day[]; errors: string[]; heartbeat?: Heartbeat; recorder?: Recorder };
+
+function RecorderLine({ r }: { r?: Recorder }) {
+  const hb = r?.heartbeat;
+  if (!hb || !hb.utc) return <p className="muted">F&amp;O data recorder: no heartbeat yet (trader-india-recorder).</p>;
+  const s = r?.summary ?? {};
+  const bad = (hb.age_sec ?? 9999) > 180 || ["NO_SESSION", "NO_KITE", "ERROR"].includes(hb.status ?? "");
+  return (
+    <p className={bad ? "neg" : "muted"}>
+      F&amp;O data recorder: {hb.status ?? "—"} · {s.snapshots_today ?? 0} option-chain snapshots today ·{" "}
+      {s.days_recorded ?? 0} days recorded ({s.disk_mb ?? 0} MB){hb.detail ? ` · ${hb.detail}` : ""}
+    </p>
+  );
+}
 
 function bps(v: number | null | undefined, d = 2): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return "—";
@@ -100,6 +114,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
         <h2>India ORB (forward paper test)</h2>
         {intro}
         <HeartbeatLine hb={data.heartbeat} />
+        <RecorderLine r={data.recorder} />
       </section>
     );
   }
@@ -118,6 +133,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
           <span className="chip plain c-accent">SIMULATED · NO BROKER ORDERS</span>
         </div>
         <HeartbeatLine hb={data.heartbeat} />
+        <RecorderLine r={data.recorder} />
         {s.blocked && <div className="notice bad" role="status">No new trades: {s.blocked}</div>}
         <div className="ml-kpi-grid">
           <div className={`stat stripe ${s.net_bps_sum > 0 ? "s-good" : s.trades ? "s-bad" : ""}`}>
