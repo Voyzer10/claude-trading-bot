@@ -98,12 +98,12 @@ chown root:trader "$ENVF"
 chmod 640 "$ENVF"
 
 say "Services"
-cp "$APP"/deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow,ml-event,ml-futures,ml-india}.service /etc/systemd/system/
+cp "$APP"/deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow,ml-event,ml-futures,ml-india,india-recorder}.service /etc/systemd/system/
 systemctl daemon-reload
 # ML-only bot: the scanner/agent runner and the POV worker are installed but left off (see deploy/update.sh)
 systemctl disable --now trader-runner trader-pov >/dev/null 2>&1 || true
-systemctl enable --now trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india >/dev/null 2>&1
-systemctl restart trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india
+systemctl enable --now trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder >/dev/null 2>&1
+systemctl restart trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder
 
 say "Firewall"
 # keep SSH open on whatever port sshd really listens on, before the firewall is switched on
@@ -142,7 +142,7 @@ sudo -u trader "$APP/.venv/bin/python" "$APP/deploy/check_data.py" || true
 
 sleep 3
 say "Status"
-for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
+for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
 IP="$(curl -fsS https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 echo
 case "$MODE" in

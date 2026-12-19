@@ -1,0 +1,18 @@
+[Unit]
+Description=Trader India F&O data recorder (Nifty / Bank Nifty option chain snapshots + futures 1m -> trader/live/ml/india_rec/; Kite data only, no orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=trader
+WorkingDirectory=/opt/trader
+# KITE_API_KEY / KITE_API_SECRET come from here; the day's Kite session comes from the dashboard's Zerodha login.
+# kite.py can only call read-only endpoints.
+EnvironmentFile=/etc/trader/trader.env
+ExecStart=/opt/trader/.venv/bin/python -u -m ml_shadow.india_recorder --loop
+Restart=always
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

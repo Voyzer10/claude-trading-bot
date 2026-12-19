@@ -347,9 +347,14 @@ def ml_india(limit: int = 100) -> Dict[str, Any]:
     hb = _read_json(d / "heartbeat.json", {}) or {}
     hb_ts = _parse_iso(hb.get("utc"))
     hb["age_sec"] = int((datetime.now(timezone.utc) - hb_ts).total_seconds()) if hb_ts else None
+    rd = _ml_dir() / "india_rec"
+    rec_hb = _read_json(rd / "heartbeat.json", {}) or {}
+    rts = _parse_iso(rec_hb.get("utc"))
+    rec_hb["age_sec"] = int((datetime.now(timezone.utc) - rts).total_seconds()) if rts else None
+    recorder = {"heartbeat": rec_hb, "summary": _read_json(rd / "summary.json", {}) or {}}
     return {"available": bool(summary), "summary": summary, "trades": _read_jsonl(d / "trades.jsonl", limit=lim),
             "decisions": _read_jsonl(d / "decisions.jsonl", limit=lim), "errors": errors, "heartbeat": hb,
-            "simulated": True, "broker_orders": False}
+            "recorder": recorder, "simulated": True, "broker_orders": False}
 
 
 @router.get("/compare")

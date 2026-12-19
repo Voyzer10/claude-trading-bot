@@ -27,6 +27,11 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
   dev FAIL t -0.84, gross +4.8 bp < ~7 bp cost, so a test, not a strategy). Evaluated after 15:30 IST; needs the day's
   Zerodha login on the dashboard (catches up 5 days). Ledger `trader/live/ml/india_orb/`, tab "India ORB",
   API `/api/py/ml/india`, also in the Compare tab. Do not retune it on forward data.
+- `trader-india-recorder` (`ml_shadow/india_recorder.py`, since 19 Dec 2026): data only. During the NSE session, every
+  5 minutes, a Kite /quote snapshot of the Nifty / Bank Nifty option chain (2 nearest expiries, strikes +-6% of spot),
+  futures and indices (LTP, volume, OI, buy/sell qty, 5-level depth); after 15:40 IST, futures 1m candles with OI.
+  Files `trader/live/ml/india_rec/<date>/` (never in git). Needs the day's Zerodha login; chain snapshots of a day
+  without a login are lost (futures 1m are caught up 5 days).
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4
