@@ -39,6 +39,10 @@ MIN_N, T_SINGLE, T_PAIR = 200, 2.0, 3.0
 BUCKETS = ((0.50, 0.55), (0.55, 0.60), (0.60, 0.65), (0.65, 0.70), (0.70, 1.01))
 THETAS = (0.55, 0.60, 0.65, 0.70)
 T_LEVEL, MIN_TRADES, YEARS_NEEDED = 3.0, 100, 5
+TREE = dict(max_depth=3, min_samples_leaf=1000, random_state=0)
+K_CLUSTERS, SHAPE_BARS = 30, 6
+DISC_TRAIN, DISC_TEST = (2016, 2019), (2020, 2023)
+T_DISC = 3.0
 HGB = dict(max_iter=300, learning_rate=0.05, max_leaf_nodes=31, min_samples_leaf=200, l2_regularization=1.0,
            random_state=0)
 
@@ -264,7 +268,16 @@ def features(sym: str, g: V1.Grid) -> Dict[str, Any]:
             prev_close = b.c[i]
     F["day_gap"] = gap
     lab = labels(b, A, sym)
-    return {"bars": b, "F": F, "year": days.astype("datetime64[Y]").astype(int) + 1970, "day": days, **lab}
+    shape = np.full((n, 3 * SHAPE_BARS), np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for k in range(SHAPE_BARS):
+            idx = np.arange(n) - k
+            okk = idx >= 1
+            ii = idx[okk]
+            shape[okk, 3 * k] = (b.c[ii] - b.o[ii]) / A[okk]
+            shape[okk, 3 * k + 1] = (b.h[ii] - b.l[ii]) / A[okk]
+            shape[okk, 3 * k + 2] = (b.c[ii] - b.c[ii - 1]) / A[okk]
+    return {"bars": b, "F": F, "shape": shape, "year": days.astype("datetime64[Y]").astype(int) + 1970, "day": days, **lab}
 
 
 def labels(b: S.Bars, A: np.ndarray, sym: str) -> Dict[str, np.ndarray]:
@@ -454,13 +467,106 @@ def conf_tables(o) -> Dict[str, Any]:
     return {"buckets": buckets, "at_least": atleast}
 
 
+# -------------------------------------------------------------------------------------------- discovery
+
+def _side_stats(side, rl, rs, cost):
+    r = rl if side > 0 else rs
+    return _stats(r, cost)
+
+
+def _tree_rules(tree, names) -> Dict[int, str]:
+    t = tree.tree_
+    out: Dict[int, str] = {}
+
+    def walk(node, conds):
+        if t.children_left[node] == t.children_right[node]:
+            out[node] = " and ".join(conds) if conds else "all bars"
+            return
+        f, th = names[t.feature[node]], t.threshold[node]
+        miss_left = bool(getattr(t, "missing_go_to_left", np.zeros(t.node_count, bool))[node])
+        walk(t.children_left[node], conds + [f"{f} <= {th:.3g}" + (" (or missing)" if miss_left else "")])
+        walk(t.children_right[node], conds + [f"{f} > {th:.3g}" + ("" if miss_left else " (or missing)")])
+
+    walk(0, [])
+    return out
+
+
+def discovery(Ds: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Rules from a shallow tree and shape clusters, learned on 2016-19, judged on 2020-23."""
+    from sklearn.cluster import KMeans
+    from sklearn.preprocessing import StandardScaler
+    from sklearn.tree import DecisionTreeClassifier
+    names = list(Ds[0]["F"].keys())
+    X = np.vstack([np.column_stack([d["F"][k] for k in names]) for d in Ds])
+    SH = np.vstack([d["shape"] for d in Ds])
+    cat = lambda k: np.concatenate([d[k] for d in Ds])  # noqa: E731
+    yr, valid, y, rl, rs, cost = (cat(k) for k in ("year", "valid", "y", "r_long", "r_short", "cost"))
+    tr = valid & (yr >= DISC_TRAIN[0]) & (yr <= DISC_TRAIN[1])
+    te = valid & (yr >= DISC_TEST[0]) & (yr <= DISC_TEST[1])
+    fit = tr & np.isfinite(y)
+
+    base_te = {1: float(np.nanmean(rl[te])), -1: float(np.nanmean(rs[te]))}
+
+    def judge(group, train_mask, test_mask, describe):
+        rows = []
+        for gid in np.unique(group[train_mask | test_mask]):
+            a_, b_ = train_mask & (group == gid), test_mask & (group == gid)
+            ra = a_ & np.isfinite(y)
+            p_up = float(y[ra].mean()) if ra.any() else 0.5
+            side = 1 if p_up >= 0.5 else -1
+            st_a, st_b = _side_stats(side, rl[a_], rs[a_], cost[a_]), _side_stats(side, rl[b_], rs[b_], cost[b_])
+            rb = b_ & np.isfinite(y)
+            st_a["p_up"] = round(p_up, 4)
+            st_b["p_up"] = round(float(y[rb].mean()), 4) if rb.any() else None
+            rb_side = (rl if side > 0 else rs)[b_]
+            ex = rb_side - base_te[side]
+            sd = float(ex.std(ddof=1)) if len(ex) > 1 else 0.0
+            st_b["excess_r"] = round(float(ex.mean()), 4) if len(ex) else None
+            st_b["excess_t"] = round(float(ex.mean() / (sd / math.sqrt(len(ex)))), 2) if sd > 0 else 0.0
+            ok = (st_b.get("n", 0) >= MIN_N and st_b.get("net_r", -1) > 0 and st_b.get("t", 0) > T_DISC
+                  and st_b["excess_t"] > T_DISC)
+            rows.append({"id": int(gid), "what": describe(gid), "side": side, "train_2016_19": st_a,
+                         "test_2020_23": st_b, "found": bool(ok)})
+        return sorted(rows, key=lambda r: -r["test_2020_23"].get("net_r", -9))
+
+    tree = DecisionTreeClassifier(**TREE).fit(X[fit], y[fit].astype(int))
+    rules_txt = _tree_rules(tree, names)
+    leaf = tree.apply(X)
+    rules = judge(leaf, tr, te, lambda g: rules_txt.get(int(g), "?"))
+
+    okshape = np.all(np.isfinite(SH), axis=1)
+    fit_s = tr & okshape
+    sc = StandardScaler().fit(SH[fit_s])
+    sample = np.where(fit_s)[0]
+    if len(sample) > 60000:
+        sample = np.random.default_rng(0).choice(sample, 60000, replace=False)
+    km = KMeans(n_clusters=K_CLUSTERS, n_init=4, random_state=0).fit(sc.transform(SH[sample]))
+    cl = np.full(len(SH), -1)
+    cl[okshape] = km.predict(sc.transform(SH[okshape]))
+    centers = sc.inverse_transform(km.cluster_centers_)
+
+    def shape_txt(g):
+        c = centers[int(g)]
+        bars = []
+        for k in range(SHAPE_BARS - 1, -1, -1):
+            body, rng_, mv = c[3 * k], c[3 * k + 1], c[3 * k + 2]
+            bars.append(f"t-{k}: body {body:+.2f} range {rng_:.2f} move {mv:+.2f}")
+        return " | ".join(bars)
+
+    clusters = judge(cl, tr & okshape, te & okshape, shape_txt)
+    return {"rules": rules, "clusters": clusters,
+            "found_rules": [r["what"] for r in rules if r["found"]],
+            "found_clusters": [r["id"] for r in clusters if r["found"]]}
+
+
 # ------------------------------------------------------------------------------------------------- run
 
 def config_hash() -> str:
     cfg = {"v": VERSION, "smc": S.config_hash(), "tf": TF, "years": YEARS, "eras": ERAS, "oos": OOS_YEARS,
            "round": ROUND, "fvg": [FVG_MIN_ATR, FVG_MAX_AGE], "flip": [FLIP_BARS, FLIP_TOL],
            "touch": [TOUCH_BARS, TOUCH_TOL], "found": [MIN_N, T_SINGLE, T_PAIR], "buckets": BUCKETS, "th": THETAS,
-           "rule": [T_LEVEL, MIN_TRADES, YEARS_NEEDED], "hgb": HGB, "bull": BULL, "bear": BEAR, "neutral": NEUTRAL}
+           "rule": [T_LEVEL, MIN_TRADES, YEARS_NEEDED], "hgb": HGB, "tree": TREE,
+           "disc": [K_CLUSTERS, SHAPE_BARS, DISC_TRAIN, DISC_TEST, T_DISC], "bull": BULL, "bear": BEAR, "neutral": NEUTRAL}
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -499,7 +605,20 @@ def _md(rep) -> str:
                          f"{r['net_r']} | {r['daily_t']} | {r['years_positive']}/6 | {r['net_r_by_year']} |")
             else:
                 L.append(f"| {k} | 0 | | | | | | | | | |")
-    L += ["", f"**Confidence levels worth taking forward:** {rep['worth'] or 'none'}", "", "Caveats:"] + \
+    L += ["", f"**Confidence levels worth taking forward:** {rep['worth'] or 'none'}"]
+    d = rep["discovery"]
+    L += ["", "## Discovery: patterns nobody named (learned 2016-19, judged 2020-23)", "",
+          f"- tree rules: {len(d['rules'])}, found: **{len(d['found_rules'])}**",
+          f"- shape clusters: {len(d['clusters'])}, found: **{len(d['found_clusters'])}** {d['found_clusters']}", "",
+          "| Kind | Id | Side | 2016-19 n / p_up / net R | 2020-23 n / p_up / gross R / net R / t / excess t | Found | Rule or shape |",
+          "|---|---|---|---|---|---|---|"]
+    for kind in ("rules", "clusters"):
+        for r in d[kind]:
+            a_, b_ = r["train_2016_19"], r["test_2020_23"]
+            L.append(f"| {kind[:-1]} | {r['id']} | {'+' if r['side'] > 0 else '-'} | {a_.get('n', 0)} / {a_.get('p_up')} / "
+                     f"{a_.get('net_r')} | {b_.get('n', 0)} / {b_.get('p_up')} / {b_.get('gross_r')} / {b_.get('net_r')} / "
+                     f"{b_.get('t')} / {b_.get('excess_t')} | {'YES' if r['found'] else ''} | {r['what']} |")
+    L += ["", "Caveats:"] + \
          [f"- {x}" for x in rep["caveats"]]
     return "\n".join(L) + "\n"
 
@@ -523,11 +642,14 @@ def run(root: Path, *, out: TextIO) -> Dict[str, Any]:
     mo = model_oos(df)
     conf = conf_tables(mo["df"])
     log(f"[lab] model + confidence done ({time.time() - t0:.0f}s)")
+    disc = discovery(Ds)
+    log(f"[lab] discovery done ({time.time() - t0:.0f}s)")
     rep = {"version": VERSION, "config_hash": config_hash(), "years": list(YEARS), "catalogue": cat,
            "found_single": fs, "found_pairs": fp, "gross_positive_single": gp,
            "typical_cost_r": float(np.nanmedian(np.concatenate([d["cost"] for d in Ds]))),
            "model": {"auc": mo["auc"], "importance": mo["importance_last_year"], "confidence": conf},
            "worth": [k for k, r in conf["at_least"].items() if r.get("worth_taking_forward")],
+           "discovery": disc,
            "caveats": [
                "Research only: overlapping bar-by-bar outcomes, not a trading backtest; t-stats of per-bar R overstate.",
                "Index spot stands in for futures; barriers are +-1 ATR from the next bar's open, intraday only.",

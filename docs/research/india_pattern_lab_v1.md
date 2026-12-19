@@ -172,6 +172,41 @@ definitions below are the teaching. Each one is code that can be read and checke
   - net R per year
   - daily t (the day's net R averaged over its trades, the two symbols averaged)
 
+## Part 4: discovery: patterns nobody named (owner, 19 Dec 2026)
+
+The model should also report patterns outside the list above, so that they can be backtested later. Both methods
+learn on **2016–2019 only** and are judged on **2020–2023**, which they never saw.
+
+### Rule mining
+
+- A DecisionTreeClassifier (depth 3, min 1,000 samples per leaf, seed 0) is fitted on every feature, with label =
+  up first, on 2016–2019.
+- Each leaf is one readable rule (e.g. "bar_of_day ≤ 3.5 and day_gap > 1.2 and rsi14 > 70").
+- Its side is up if the leaf's 2016–19 P(up) ≥ 0.5, otherwise down.
+
+### Shape clusters
+
+- Each bar is described by the last 6 bars' body (C − O), range (H − L) and close-to-close move, all in ATR:
+  18 numbers.
+- KMeans (k = 30, seed 0, on standardised values) is fitted on 2016–2019.
+- Each cluster is a chart shape. Its side comes from the 2016–19 P(up) of its bars.
+- 2020–23 bars are assigned to the nearest cluster.
+
+### When a discovery counts as found
+
+A rule or cluster is **found** when, in 2020–2023:
+- n ≥ 200
+- net R > 0 on its side
+- t > 3.0
+- its gross R beats the gross R of **all** 2020–23 bars on the same side, with t > 3.0 on the difference. Without
+  this check, a market that simply drifted one way would make every group look "found".
+
+The report lists, for every rule and cluster:
+- the rule text, or the cluster's average shape
+- the 2016–19 and 2020–23 statistics
+
+Anything found is only a candidate. It needs its own pre-registered trading study and the 2024–25 confirm.
+
 ## Decision rule
 
 A level θ is **worth taking forward** only if the "≥ θ" row has all of these:

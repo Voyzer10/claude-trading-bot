@@ -105,4 +105,25 @@ def test_end_to_end_on_noise(tmp_path):
     assert rep["found_single"] == [] and rep["found_pairs"] == [] and rep["worth"] == []
     assert len(rep["catalogue"]["single"]) == len(P.BULL) + len(P.BEAR) + 2 * len(P.NEUTRAL)
     assert set(rep["model"]["auc"]) == set(P.OOS_YEARS) and all(0.4 < a < 0.6 for a in rep["model"]["auc"].values())
+    d = rep["discovery"]
+    assert d["found_rules"] == [] and d["found_clusters"] == []
+    assert len(d["clusters"]) == P.K_CLUSTERS and 2 <= len(d["rules"]) <= 8
+    assert all(r["what"] and "t-0" in r["what"] for r in d["clusters"])
     assert "config " + P.config_hash() in out.getvalue()
+
+
+def test_discovery_finds_a_planted_rule():
+    rng = np.random.default_rng(5)
+    Ds = []
+    for sym in ("NIFTY", "BANKNIFTY"):
+        n = 40000
+        yr = np.repeat(np.arange(2016, 2024), n // 8)
+        F = {k: np.zeros(n) for k in P.BULL + P.BEAR + P.NEUTRAL}
+        F["rsi14"] = rng.uniform(0, 100, n)
+        up = np.where(F["rsi14"] > 80, rng.random(n) < 0.9, rng.random(n) < 0.5)
+        rl = np.where(up, 1.0, -1.0)
+        Ds.append({"F": F, "shape": rng.normal(size=(n, 3 * P.SHAPE_BARS)), "year": yr, "valid": np.ones(n, bool),
+                   "y": up.astype(float), "r_long": rl, "r_short": -rl, "cost": np.full(n, 0.1)})
+    d = P.discovery(Ds)
+    assert any("rsi14 > " in r for r in d["found_rules"])
+    assert d["found_clusters"] == []
