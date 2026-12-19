@@ -25,7 +25,7 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
 - `trader-ml-india` (`ml_shadow/india_orb.py`, since 18 Dec 2026): forward paper test of the frozen India index v1 `orb`
   rule (Nifty 50 / Bank Nifty 5m index bars from Kite, k = 0.25, follow the 09:15-09:30 range breakout until 15:20;
   dev FAIL t -0.84, gross +4.8 bp < ~7 bp cost, so a test, not a strategy). Evaluated after 15:30 IST; needs the day's
-  Zerodha login on the dashboard (catches up 5 days). Ledger `trader/live/ml/india_orb/`, tab "India ORB",
+  Zerodha login on the dashboard (India ORB tab, "Zerodha login" panel; catches up 5 days). Ledger `trader/live/ml/india_orb/`, tab "India ORB",
   API `/api/py/ml/india`, also in the Compare tab. Do not retune it on forward data.
 - `trader-india-recorder` (`ml_shadow/india_recorder.py`, since 19 Dec 2026): data only. During the NSE session, every
   5 minutes, a Kite /quote snapshot of the Nifty / Bank Nifty option chain (2 nearest expiries, strikes +-6% of spot),

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { errText, getJSON } from "@/lib/api";
 import { timeIST } from "@/lib/format";
+import ZerodhaConnect from "@/components/ZerodhaConnect";
 
 type Trade = {
   trade_id: string;
@@ -110,12 +111,15 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
   );
   if (!data.available) {
     return (
+      <div className="ml-wrap">
+      <ZerodhaConnect onChange={load} />
       <section className="panel">
         <h2>India ORB (forward paper test)</h2>
         {intro}
         <HeartbeatLine hb={data.heartbeat} />
         <RecorderLine r={data.recorder} />
       </section>
+      </div>
     );
   }
   const edge = s.net_bps_sum - s.random_net_bps_sum;
@@ -124,6 +128,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
 
   return (
     <div className="ml-wrap">
+      <ZerodhaConnect onChange={load} />
       <section className="panel" aria-labelledby="ind-h">
         <div className="panel-head">
           <div>
