@@ -79,3 +79,32 @@ def test_download_falls_back_resumes_and_verifies(tmp_path):
     B.main(["--root", str(tmp_path), "--download", "--years", "2016"], get=get, sleep=lambda s: None, stdout=out)
     assert len(calls) == n
     assert B.verify(tmp_path) == {"files_ok": 1, "hash_mismatch": 0}
+
+
+def test_http_get_retries_dropped_connections():
+    import http.client
+    calls = []
+
+    class R:
+        def __init__(self, ok):
+            self.ok = ok
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            if not self.ok:
+                raise http.client.IncompleteRead(b"x", 10)
+            return b"zip"
+
+    def opener(req, timeout=30):
+        calls.append(1)
+        return R(len(calls) >= 3)
+
+    assert B.http_get("https://x.test/f.zip", sleep=lambda s: None, opener=opener) == b"zip" and len(calls) == 3
+    calls.clear()
+    with pytest.raises(http.client.IncompleteRead):
+        B.http_get("https://x.test/f.zip", sleep=lambda s: None, opener=lambda req, timeout=30: R(False))
