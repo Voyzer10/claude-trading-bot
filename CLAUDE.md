@@ -32,6 +32,10 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
   futures and indices (LTP, volume, OI, buy/sell qty, 5-level depth); after 15:40 IST, futures 1m candles with OI.
   Files `trader/live/ml/india_rec/<date>/` (never in git). Needs the day's Zerodha login; chain snapshots of a day
   without a login are lost (futures 1m are caught up 5 days).
+- `trader-india-ticks` (`ml_shadow/india_tick_recorder.py`, since 20 Dec 2026): data only. Kite WebSocket full-mode
+  ticks (LTP, last qty, volume, buy/sell qty, OI, 5-level depth) of the current + next NIFTY / BANKNIFTY futures,
+  NIFTY 50, NIFTY BANK and INDIA VIX, 09:00-15:35 IST, to `trader/live/ml/india_ticks/<date>/ticks.jsonl.gz`
+  (never in git) for later order-flow / footprint research. Needs the day's Zerodha login.
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4

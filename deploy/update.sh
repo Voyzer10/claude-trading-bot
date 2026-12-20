@@ -28,15 +28,15 @@ if [ -f /etc/caddy/Caddyfile ] && grep -q '127\.0\.0\.1:8080' /etc/caddy/Caddyfi
   systemctl reload caddy || systemctl restart caddy || true
   echo "  caddy: proxies to 127.0.0.1:3000 again"
 fi
-cp deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow,ml-event,ml-futures,ml-india,india-recorder}.service /etc/systemd/system/ && systemctl daemon-reload
+cp deploy/trader-{runner,api,web,ticker,crypto-ticker,us-ticker,pov,ml-shadow,ml-event,ml-futures,ml-india,india-recorder,india-ticks}.service /etc/systemd/system/ && systemctl daemon-reload
 # ML-only bot (owner, 15 Dec 2026): the ML model (trader-ml-shadow) is the only thing that analyses and
 # paper-trades. The scanner/agent runner (live.py) and the POV worker are stopped and disabled; their unit files are
 # still installed, so `sudo systemctl enable --now trader-runner` brings the agents back if that is ever wanted.
 systemctl disable --now trader-runner trader-pov >/dev/null 2>&1 || true
-systemctl enable trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder >/dev/null 2>&1 || true
-systemctl restart trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder
+systemctl enable trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder trader-india-ticks >/dev/null 2>&1 || true
+systemctl restart trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder trader-india-ticks
 sleep 3
-for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
+for s in trader-ml-shadow trader-ml-event trader-ml-futures trader-ml-india trader-india-recorder trader-india-ticks trader-api trader-web trader-ticker trader-crypto-ticker trader-us-ticker; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s")"; done
 for s in trader-runner trader-pov; do printf '  %-21s %s\n' "$s" "$(systemctl is-active "$s") (disabled: ML-only)"; done
 if command -v ss >/dev/null; then
   printf '  %-21s %s\n' "port 3000 (dashboard)" "$(ss -ltn 'sport = :3000' | grep -q LISTEN && echo listening || echo 'NOT listening')"
