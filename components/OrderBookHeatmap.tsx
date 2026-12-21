@@ -15,19 +15,26 @@ type Payload = {
   error?: string;
 };
 
-const ROW_PX = 6;
-const COL_PX = 3;
 const PAD_L = 64;
 const PAD_B = 22;
+const MAX_ROWS = 110;
+const HEIGHT = 460;
+const WINDOWS: [string, number][] = [["Full day", 0], ["Last 60 min", 60], ["Last 30 min", 30]];
+
+type Agg = { bid: number; ask: number; buy: number; sell: number };
 
 /** Bookmap-style heatmap from Kite 5-level depth: rows = price bins, columns = minutes. Blue = resting bids,
  *  orange = resting asks (brighter = more quantity, log scale). Green / red dots = traded volume bought / sold
- *  at that price (tick rule). White line = last price. */
+ *  at that price (tick rule). White line = last price. Rows are merged into a coarser bin when the day's range
+ *  is wide, so the whole range fits; pre-open minutes (before 09:15) are left out. */
 export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number }) {
   const [data, setData] = useState<Payload | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [date, setDate] = useState<string>("");
   const [inst, setInst] = useState<string>("");
+  const [win, setWin] = useState<number>(0);
+  const [width, setWidth] = useState<number>(900);
+  const box = useRef<HTMLDivElement | null>(null);
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const [hover, setHover] = useState<string>("");
 
@@ -47,36 +54,63 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
     load();
   }, [load, refreshKey]);
 
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setWidth(Math.max(320, el.clientWidth)));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [data?.available]);
+
   const grid = useMemo(() => {
     if (!data?.available || !data.minutes || !data.bin) return null;
-    const mins = Object.keys(data.minutes).sort();
-    let lo = Infinity, hi = -Infinity, maxQ = 1, maxV = 1;
+    let mins = Object.keys(data.minutes).filter((m) => m >= "09:15").sort();
+    if (win > 0) mins = mins.slice(-win);
+    const ltps = mins.map((m) => data.minutes![m].ltp).filter((p): p is number => !!p);
+    if (!mins.length || !ltps.length) return null;
+    const pad = Math.max(8 * data.bin, (Math.max(...ltps) - Math.min(...ltps)) * 0.08);
+    const lo0 = Math.min(...ltps) - pad;
+    const hi0 = Math.max(...ltps) + pad;
+    const step = data.bin * Math.max(1, Math.ceil((hi0 - lo0) / data.bin / MAX_ROWS));
+    const hi = Math.ceil(hi0 / step) * step;
+    const lo = Math.floor(lo0 / step) * step;
+    const rows = Math.round((hi - lo) / step) + 1;
+    const cells: Map<number, Agg>[] = [];
+    let maxQ = 1;
+    let maxV = 1;
     for (const m of mins) {
       const c = data.minutes[m];
+      const col = new Map<number, Agg>();
       for (const side of ["bid", "ask", "buy", "sell"] as const) {
         for (const [k, v] of Object.entries(c[side] || {})) {
           const p = Number(k);
-          lo = Math.min(lo, p);
-          hi = Math.max(hi, p);
-          if (side === "bid" || side === "ask") maxQ = Math.max(maxQ, v);
-          else maxV = Math.max(maxV, v);
+          if (p < lo - step / 2 || p > hi + step / 2) continue;
+          const r = Math.round((hi - p) / step);
+          const a = col.get(r) ?? { bid: 0, ask: 0, buy: 0, sell: 0 };
+          a[side] += v;
+          col.set(r, a);
         }
       }
-      if (c.ltp) {
-        lo = Math.min(lo, c.ltp);
-        hi = Math.max(hi, c.ltp);
-      }
+      col.forEach((a) => {
+        maxQ = Math.max(maxQ, a.bid, a.ask);
+        maxV = Math.max(maxV, a.buy, a.sell);
+      });
+      cells.push(col);
     }
-    if (!Number.isFinite(lo)) return null;
-    const rows = Math.round((hi - lo) / data.bin) + 1;
-    return { mins, lo, hi, rows, maxQ, maxV, bin: data.bin };
-  }, [data]);
+    return { mins, hi, lo, rows, step, cells, maxQ, maxV };
+  }, [data, win]);
+
+  const geom = useMemo(() => {
+    if (!grid) return null;
+    const colPx = Math.max(1, (width - PAD_L - 8) / grid.mins.length);
+    const rowPx = (HEIGHT - PAD_B) / grid.rows;
+    return { colPx, rowPx, W: width, H: HEIGHT };
+  }, [grid, width]);
 
   useEffect(() => {
     const cv = canvas.current;
-    if (!cv || !grid || !data?.minutes) return;
-    const W = PAD_L + grid.mins.length * COL_PX + 8;
-    const H = grid.rows * ROW_PX + PAD_B;
+    if (!cv || !grid || !geom || !data?.minutes) return;
+    const { colPx, rowPx, W, H } = geom;
     const dpr = window.devicePixelRatio || 1;
     cv.width = W * dpr;
     cv.height = H * dpr;
@@ -84,71 +118,75 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
     cv.style.height = `${H}px`;
     const ctx = cv.getContext("2d");
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#0b0f14";
     ctx.fillRect(0, 0, W, H);
-    const y = (p: number) => (grid.hi - p) / grid.bin * ROW_PX;
+    const yOf = (p: number) => ((grid.hi - p) / grid.step) * rowPx + rowPx / 2;
     const lq = Math.log1p(grid.maxQ);
-    grid.mins.forEach((m, i) => {
-      const c = data.minutes![m];
-      const x = PAD_L + i * COL_PX;
-      for (const [side, rgb] of [["bid", "64,140,255"], ["ask", "255,150,40"]] as const) {
-        for (const [k, q] of Object.entries(c[side] || {})) {
-          const a = Math.min(1, Math.log1p(q) / lq);
-          ctx.fillStyle = `rgba(${rgb},${0.15 + 0.85 * a})`;
-          ctx.fillRect(x, y(Number(k)), COL_PX, ROW_PX);
+    grid.cells.forEach((col, i) => {
+      const x = PAD_L + i * colPx;
+      col.forEach((a, r) => {
+        const y = r * rowPx;
+        for (const [q, rgb] of [[a.bid, "64,140,255"], [a.ask, "255,150,40"]] as const) {
+          if (!q) continue;
+          const t = Math.min(1, Math.log1p(q) / lq);
+          ctx.fillStyle = `rgba(${rgb},${0.12 + 0.88 * t})`;
+          ctx.fillRect(x, y, Math.ceil(colPx), Math.ceil(rowPx));
         }
-      }
+      });
     });
-    grid.mins.forEach((m, i) => {
-      const c = data.minutes![m];
-      const x = PAD_L + i * COL_PX + COL_PX / 2;
-      for (const [side, col] of [["buy", "#3ddc84"], ["sell", "#ff5c5c"]] as const) {
-        for (const [k, v] of Object.entries(c[side] || {})) {
-          const r = 0.8 + 3.2 * Math.sqrt(v / grid.maxV);
-          ctx.fillStyle = col;
-          ctx.globalAlpha = 0.75;
+    const rMax = Math.max(1.5, Math.min(colPx, rowPx) * 0.9);
+    grid.cells.forEach((col, i) => {
+      const x = PAD_L + i * colPx + colPx / 2;
+      col.forEach((a, r) => {
+        const y = r * rowPx + rowPx / 2;
+        for (const [v, c] of [[a.buy, "#3ddc84"], [a.sell, "#ff5c5c"]] as const) {
+          if (!v) continue;
+          ctx.globalAlpha = 0.8;
+          ctx.fillStyle = c;
           ctx.beginPath();
-          ctx.arc(x, y(Number(k)) + ROW_PX / 2, r, 0, Math.PI * 2);
+          ctx.arc(x, y, 0.8 + rMax * Math.sqrt(v / grid.maxV), 0, Math.PI * 2);
           ctx.fill();
-          ctx.globalAlpha = 1;
         }
-      }
+      });
     });
+    ctx.globalAlpha = 1;
     ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 1.2;
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     let started = false;
     grid.mins.forEach((m, i) => {
       const p = data.minutes![m].ltp;
       if (!p) return;
-      const x = PAD_L + i * COL_PX + COL_PX / 2;
-      const yy = y(p) + ROW_PX / 2;
+      const x = PAD_L + i * colPx + colPx / 2;
       if (!started) {
-        ctx.moveTo(x, yy);
+        ctx.moveTo(x, yOf(p));
         started = true;
-      } else ctx.lineTo(x, yy);
+      } else ctx.lineTo(x, yOf(p));
     });
     ctx.stroke();
+    ctx.fillStyle = "#0b0f14";
+    ctx.fillRect(0, 0, PAD_L - 2, H);
     ctx.fillStyle = "#9aa4b2";
     ctx.font = "10px ui-monospace, monospace";
-    const step = Math.max(1, Math.round(20 / ROW_PX));
-    for (let r = 0; r < grid.rows; r += step * 4) ctx.fillText((grid.hi - r * grid.bin).toFixed(1), 4, r * ROW_PX + 9);
+    const every = Math.max(1, Math.ceil(16 / rowPx));
+    for (let r = 0; r < grid.rows; r += every) ctx.fillText((grid.hi - r * grid.step).toFixed(grid.step < 1 ? 1 : 0), 4, r * rowPx + rowPx / 2 + 3);
+    const tickEvery = grid.mins.length > 90 ? 30 : grid.mins.length > 40 ? 15 : 5;
     grid.mins.forEach((m, i) => {
-      if (m.endsWith(":00") || m.endsWith(":30")) ctx.fillText(m, PAD_L + i * COL_PX - 12, H - 6);
+      if (Number(m.slice(3)) % tickEvery === 0) ctx.fillText(m, PAD_L + i * colPx - 12, H - 6);
     });
-  }, [grid, data]);
+  }, [grid, geom, data]);
 
   const onMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!grid || !data?.minutes) return;
+    if (!grid || !geom || !data?.minutes) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const i = Math.floor((e.clientX - rect.left - PAD_L) / COL_PX);
-    const r = Math.floor((e.clientY - rect.top) / ROW_PX);
+    const i = Math.floor((e.clientX - rect.left - PAD_L) / geom.colPx);
+    const r = Math.floor((e.clientY - rect.top) / geom.rowPx);
     const m = grid.mins[i];
     if (!m || r < 0 || r >= grid.rows) return setHover("");
-    const key = (grid.hi - r * grid.bin).toFixed(2);
-    const c = data.minutes[m];
-    setHover(`${m} · ${key} · bid ${c.bid?.[key] ?? 0} · ask ${c.ask?.[key] ?? 0} · bought ${c.buy?.[key] ?? 0} · sold ${c.sell?.[key] ?? 0} · last ${c.ltp ?? "—"}`);
+    const a = grid.cells[i].get(r) ?? { bid: 0, ask: 0, buy: 0, sell: 0 };
+    const px = grid.hi - r * grid.step;
+    setHover(`${m} · ${px.toFixed(1)}${grid.step > data.bin! ? ` (±${grid.step / 2})` : ""} · bid ${Math.round(a.bid)} · ask ${Math.round(a.ask)} · bought ${a.buy} · sold ${a.sell} · last ${data.minutes[m].ltp ?? "—"}`);
   };
 
   return (
@@ -172,6 +210,9 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
           <select value={data.inst ?? ""} onChange={(e) => setInst(e.target.value)} aria-label="Contract">
             {(data.instruments ?? []).map((i) => <option key={i} value={i}>{i.replace("NFO:", "")}</option>)}
           </select>
+          <select value={win} onChange={(e) => setWin(Number(e.target.value))} aria-label="Window">
+            {WINDOWS.map(([l, v]) => <option key={v} value={v}>{l}</option>)}
+          </select>
           <button className="btn small-btn" onClick={load}>Refresh</button>
         </div>
       )}
@@ -181,10 +222,10 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
         <p className="muted">No heatmap yet. It fills while trader-india-ticks records (09:00–15:35 IST, needs today&apos;s Zerodha login).</p>
       ) : (
         <>
-          <div className="tablewrap" style={{ overflow: "auto", maxHeight: 560 }}>
-            <canvas ref={canvas} onMouseMove={onMove} onMouseLeave={() => setHover("")} />
+          <div ref={box} style={{ width: "100%" }}>
+            <canvas ref={canvas} onMouseMove={onMove} onMouseLeave={() => setHover("")} style={{ display: "block", cursor: "crosshair" }} />
           </div>
-          <p className="mono small muted" style={{ minHeight: 18 }}>{hover || `${grid.mins.length} minutes · bin ${grid.bin} pt`}</p>
+          <p className="mono small muted" style={{ minHeight: 18 }}>{hover || `${grid.mins.length} minutes · row = ${grid.step} pt · hover for numbers`}</p>
         </>
       )}
     </section>
