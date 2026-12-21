@@ -362,6 +362,26 @@ def ml_india(limit: int = 100) -> Dict[str, Any]:
             "recorder": recorder, "simulated": True, "broker_orders": False}
 
 
+@router.get("/india/heatmap")
+def ml_india_heatmap(date: Optional[str] = None, inst: Optional[str] = None) -> Dict[str, Any]:
+    """Order-book heatmap of a NIFTY / BANKNIFTY future for one day: per minute, the average resting bid / ask quantity
+    per price bin (Kite 5-level depth) and traded volume split by the tick rule. Written by trader-india-ticks."""
+    base = _ml_dir() / "india_ticks"
+    dates = sorted((p.name for p in base.iterdir() if p.is_dir() and (p / "heat.json").exists()), reverse=True) \
+        if base.exists() else []
+    if date and date not in dates:
+        return {"available": False, "dates": dates, "error": "no heatmap for that date"}
+    day = date or (dates[0] if dates else None)
+    if not day:
+        return {"available": False, "dates": [], "instruments": []}
+    heat = _read_json(base / day / "heat.json", {}) or {}
+    insts = sorted(heat)
+    pick = inst if inst in heat else (insts[0] if insts else None)
+    body = heat.get(pick, {}) if pick else {}
+    return {"available": bool(body), "date": day, "dates": dates, "instruments": insts, "inst": pick,
+            "bin": body.get("bin"), "minutes": body.get("minutes", {}), "simulated": True, "broker_orders": False}
+
+
 @router.get("/compare")
 def ml_compare(days: int = 30) -> Dict[str, Any]:
     """Linear paper bot vs Event h60 vs Futures 8:30 vs India ORB: totals, edge vs each bot's coin flip, per-day table, cumulative."""

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { errText, getJSON } from "@/lib/api";
 import { timeIST } from "@/lib/format";
 import ZerodhaConnect from "@/components/ZerodhaConnect";
+import OrderBookHeatmap from "@/components/OrderBookHeatmap";
 
 type Trade = {
   trade_id: string;
@@ -134,6 +135,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
         <RecorderLine r={data.recorder} />
         <TickLine r={data.recorder?.ticks} />
       </section>
+      <OrderBookHeatmap refreshKey={refreshKey} />
       </div>
     );
   }
@@ -234,6 +236,7 @@ export default function MlIndiaPanel({ refreshKey }: { refreshKey: number }) {
           </table>
         </div>
       </section>
+      <OrderBookHeatmap refreshKey={refreshKey} />
     </div>
   );
 }

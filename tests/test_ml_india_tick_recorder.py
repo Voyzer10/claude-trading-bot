@@ -78,3 +78,52 @@ def test_buffer_flush_window_and_summary(tmp_path):
     assert s["ticks_today"] == 3 and s["days_recorded"] == 1 and s["data_only"] and not s["broker_orders"]
     box["t"] = datetime(2026, 12, 19, 10, 0, tzinfo=IST).timestamp()   # Saturday
     assert not rec.in_window()
+
+
+def test_heat_aggregation_depth_and_tick_rule():
+    h = T.HeatAgg()
+    base = datetime(2026, 12, 21, 9, 30, 5, tzinfo=IST).timestamp()
+    lab = "NFO:NIFTY26DECFUT"
+    h.add({"k": lab, "rt": base, "ltp": 25600.0, "vol": 100, "bid": [[25599.9, 75, 1]], "ask": [[25600.2, 50, 1]]})
+    h.add({"k": lab, "rt": base + 1, "ltp": 25600.4, "vol": 175, "bid": [[25599.9, 25, 1]], "ask": [[25600.6, 50, 1]]})
+    h.add({"k": lab, "rt": base + 2, "ltp": 25599.6, "vol": 200})
+    h.add({"k": "NSE:NIFTY 50", "rt": base, "ltp": 25590.0})                  # index: not in the heatmap
+    snap = h.snapshot()
+    assert list(snap) == [lab] and snap[lab]["bin"] == 0.5
+    m = snap[lab]["minutes"]["09:30"]
+    assert m["bid"] == {"25600.00": 50}                                        # (75 + 25) / 2 depth ticks
+    assert m["ask"] == {"25600.00": 25, "25600.50": 25}
+    assert m["buy"] == {"25600.50": 75} and m["sell"] == {"25599.50": 25} and m["ltp"] == 25599.6
+
+
+def test_heat_file_written_on_flush_and_rebuilt(tmp_path):
+    box = {"t": datetime(2026, 12, 21, 9, 20, tzinfo=IST).timestamp()}
+    rec = T.TickRecorder(tmp_path, now_fn=lambda: box["t"])
+    rec.labels = {13238786: "NFO:NIFTY26DECFUT"}
+    rec.day = date(2026, 12, 21)
+    rec.on_ticks(T.parse_full(message(full_packet())))
+    rec.flush(force=True)
+    heat = json.loads((tmp_path / "india_ticks" / "2026-12-21" / "heat.json").read_text())
+    assert "NFO:NIFTY26DECFUT" in heat and heat["NFO:NIFTY26DECFUT"]["minutes"]["09:20"]["bid"]
+    rec2 = T.TickRecorder(tmp_path, now_fn=lambda: box["t"])
+    assert rec2.rebuild_heat(date(2026, 12, 21)) == 1
+    assert rec2.heat.snapshot()["NFO:NIFTY26DECFUT"]["minutes"]["09:20"]["bid"]
+
+
+def test_heatmap_api(tmp_path, monkeypatch):
+    pytest = __import__("pytest")
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    monkeypatch.setenv("ML_SHADOW_DIR", str(tmp_path / "ml"))
+    for k in ("VERCEL", "KV_REST_API_URL", "UPSTASH_REDIS_REST_URL", "DASHBOARD_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    import api.index as idx
+    c = TestClient(idx.app)
+    assert c.get("/api/py/ml/india/heatmap").json()["available"] is False
+    d = tmp_path / "ml" / "india_ticks" / "2026-12-21"
+    d.mkdir(parents=True)
+    (d / "heat.json").write_text(json.dumps({"NFO:NIFTY26DECFUT": {"bin": 0.5, "minutes": {"09:30": {
+        "bid": {"25600.00": 50}, "ask": {}, "buy": {}, "sell": {}, "ltp": 25600.1}}}}))
+    r = c.get("/api/py/ml/india/heatmap").json()
+    assert r["available"] and r["date"] == "2026-12-21" and r["inst"] == "NFO:NIFTY26DECFUT" and r["bin"] == 0.5
+    assert c.get("/api/py/ml/india/heatmap?date=2020-01-01").json()["available"] is False
