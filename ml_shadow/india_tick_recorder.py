@@ -7,8 +7,9 @@ Instruments, picked each trading day: the current and next NIFTY and BANKNIFTY f
 indices and INDIA VIX. Every tick between 09:00 and 15:35 IST is appended (gzip members every ~10 s) to
 ``<ml_dir>/india_ticks/<YYYY-MM-DD>/ticks.jsonl.gz`` with: receive time, exchange time, last trade time, last price,
 last quantity, average price, cumulative volume, total buy / sell quantity, OI and the 5-level depth (price,
-quantity, orders) on both sides. Order-flow deltas (volume between ticks, tick rule, depth changes) are computed
-later in research, not here. Needs the day's Zerodha login (India ORB tab); without it the status is NO_SESSION.
+quantity, orders) on both sides. For the dashboard's order-book heatmap it also keeps, per futures contract and
+minute, the average resting bid / ask quantity per price bin and the traded volume split by the tick rule
+(``heat.json`` next to the ticks; rebuilt from the tick file after a restart). Needs the day's Zerodha login (India ORB tab); without it the status is NO_SESSION.
 Market data stays on the VPS: never in git, never redistributed.
 """
 from __future__ import annotations
@@ -91,6 +92,66 @@ def pick(nfo: List[Dict[str, str]], nse: List[Dict[str, str]], today: date) -> D
     return out
 
 
+HEAT_BIN = {"NIFTY": 0.5, "BANKNIFTY": 1.0}
+HEAT_FILE = "heat.json"
+
+
+def _bin_for(label: str) -> Optional[float]:
+    if not label.startswith("NFO:"):
+        return None
+    sym = label[4:]
+    return HEAT_BIN["BANKNIFTY"] if sym.startswith("BANKNIFTY") else HEAT_BIN["NIFTY"] if sym.startswith("NIFTY") else None
+
+
+class HeatAgg:
+    """Per futures contract and IST minute: average resting bid / ask quantity per price bin (5-level depth),
+    traded volume per price bin split by the tick rule (up-tick = buy, down-tick = sell), and the last price."""
+
+    def __init__(self) -> None:
+        self.data: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self.prev: Dict[str, Dict[str, float]] = {}
+
+    def add(self, t: Dict[str, Any]) -> None:
+        lab = t.get("k", "")
+        b = _bin_for(lab)
+        if b is None or "rt" not in t:
+            return
+        m = datetime.fromtimestamp(t["rt"], IST).strftime("%H:%M")
+        cell = self.data.setdefault(lab, {}).setdefault(m, {"n": 0, "bid": {}, "ask": {}, "buy": {}, "sell": {}})
+        key = lambda px: f"{round(px / b) * b:.2f}"  # noqa: E731
+        if t.get("bid") or t.get("ask"):
+            cell["n"] += 1
+            for side in ("bid", "ask"):
+                for px, q, _o in t.get(side) or []:
+                    if px and q:
+                        k = key(px)
+                        cell[side][k] = cell[side].get(k, 0) + q
+        ltp, vol = t.get("ltp"), t.get("vol")
+        if ltp:
+            cell["ltp"] = ltp
+            pv = self.prev.get(lab)
+            if pv and vol is not None and vol > pv["vol"]:
+                dv = vol - pv["vol"]
+                side = "buy" if ltp > pv["ltp"] else "sell" if ltp < pv["ltp"] else pv.get("side", "buy")
+                k = key(ltp)
+                cell[side][k] = cell[side].get(k, 0) + dv
+                self.prev[lab] = {"ltp": ltp, "vol": vol, "side": side}
+            elif vol is not None:
+                self.prev[lab] = {"ltp": ltp, "vol": vol, "side": (pv or {}).get("side", "buy")}
+
+    def snapshot(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for lab, mins in self.data.items():
+            rows = {}
+            for m, c in sorted(mins.items()):
+                n = max(c["n"], 1)
+                rows[m] = {"bid": {k: round(v / n) for k, v in c["bid"].items()},
+                           "ask": {k: round(v / n) for k, v in c["ask"].items()},
+                           "buy": c["buy"], "sell": c["sell"], "ltp": c.get("ltp")}
+            out[lab] = {"bin": _bin_for(lab), "minutes": rows}
+        return out
+
+
 class TickRecorder:
     def __init__(self, ml_dir: Optional[Path] = None, now_fn: Callable[[], float] = time.time) -> None:
         self.dir = get_ml_dir(ml_dir) / DIR
@@ -103,6 +164,7 @@ class TickRecorder:
         self.counts: Dict[str, int] = {}
         self.status, self.detail = "STARTING", ""
         self.last_flush = self.now()
+        self.heat = HeatAgg()
 
     def ist_now(self) -> datetime:
         return datetime.fromtimestamp(self.now(), IST)
@@ -123,6 +185,7 @@ class TickRecorder:
                 t["k"] = lab
                 t["rt"] = rt
                 self.buf.append(json.dumps(t, separators=(",", ":")))
+                self.heat.add(t)
                 self.counts[lab] = self.counts.get(lab, 0) + 1
 
     def flush(self, force: bool = False) -> int:
@@ -138,6 +201,9 @@ class TickRecorder:
         p.mkdir(parents=True, exist_ok=True)
         with gzip.open(p / "ticks.jsonl.gz", "at", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
+        with self.lock:
+            snap = self.heat.snapshot()
+        write_json_atomic(p / HEAT_FILE, snap)
         return len(lines)
 
     def new_day_if_needed(self, nfo_fn, nse_fn) -> bool:
@@ -147,10 +213,34 @@ class TickRecorder:
         self.labels = pick(nfo_fn(), nse_fn(), today)
         self.day = today
         self.counts = {}
+        self.heat = HeatAgg()
+        self.rebuild_heat(today)
         (self.dir / today.isoformat()).mkdir(parents=True, exist_ok=True)
         write_json_atomic(self.dir / today.isoformat() / "instruments.json",
                           {str(k): v for k, v in self.labels.items()})
         return True
+
+    def rebuild_heat(self, d: date) -> int:
+        """After a restart mid-day, rebuild the heatmap aggregation from the day's tick file."""
+        f = self.dir / d.isoformat() / "ticks.jsonl.gz"
+        n = 0
+        if not f.exists():
+            return 0
+        try:
+            with gzip.open(f, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    try:
+                        t = json.loads(line)
+                    except ValueError:
+                        continue
+                    self.heat.add(t)
+                    lab = t.get("k")
+                    if lab:
+                        self.counts[lab] = self.counts.get(lab, 0) + 1
+                    n += 1
+        except (OSError, EOFError):
+            pass
+        return n
 
     def beat(self) -> None:
         days = sorted(p.name for p in self.dir.iterdir() if p.is_dir())
