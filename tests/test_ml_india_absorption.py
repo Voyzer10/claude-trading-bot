@@ -72,3 +72,38 @@ def test_detect_all_and_api(tmp_path, monkeypatch):
     assert [e["kind"] for e in r["absorption"]] == ["sell_absorption"]
     (d / "absorption.json").write_text(json.dumps({"params": A.PARAMS, "contracts": {"NFO:NIFTY26DECFUT": []}}))
     assert c.get("/api/py/ml/india/heatmap").json()["absorption"] == []
+
+
+def _after(mins, start_minute, prints):
+    """Overwrite prints / ltp of the minutes after start_minute with the given sequence."""
+    ks = sorted(k for k in mins if k > start_minute)
+    for k, px in zip(ks, prints):
+        mins[k]["buy"], mins[k]["sell"], mins[k]["ltp"] = {f"{px:.2f}": 10}, {}, px
+    return mins
+
+
+def test_paper_target_stop_time_and_open():
+    e0 = A.detect(_day(), 0.5)[0]
+    conf = e0["confirmed"]                                  # 09:49; entry 100.0, level 101, stop 102.5, risk 2.5
+    win = _after(_day(n=90), conf, [99.0, 96.0])            # target 100 - 5 = 95? not yet, then ...
+    win = _after(win, conf, [99.0, 97.0, 94.5])
+    p = A.paper(dict(e0), win, 0.5, "NIFTY")
+    assert p["exit_reason"] == "target" and p["exit"] == 95.0 and p["net_bps"] > 0
+    lose = _after(_day(n=90), conf, [101.5, 103.0])
+    p = A.paper(dict(e0), lose, 0.5, "NIFTY")
+    assert p["exit_reason"] == "stop" and p["exit"] == 102.5 and p["net_bps"] < 0
+    flat = A.paper(dict(e0), _day(n=90), 0.5, "NIFTY")
+    assert flat["exit_reason"] == "time" and flat["exit_minute"] == "10:19"
+    assert A.paper(dict(e0), _day(n=45), 0.5, "NIFTY") is None        # still open (data ends before any exit)
+
+
+def test_hvn_flag_from_previous_session():
+    prev = {"09:30": {"buy": {"101.00": 5000, "90.00": 1}, "sell": {"80.00": 1, "85.00": 1, "70.00": 1}}}
+    body = A.detect_all({"NFO:NIFTY26DECFUT": {"bin": 0.5, "minutes": _day(n=90)}},
+                        {"NFO:NIFTY26DECFUT": {"bin": 0.5, "minutes": prev}})
+    e = body["contracts"]["NFO:NIFTY26DECFUT"][0]
+    assert e["hvn"] is True and e["paper"]["status"] == "closed"
+    far = {"09:30": {"buy": {"120.00": 5000, "90.00": 1}, "sell": {"80.00": 1, "85.00": 1}}}
+    assert A.detect_all({"X:NIFTYF": {"bin": 0.5, "minutes": _day(n=90)}},
+                        {"X:NIFTYF": {"bin": 0.5, "minutes": far}})["contracts"]["X:NIFTYF"][0]["hvn"] is False
+    assert A.detect_all({"X:NIFTYF": {"bin": 0.5, "minutes": _day()}})["contracts"]["X:NIFTYF"][0]["hvn"] is None

@@ -45,6 +45,34 @@ trader shorts.
   - a time-matched random-direction baseline
   - each contract and each event type on its own
 
+## Added 21 Dec 2026, also before any event was looked at: HVN confluence and a paper trade per event
+
+The trigger was a second video: an HVN (volume-profile) resistance level, heavy absorption at it, and a target at the
+resting liquidity below.
+
+**HVN (high-volume node):**
+- Built from the previous recorded session's traded-volume profile of the same contract.
+- A node is a bin whose volume is ≥ the 80th percentile of that profile.
+- An event is "at HVN" if its level is within 2 bins of a node.
+- On the first recorded day, and on a contract's first day after the roll, there is no HVN, so this flag stays empty.
+
+**Paper trade per event** (shown on the dashboard, simulated only):
+- Entry: fade the aggression at the confirmation minute's last price.
+- Stop: 3 bins beyond the absorption level.
+- Target: 2 × the risk taken.
+- Time exit: after 30 minutes, or at 15:20 at the latest.
+- If a single minute's range reaches both the stop and the target, the stop is assumed hit first.
+- Costs: the same NSE futures round trip.
+
+**Secondary tests, reported with the main test and not able to rescue it:**
+- (a) the main 15-minute fade restricted to "at HVN" events
+- (b) the stop/target paper trade, on all events and on "at HVN" only
+
+**Pass rule** for each: net mean > 0, t > 2.5 on daily sums, and profit factor > 1 in both halves of the sample.
+
+**Not modelled:** the video's "target liquidity" (large resting orders further away). Kite's 5 levels cannot see
+it, so the fixed 2R target stands in for it.
+
 ## Known limits
 
 - Kite shows only 5 levels a side, so walls further from the price are invisible.

@@ -207,7 +207,7 @@ class TickRecorder:
             snap = self.heat.snapshot()
         write_json_atomic(p / HEAT_FILE, snap)
         try:
-            write_json_atomic(p / ABS_FILE, absorption.detect_all(snap))
+            write_json_atomic(p / ABS_FILE, absorption.detect_all(snap, self.prev_heat(d)))
         except Exception as e:  # noqa: BLE001  (data only: never let the detector stop the recording)
             self.detail = f"absorption detector error: {e}"
         return len(lines)
@@ -225,6 +225,18 @@ class TickRecorder:
         write_json_atomic(self.dir / today.isoformat() / "instruments.json",
                           {str(k): v for k, v in self.labels.items()})
         return True
+
+    def prev_heat(self, d: date) -> Dict[str, Any]:
+        """heat.json of the latest recorded session before d (for volume-profile HVNs); cached per day."""
+        if getattr(self, "_prev_for", None) != d:
+            days = sorted(x.name for x in self.dir.iterdir()
+                          if x.is_dir() and x.name < d.isoformat() and (x / HEAT_FILE).exists())
+            try:
+                self._prev = json.loads((self.dir / days[-1] / HEAT_FILE).read_text(encoding="utf-8")) if days else {}
+            except (OSError, ValueError):
+                self._prev = {}
+            self._prev_for = d
+        return self._prev
 
     def rebuild_heat(self, d: date) -> int:
         """After a restart mid-day, rebuild the heatmap aggregation from the day's tick file."""

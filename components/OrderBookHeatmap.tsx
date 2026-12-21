@@ -4,7 +4,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errText, getJSON } from "@/lib/api";
 
 type Cell = { bid: Record<string, number>; ask: Record<string, number>; buy: Record<string, number>; sell: Record<string, number>; ltp?: number | null };
-type Absorption = { minute: string; confirmed: string; kind: "sell_absorption" | "buy_absorption"; level: number; volume: number; vol_x: number; share: number; wall_before: number; wall_after: number; ltp_confirmed?: number | null };
+type Absorption = { minute: string; confirmed: string; kind: "sell_absorption" | "buy_absorption"; level: number; volume: number; vol_x: number; share: number; wall_before: number; wall_after: number; ltp_confirmed?: number | null; hvn?: boolean | null; paper?: Paper | null };
+type Paper = { status: string; side?: string; entry?: number; stop?: number; target?: number; exit?: number; exit_reason?: string; exit_minute?: string; net_bps?: number; gross_bps?: number; reason?: string };
+
+function paperSummary(ev: Absorption[], hvnOnly: boolean) {
+  const t = ev.filter((e) => e.paper?.status === "closed" && (!hvnOnly || e.hvn));
+  const net = t.map((e) => e.paper!.net_bps ?? 0);
+  const sum = net.reduce((a, b) => a + b, 0);
+  return { n: t.length, wins: net.filter((x) => x > 0).length, sum, avg: t.length ? sum / t.length : 0 };
+}
 type Payload = {
   available: boolean;
   date?: string;
@@ -253,7 +261,7 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
             <div className="tablewrap">
               <table className="rtable">
                 <thead>
-                  <tr><th>Time</th><th>Absorption</th><th>Level</th><th>Volume</th><th>Side share</th><th>Wall before → after</th><th>Price at confirm</th></tr>
+                  <tr><th>Time</th><th>Absorption</th><th>Level</th><th>At HVN</th><th>Volume</th><th>Side share</th><th>Wall before → after</th><th>Paper trade (entry → exit)</th><th>Net bps</th></tr>
                 </thead>
                 <tbody>
                   {[...(data.absorption ?? [])].reverse().slice(0, 12).map((e) => (
@@ -261,15 +269,28 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
                       <td className="mono">{e.minute}</td>
                       <td className={e.kind === "sell_absorption" ? "neg" : "pos"}>{e.kind === "sell_absorption" ? "▼ buyers absorbed" : "▲ sellers absorbed"}</td>
                       <td className="mono">{e.level}</td>
+                      <td>{e.hvn === true ? "yes" : e.hvn === false ? "no" : "—"}</td>
                       <td className="mono">{e.volume} ({e.vol_x}x)</td>
                       <td className="mono">{Math.round(e.share * 100)}%</td>
                       <td className="mono">{e.wall_before} → {e.wall_after}</td>
-                      <td className="mono">{e.ltp_confirmed ?? "—"} @ {e.confirmed}</td>
+                      <td className="mono">
+                        {!e.paper ? `open from ${e.ltp_confirmed ?? "—"} @ ${e.confirmed}` : e.paper.status !== "closed" ? `skipped (${e.paper.reason})` :
+                          `${e.paper.side} ${e.paper.entry} @ ${e.confirmed} → ${e.paper.exit} @ ${e.paper.exit_minute} (${e.paper.exit_reason})`}
+                      </td>
+                      <td className={`mono ${(e.paper?.net_bps ?? 0) > 0 ? "pos" : (e.paper?.net_bps ?? 0) < 0 ? "neg" : ""}`}>{e.paper?.net_bps ?? "—"}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              <p className="muted small">Data only. Whether these reversals hold after costs is tested after ~2–3 months of recording (pre-registered), not judged by eye.</p>
+              {[false, true].map((h) => {
+                const p = paperSummary(data.absorption ?? [], h);
+                return (
+                  <p key={String(h)} className="mono small">
+                    {h ? "At HVN only" : "All events"} (this day, this contract): {p.n} paper trades · {p.wins} won · net {p.sum.toFixed(1)} bps total ({p.avg.toFixed(1)} avg)
+                  </p>
+                );
+              })}
+              <p className="muted small">Paper simulation only (fade at confirmation, stop 3 bins beyond the level, target 2R, max 30 min, costs included). One day proves nothing: the pre-registered test runs after 40 recorded sessions.</p>
             </div>
           )}
         </>

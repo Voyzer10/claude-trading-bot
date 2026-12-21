@@ -89,7 +89,104 @@ def detect(minutes: Dict[str, Dict[str, Any]], b: Optional[float]) -> List[Dict[
     return out
 
 
-def detect_all(heat: Dict[str, Any]) -> Dict[str, Any]:
-    """heat.json body -> absorption.json body ({contract: {events}, params})."""
-    return {"params": PARAMS, "contracts": {lab: detect(v.get("minutes") or {}, v.get("bin"))
-                                            for lab, v in (heat or {}).items()}}
+def detect_all(heat: Dict[str, Any], prev_heat: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """heat.json body (+ the previous recorded session's, for HVNs) -> absorption.json body."""
+    out = {}
+    for lab, v in (heat or {}).items():
+        mins, b = v.get("minutes") or {}, v.get("bin")
+        prev = ((prev_heat or {}).get(lab) or {}).get("minutes")
+        out[lab] = annotate(detect(mins, b), mins, b, lab, prev)
+    return {"params": PARAMS, "paper_rules": PAPER, "contracts": out}
+
+
+# --------------------------------------------------------------------------- HVN confluence + paper trades
+# Frozen with the detector (21 Dec 2026, before any event was looked at). Paper simulation only: no orders.
+
+HVN_PCT = 0.80         # high-volume node = a bin of the previous recorded session's profile >= its 80th percentile
+HVN_NEAR = 2           # event level within 2 bins of an HVN -> "at HVN"
+STOP_BINS = 3          # stop 3 bins beyond the absorption level
+RR = 2.0               # target = 2x the entry-to-stop distance
+MAX_HOLD = 30          # minutes; also flat by 15:20
+FLAT = "15:20"
+
+PAPER = {"hvn": [HVN_PCT, HVN_NEAR], "stop_bins": STOP_BINS, "rr": RR, "max_hold": MAX_HOLD, "flat": FLAT}
+LOT = {"NIFTY": 65, "BANKNIFTY": 30}
+
+
+def round_trip_cost(sym: str, price: float) -> float:
+    """Today's NSE index-futures round trip as a fraction of notional (same model as ml_shadow.india_orb)."""
+    notional = price * LOT[sym]
+    brok = 40.0 / notional
+    fees = 2 * 0.0000173 + 2 * 1e-6
+    return 0.0005 + 0.00002 + brok + fees + 0.18 * (brok + fees) + 2 * 0.00005
+
+
+def profile(minutes: Dict[str, Dict[str, Any]]) -> Dict[float, float]:
+    out: Dict[float, float] = {}
+    for c in minutes.values():
+        for side in ("buy", "sell"):
+            for k, v in (c.get(side) or {}).items():
+                out[float(k)] = out.get(float(k), 0.0) + v
+    return out
+
+
+def hvns(prof: Dict[float, float]) -> List[float]:
+    if not prof:
+        return []
+    vals = sorted(prof.values())
+    cut = vals[min(len(vals) - 1, int(HVN_PCT * len(vals)))]
+    return sorted(p for p, v in prof.items() if v >= cut)
+
+
+def _range(c: Dict[str, Any]):
+    pr = _prints(c)
+    ltp = c.get("ltp")
+    if ltp:
+        pr.append(float(ltp))
+    return (min(pr), max(pr)) if pr else (None, None)
+
+
+def paper(e: Dict[str, Any], minutes: Dict[str, Dict[str, Any]], b: float, sym: str) -> Optional[Dict[str, Any]]:
+    """Fade the aggression at the confirmation minute's last price; stop 3 bins beyond the level, target 2R, out
+    after 30 minutes or at 15:20. A minute that reaches both stop and target counts as the stop. None while open."""
+    entry = e.get("ltp_confirmed")
+    if not entry or e["confirmed"] >= FLAT:
+        return {"status": "skipped", "reason": "no price or too late"}
+    short = e["kind"] == "sell_absorption"
+    stop = e["level"] + STOP_BINS * b if short else e["level"] - STOP_BINS * b
+    risk = (stop - entry) if short else (entry - stop)
+    if risk <= 0:
+        return {"status": "skipped", "reason": "price already beyond the stop"}
+    target = entry - RR * risk if short else entry + RR * risk
+    t0 = _mins(e["confirmed"])
+    exit_px, why, at = None, None, None
+    for m in sorted(k for k in minutes if k > e["confirmed"]):
+        lo, hi = _range(minutes[m])
+        if lo is None:
+            continue
+        if (hi >= stop) if short else (lo <= stop):
+            exit_px, why, at = stop, "stop", m
+        elif (lo <= target) if short else (hi >= target):
+            exit_px, why, at = target, "target", m
+        elif _mins(m) - t0 >= MAX_HOLD or m >= FLAT:
+            exit_px, why, at = minutes[m].get("ltp") or (lo + hi) / 2, "time", m
+        if why:
+            break
+    if why is None:
+        return None
+    gross = (entry - exit_px) / entry if short else (exit_px - entry) / entry
+    cost = round_trip_cost(sym, entry)
+    return {"status": "closed", "side": "short" if short else "long", "entry": entry, "stop": round(stop, 2),
+            "target": round(target, 2), "exit": round(exit_px, 2), "exit_reason": why, "exit_minute": at,
+            "gross_bps": round(gross * 1e4, 2), "cost_bps": round(cost * 1e4, 2),
+            "net_bps": round((gross - cost) * 1e4, 2)}
+
+
+def annotate(events: List[Dict[str, Any]], minutes: Dict[str, Dict[str, Any]], b: Optional[float], label: str,
+             prev_minutes: Optional[Dict[str, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    sym = "BANKNIFTY" if label.split(":")[-1].startswith("BANKNIFTY") else "NIFTY"
+    nodes = hvns(profile(prev_minutes)) if prev_minutes else []
+    for e in events:
+        e["hvn"] = (any(abs(e["level"] - n) <= HVN_NEAR * b for n in nodes) if nodes else None) if b else None
+        e["paper"] = paper(e, minutes, b, sym) if b else None
+    return events
