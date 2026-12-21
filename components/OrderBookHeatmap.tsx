@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errText, getJSON } from "@/lib/api";
 
 type Cell = { bid: Record<string, number>; ask: Record<string, number>; buy: Record<string, number>; sell: Record<string, number>; ltp?: number | null };
+type Absorption = { minute: string; confirmed: string; kind: "sell_absorption" | "buy_absorption"; level: number; volume: number; vol_x: number; share: number; wall_before: number; wall_after: number; ltp_confirmed?: number | null };
 type Payload = {
   available: boolean;
   date?: string;
@@ -12,6 +13,7 @@ type Payload = {
   inst?: string | null;
   bin?: number | null;
   minutes?: Record<string, Cell>;
+  absorption?: Absorption[];
   error?: string;
 };
 
@@ -165,6 +167,25 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
       } else ctx.lineTo(x, yOf(p));
     });
     ctx.stroke();
+    const idx = new Map(grid.mins.map((m, i) => [m, i] as [string, number]));
+    for (const e of data.absorption ?? []) {
+      const i = idx.get(e.minute);
+      if (i === undefined) continue;
+      const x = PAD_L + i * colPx + colPx / 2;
+      const y = yOf(e.level);
+      const bear = e.kind === "sell_absorption";
+      const dy = bear ? -9 : 9;
+      ctx.beginPath();
+      ctx.moveTo(x - 6, y + dy - (bear ? 5 : -5));
+      ctx.lineTo(x + 6, y + dy - (bear ? 5 : -5));
+      ctx.lineTo(x, y + dy + (bear ? 4 : -4));
+      ctx.closePath();
+      ctx.fillStyle = bear ? "#ff3b6b" : "#2ee59d";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.fillStyle = "#0b0f14";
     ctx.fillRect(0, 0, PAD_L - 2, H);
     ctx.fillStyle = "#9aa4b2";
@@ -186,7 +207,8 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
     if (!m || r < 0 || r >= grid.rows) return setHover("");
     const a = grid.cells[i].get(r) ?? { bid: 0, ask: 0, buy: 0, sell: 0 };
     const px = grid.hi - r * grid.step;
-    setHover(`${m} · ${px.toFixed(1)}${grid.step > data.bin! ? ` (±${grid.step / 2})` : ""} · bid ${Math.round(a.bid)} · ask ${Math.round(a.ask)} · bought ${a.buy} · sold ${a.sell} · last ${data.minutes[m].ltp ?? "—"}`);
+    const ab = (data.absorption ?? []).filter((x) => x.minute === m).map((x) => `${x.kind === "sell_absorption" ? "▼ buyers absorbed" : "▲ sellers absorbed"} @ ${x.level} (${x.vol_x}x vol)`);
+    setHover(`${ab.length ? ab.join(" · ") + " · " : ""}${m} · ${px.toFixed(1)}${grid.step > data.bin! ? ` (±${grid.step / 2})` : ""} · bid ${Math.round(a.bid)} · ask ${Math.round(a.ask)} · bought ${a.buy} · sold ${a.sell} · last ${data.minutes[m].ltp ?? "—"}`);
   };
 
   return (
@@ -196,7 +218,8 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
           <h2 id="obh-h">Order book heatmap (futures, Kite 5-level depth)</h2>
           <p className="muted">
             Blue = resting bids, orange = resting asks (brighter = more quantity, average per minute). Green / red dots =
-            volume bought / sold at that price (tick rule). White line = last price. Kite shows only 5 levels a side,
+            volume bought / sold at that price (tick rule). White line = last price. ▼ = absorption at a high (heavy buying
+            that did not get through while the asks stayed), ▲ = absorption at a low. Kite shows only 5 levels a side,
             so this is a thin band around the price, not a full book. Data only: no trading uses it yet.
           </p>
         </div>
@@ -226,6 +249,29 @@ export default function OrderBookHeatmap({ refreshKey }: { refreshKey: number })
             <canvas ref={canvas} onMouseMove={onMove} onMouseLeave={() => setHover("")} style={{ display: "block", cursor: "crosshair" }} />
           </div>
           <p className="mono small muted" style={{ minHeight: 18 }}>{hover || `${grid.mins.length} minutes · row = ${grid.step} pt · hover for numbers`}</p>
+          {(data.absorption ?? []).length > 0 && (
+            <div className="tablewrap">
+              <table className="rtable">
+                <thead>
+                  <tr><th>Time</th><th>Absorption</th><th>Level</th><th>Volume</th><th>Side share</th><th>Wall before → after</th><th>Price at confirm</th></tr>
+                </thead>
+                <tbody>
+                  {[...(data.absorption ?? [])].reverse().slice(0, 12).map((e) => (
+                    <tr key={e.minute + e.kind}>
+                      <td className="mono">{e.minute}</td>
+                      <td className={e.kind === "sell_absorption" ? "neg" : "pos"}>{e.kind === "sell_absorption" ? "▼ buyers absorbed" : "▲ sellers absorbed"}</td>
+                      <td className="mono">{e.level}</td>
+                      <td className="mono">{e.volume} ({e.vol_x}x)</td>
+                      <td className="mono">{Math.round(e.share * 100)}%</td>
+                      <td className="mono">{e.wall_before} → {e.wall_after}</td>
+                      <td className="mono">{e.ltp_confirmed ?? "—"} @ {e.confirmed}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <p className="muted small">Data only. Whether these reversals hold after costs is tested after ~2–3 months of recording (pre-registered), not judged by eye.</p>
+            </div>
+          )}
         </>
       )}
     </section>

@@ -378,8 +378,14 @@ def ml_india_heatmap(date: Optional[str] = None, inst: Optional[str] = None) -> 
     insts = sorted(heat)
     pick = inst if inst in heat else (insts[0] if insts else None)
     body = heat.get(pick, {}) if pick else {}
+    from ml_shadow import india_absorption as _abs
+    ab = _read_json(base / day / "absorption.json", None)
+    events = ((ab or {}).get("contracts") or {}).get(pick) if ab else None
+    if events is None and body:                       # days recorded before the detector existed
+        events = _abs.detect(body.get("minutes", {}), body.get("bin"))
     return {"available": bool(body), "date": day, "dates": dates, "instruments": insts, "inst": pick,
-            "bin": body.get("bin"), "minutes": body.get("minutes", {}), "simulated": True, "broker_orders": False}
+            "bin": body.get("bin"), "minutes": body.get("minutes", {}), "absorption": events or [],
+            "absorption_params": _abs.PARAMS, "simulated": True, "broker_orders": False}
 
 
 @router.get("/compare")

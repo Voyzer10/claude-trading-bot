@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from . import india_absorption as absorption
 from .config import get_ml_dir, write_json_atomic
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -94,6 +95,7 @@ def pick(nfo: List[Dict[str, str]], nse: List[Dict[str, str]], today: date) -> D
 
 HEAT_BIN = {"NIFTY": 0.5, "BANKNIFTY": 1.0}
 HEAT_FILE = "heat.json"
+ABS_FILE = "absorption.json"
 
 
 def _bin_for(label: str) -> Optional[float]:
@@ -204,6 +206,10 @@ class TickRecorder:
         with self.lock:
             snap = self.heat.snapshot()
         write_json_atomic(p / HEAT_FILE, snap)
+        try:
+            write_json_atomic(p / ABS_FILE, absorption.detect_all(snap))
+        except Exception as e:  # noqa: BLE001  (data only: never let the detector stop the recording)
+            self.detail = f"absorption detector error: {e}"
         return len(lines)
 
     def new_day_if_needed(self, nfo_fn, nse_fn) -> bool:
