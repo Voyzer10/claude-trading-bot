@@ -36,6 +36,9 @@ Owner: Ansh. Replies in Hinglish, direct and candid.
   ticks (LTP, last qty, volume, buy/sell qty, OI, 5-level depth) of the current + next NIFTY / BANKNIFTY futures,
   NIFTY 50, NIFTY BANK and INDIA VIX, 09:00-15:35 IST, to `trader/live/ml/india_ticks/<date>/ticks.jsonl.gz`
   (never in git) for later order-flow / footprint research. Needs the day's Zerodha login.
+  Also writes `heat.json` (per-minute order-book heatmap) and `absorption.json` (frozen absorption detector
+  `ml_shadow/india_absorption.py`, data only; test pre-registered in `docs/research/india_absorption_v1.md`, run it
+  only after >= 40 recorded sessions; do not tune the detector on recorded data).
 - Services: `trader-runner` (live.py, disabled), `trader-api` (FastAPI on 127.0.0.1:8000), `trader-web` (Next.js :3000),
   `trader-ticker` (Zerodha prices), `trader-crypto-ticker` (Coinbase public crypto prices, no API key),
   `trader-us-ticker` (Alpaca IEX US prices, paper key, data only), `trader-pov` (hourly 1h/4h/D/W/M v4

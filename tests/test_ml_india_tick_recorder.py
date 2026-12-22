@@ -104,6 +104,8 @@ def test_heat_file_written_on_flush_and_rebuilt(tmp_path):
     rec.on_ticks(T.parse_full(message(full_packet())))
     rec.flush(force=True)
     heat = json.loads((tmp_path / "india_ticks" / "2026-12-21" / "heat.json").read_text())
+    ab = json.loads((tmp_path / "india_ticks" / "2026-12-21" / "absorption.json").read_text())
+    assert "params" in ab and set(ab["contracts"]) == set(heat)
     assert "NFO:NIFTY26DECFUT" in heat and heat["NFO:NIFTY26DECFUT"]["minutes"]["09:20"]["bid"]
     rec2 = T.TickRecorder(tmp_path, now_fn=lambda: box["t"])
     assert rec2.rebuild_heat(date(2026, 12, 21)) == 1
